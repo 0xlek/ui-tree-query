@@ -25,25 +25,40 @@ function referenceScreen(data) {
   return s && fin(s.w) && s.w > 0 && fin(s.h) && s.h > 0 ? { w: s.w, h: s.h } : null;
 }
 
-/** Glob with * only, case-sensitive, like the testID filter. */
+/** Glob with * and ?, case-sensitive, like the app's testID filter. */
 function glob(pattern) {
-  return new RegExp(`^${pattern.split('*').map((p) => p.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('.*')}$`);
+  // Same grammar as the app's matcher: * any run, ? one character (code point), the rest literal.
+  let re = '';
+  for (const ch of pattern) re += ch === '*' ? '.*' : ch === '?' ? '.' : ch.replace(/[.+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`^${re}$`, 'su');
 }
 
-/** The first frame per testID from a measure result: native screen frame, else React's on-screen box. */
+/** The first frame per testID from a measure result: SVG geometry or native screen frame, else React's on-screen box. */
 function appFrames(measureResult) {
   const frames = new Map();
   const joined = measureResult && Array.isArray(measureResult.joined) ? measureResult.joined : [];
   for (const j of joined) {
     if (!j || typeof j.testID !== 'string' || frames.has(j.testID)) continue;
-    const f = (j.native && j.native.screenFrame) || (j.react && (j.react.screenLayout || j.react.box));
+    // A Text nested in another Text is drawn by its parent paragraph: its frame is the box of its run
+    // in that paragraph (measured natively), and without that it has no frame of its own.
+    if (j.textSpan && j.textSpan.screenFrame) {
+      frames.set(j.testID, { rect: j.textSpan.screenFrame, status: j.status });
+      continue;
+    }
+    if (j.status === 'flattened') {
+      frames.set(j.testID, { rect: null, status: 'flattened' });
+      continue;
+    }
+    // SVG shapes use their geometry (no stroke, like SVG getBBox() and browser references); the view
+    // frame differs per platform (iOS includes the stroke, Android does not).
+    const f = (j.native && (j.native.geometry || j.native.screenFrame)) || (j.react && (j.react.screenLayout || j.react.box));
     if (f && [f.x, f.y, f.w, f.h].every(fin)) frames.set(j.testID, { rect: f, status: j.status });
   }
   return frames;
 }
 
 /**
- * Rows of {id, ref, app, delta, status: ok|off|missing}. `align` shifts the reference so that element's
+ * Rows of {id, ref, app, delta, status: ok|off|missing|unmeasurable}. `align` shifts the reference so that element's
  * origin matches the app (absorbs safe-area and header offsets); `check` limits the compared fields.
  */
 const inside = (a, b) => a.x >= b.x - 0.5 && a.y >= b.y - 0.5 && a.x + a.w <= b.x + b.w + 0.5 && a.y + a.h <= b.y + b.h + 0.5;
@@ -104,6 +119,7 @@ function compare(reference, frames, { tolerance = 1, align, check = 'xywh', igno
     const a = frames.get(align);
     const r = reference.get(align);
     if (!a || !r) throw new Error(`--align "${align}" must be in both the reference and the app`);
+    if (!a.rect) throw new Error(`--align "${align}" is a nested Text without a frame of its own; align on another element`);
     dx = a.rect.x - r.x;
     dy = a.rect.y - r.y;
   }
@@ -120,6 +136,10 @@ function compare(reference, frames, { tolerance = 1, align, check = 'xywh', igno
       rows.push({ id, ref, app: null, delta: null, status: 'missing' });
       continue;
     }
+    if (!a.rect) {
+      rows.push({ id, ref, app: null, delta: null, status: 'unmeasurable', reason: 'nested Text: drawn inside its parent Text, no frame of its own' });
+      continue;
+    }
     const delta = {};
     let off = false;
     for (const k of ['x', 'y', 'w', 'h']) {
@@ -131,7 +151,7 @@ function compare(reference, frames, { tolerance = 1, align, check = 'xywh', igno
           (appScreen.w - e.x - e.w) - (refScreen.w - ref.x - ref.w),
           (e.x + e.w / 2 - appScreen.w / 2) - (ref.x + ref.w / 2 - refScreen.w / 2),
         ];
-        const box = containerOf(reference, id, (cid) => frames.has(cid), parents);
+        const box = containerOf(reference, id, (cid) => frames.has(cid) && !!frames.get(cid).rect, parents);
         if (box) {
           const ca = frames.get(box.id).rect;
           const cr = { x: box.c.x + dx, w: box.c.w };

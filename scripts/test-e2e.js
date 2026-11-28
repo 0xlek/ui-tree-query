@@ -8,7 +8,8 @@
 const assert = require('assert/strict');
 
 const path = require('path');
-const { decodePng, inkShare: ink } = require(path.join(__dirname, '../packages/ui-tree-query-cli/src/png'));
+const { decodePng, pixelAt, inkShare: ink } = require(path.join(__dirname, '../packages/ui-tree-query-cli/src/png'));
+const { deltaE } = require(path.join(__dirname, '../packages/ui-tree-query-cli/src/styles'));
 const inkShare = (png) => ink(decodePng(png));
 const { query, api, NoServer } = require(path.join(__dirname, '../packages/ui-tree-query-cli/src/client'));
 const { createServer } = require(path.join(__dirname, '../packages/ui-tree-query-cli/src/server'));
@@ -277,6 +278,74 @@ async function main() {
           assert.equal(sn.glass.native.effect.interactive, true);
           assert.equal(sn.glass.react.effect.glassEffectStyle, 'regular');
         }
+      });
+
+      // Fixes from the Portfolio review: one SVG frame convention, measurable nested Text, placeholder
+      // colors, sRGB pixels, and no UIKit-owned ids while the keyboard is up.
+      const nestedM = await run(platform, 'measure', { visibleOnly: false, match: { testID: 'nested-*' } });
+      check(`${platform}: a nested Text is measured from its paragraph's run`, () => {
+        const para = nestedM.result.joined.find((j) => j.testID === 'nested-text');
+        const span = nestedM.result.joined.find((j) => j.testID === 'nested-bold');
+        assert.ok(span && span.textSpan, JSON.stringify(span));
+        const f = span.textSpan.screenFrame;
+        const p = para.native.screenFrame;
+        assert.ok(f.x > p.x && f.x + f.w <= p.x + p.w + 0.5 && f.y >= p.y - 0.5 && f.y + f.h <= p.y + p.h + 0.5, `${JSON.stringify(f)} inside ${JSON.stringify(p)}`);
+        assert.ok(f.w > 40 && f.w < 120, `"Jordan Lee" at 16 pt bold is ${f.w} wide`);
+        assert.ok(f.h > 15 && f.h < 24, `ascent + descent of a 16 pt font, got ${f.h}`);
+      });
+      const svgM = await run(platform, 'measure', { visibleOnly: false, match: { testID: 'chart*' } });
+      check(`${platform}: SVG shapes report their geometry without the stroke`, () => {
+        const chart = svgM.result.joined.find((j) => j.testID === 'chart' && j.native);
+        const bar = svgM.result.joined.find((j) => j.testID === 'chart-bar');
+        const g = bar.native.geometry;
+        assert.ok(g, JSON.stringify(bar.native));
+        const o = chart.native.screenFrame;
+        for (const [k, v] of [['x', g.x - o.x], ['y', g.y - o.y], ['w', g.w], ['h', g.h]]) {
+          assert.ok(Math.abs(v - { x: 10, y: 10, w: 30, h: 40 }[k]) <= 0.5, `${k} ${v}`);
+        }
+      });
+      await run(platform, 'type', { testID: 'field-secret', text: '', clear: true });
+      await sleep(300);
+      const secretEmpty = await run(platform, 'styles', { visibleOnly: false, match: { testID: 'field-secret' } });
+      await run(platform, 'type', { testID: 'field-secret', text: 'x' });
+      await sleep(300);
+      const secretTyped = await run(platform, 'styles', { visibleOnly: false, match: { testID: 'field-secret' } });
+      await run(platform, 'type', { testID: 'field-secret', text: '', clear: true });
+      await run(platform, 'blur', {});
+      await sleep(800);
+      check(`${platform}: an empty field reports and compares its placeholder color`, () => {
+        const n = secretEmpty.result.nodes[0];
+        const t = n.native.text;
+        assert.equal(t.showingPlaceholder, true, JSON.stringify(t));
+        assert.equal(t.color, '#9AA1AEFF');
+        assert.equal(n.react.text.placeholderColor, '#9AA1AEFF');
+        assert.ok(!n.diffs.some((d) => d.prop.startsWith('text.')), JSON.stringify(n.diffs));
+        const typed = secretTyped.result.nodes[0].native.text;
+        assert.equal(typed.showingPlaceholder, false, JSON.stringify(typed));
+        assert.equal(typed.color, typed.textColor);
+      });
+      await run(platform, 'scroll', { testID: 'main', to: 'start' });
+      await sleep(400);
+      // tomato: saturated and opaque, so a Display P3 capture would be visibly off.
+      const cardStyle = await run(platform, 'styles', { visibleOnly: false, match: { testID: 'box-a' } });
+      const cardPng = await run(platform, 'screenshot', { scale: 2, format: 'png' });
+      check(`${platform}: screenshot pixels are sRGB and match the rendered background`, () => {
+        const n = cardStyle.result.nodes[0];
+        const img = decodePng(Buffer.from(cardPng.result.screenshot.image, 'base64'));
+        const f = n.screenFrame;
+        const sx = img.width / cardPng.result.screenshot.w;
+        const px = pixelAt(img, (f.x + f.w / 2) * sx, (f.y + f.h / 2) * sx);
+        const d = deltaE(n.native.backgroundColor, px);
+        assert.ok(d <= 2.3, `${px} vs ${n.native.backgroundColor}: ΔE ${d}`);
+      });
+      await run(platform, 'focus', { testID: 'field-name' });
+      await sleep(1200);
+      const idsKb = await run(platform, 'testids', { visibleOnly: false });
+      await run(platform, 'blur', {});
+      await sleep(800);
+      check(`${platform}: testids lists only the app's ids while the keyboard is up`, () => {
+        const extra = idsKb.result.testIDs.filter((e) => e.source === 'native-only').map((e) => `${e.testID} (${e.type})`);
+        assert.deepEqual(extra, []);
       });
 
       const ids = await run(platform, 'testids', { visibleOnly: false });

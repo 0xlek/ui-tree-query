@@ -35,6 +35,9 @@ enum Screenshot {
     let format = UIGraphicsImageRendererFormat()
     format.scale = options.scale
     format.opaque = true
+    // sRGB, 8 bits per channel. The default follows the screen's wide-color range, which captures
+    // Display P3 values: sRGB #D93A3A comes back as about #C74540 and every pixel check is off.
+    format.preferredRange = .standard
     let image = UIGraphicsImageRenderer(size: size, format: format).image { ctx in
       UIColor.black.setFill()
       ctx.fill(CGRect(origin: .zero, size: size))

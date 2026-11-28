@@ -158,13 +158,30 @@ object Styles {
     for (k in listOf("fillOpacity", "strokeOpacity")) (field(v, k) as? Float)?.let { out.put(k, r1(it)) }
     (field(v, "mOpacity") as? Float)?.let { out.put("opacity", r1(it)) }
     field(v, "strokeWidth")?.let { len -> (field(len, "value") as? Double)?.let { out.put("strokeWidth", r1(it.toFloat())) } }
-    val rect = field(v, "mClientRect") as? android.graphics.RectF
+    (field(v, "strokeDasharray") as? Array<*>)?.takeIf { it.isNotEmpty() }?.let { dashes ->
+      val values = dashes.mapNotNull { len -> (len?.let { field(it, "value") } as? Double)?.let { r1(it.toFloat()) } }
+      if (values.size == dashes.size) {
+        out.put("strokeDasharray", org.json.JSONArray(values))
+        // Stored pre-multiplied by the SVG's scale (the density).
+        (field(v, "strokeDashoffset") as? Float)?.let { off ->
+          val scale = (field(v, "mScale") as? Float)?.takeIf { it > 0f } ?: d
+          out.put("strokeDashoffset", r1(off / scale))
+        }
+      }
+    }
     var root: View? = v
     while (root != null && root.javaClass.simpleName != "SvgView") root = root.parent as? View
-    if (rect != null && root != null) {
+    if (root != null) {
       val loc = IntArray(2).also { root.getLocationOnScreen(it) }
-      out.put("drawnFrame", JSONObject().put("x", r1((loc[0] + rect.left) / d)).put("y", r1((loc[1] + rect.top) / d))
-        .put("w", r1(rect.width() / d)).put("h", r1(rect.height() / d)))
+      fun onScreen(r: android.graphics.RectF) = JSONObject().put("x", r1((loc[0] + r.left) / d)).put("y", r1((loc[1] + r.top) / d))
+        .put("w", r1(r.width() / d)).put("h", r1(r.height() / d))
+      // Drawn: react-native-svg's client rect, which on Android is the path box mapped by the CTM.
+      (field(v, "mClientRect") as? android.graphics.RectF)?.let { out.put("drawnFrame", onScreen(it)) }
+      // Geometry: the path's bounding box without the stroke (SVG getBBox()), mapped by the CTM, in the
+      // SvgView's space. Same definition as iOS (fillBounds · ctm), so layout checks agree.
+      val box = field(v, "mBox") as? android.graphics.RectF
+      val ctm = field(v, "mCTM") as? android.graphics.Matrix
+      if (box != null && ctm != null) out.put("geometry", onScreen(android.graphics.RectF(box).also { ctm.mapRect(it) }))
     }
     return out
   }
@@ -214,6 +231,15 @@ object Styles {
     lineHeight?.let { out.put("lineHeight", r1(it / d)) }
     if (paint.isUnderlineText) out.put("underline", true)
     if (paint.isStrikeThruText) out.put("strikethrough", true)
+    // Text inputs: `color` is what is drawn, the hint's color while the field is empty and shows one;
+    // `textColor` and `placeholderColor` are reported separately (same schema as iOS).
+    if (v is EditText) {
+      val showing = v.text.isNullOrEmpty() && !v.hint.isNullOrEmpty()
+      out.put("textColor", hex(v.currentTextColor))
+      if (!v.hint.isNullOrEmpty()) out.put("placeholderColor", hex(v.currentHintTextColor))
+      out.put("showingPlaceholder", showing)
+      out.put("color", hex(if (showing) v.currentHintTextColor else v.currentTextColor))
+    }
     if (v is TextView) {
       val g = v.gravity and android.view.Gravity.HORIZONTAL_GRAVITY_MASK
       out.put("align", when (g) { android.view.Gravity.CENTER_HORIZONTAL -> "center"; android.view.Gravity.RIGHT, android.view.Gravity.END -> "right"; else -> "left" })

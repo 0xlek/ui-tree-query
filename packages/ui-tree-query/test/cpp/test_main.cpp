@@ -1,4 +1,5 @@
 // Unit tests for the shared C++ core: JSON codec and the query/join/fit logic.
+#include "Glob.hpp"
 #include "Json.hpp"
 #include "Styles.hpp"
 #include "Trace.hpp"
@@ -391,6 +392,73 @@ TEST(query_fit_verdicts) {
   CHECK(!find(*sq.get("nodes"), "wrap") && !find(*sq.get("nodes"), "gone") && find(*sq.get("nodes"), "shrunk"));
 }
 
+TEST(testids_fold_inner_native_views_with_the_same_id) {
+  // iOS TextInput: React's wrapper (70) and RN's inner RCTUITextField both carry "field"; a native
+  // library view (80) with its own id is still listed.
+  std::string native = window(nv(70, 0, 0, 300, 40, ",\"testID\":\"field\"", nv(0, 0, 0, 300, 40, ",\"testID\":\"field\",\"cls\":\"RCTUITextField\"")) + "," +
+                              nv(80, 0, 100, 50, 50, ",\"testID\":\"native-badge\""));
+  std::string r = react({fiber(-1, 3, nullptr, 0, "null"), fiber(0, 5, "RCTSinglelineTextInputView", 70, R"({"testID":"field"})", arr4(0, 0, 300, 40))});
+  Json t = query("testids", R"({"visibleOnly":false})", native, r);
+  int field = 0, badge = 0;
+  for (auto &e : t.get("testIDs")->a) {
+    if (str(e.get("testID")) == "field") field++;
+    if (str(e.get("testID")) == "native-badge") badge++;
+  }
+  CHECK_EQ(field, 1);
+  CHECK_EQ(badge, 1);
+}
+
+TEST(styles_text_input_placeholder_color) {
+  auto run = [](const std::string &nativeText) {
+    std::string native = window(nv(70, 0, 0, 300, 48, ",\"style\":{\"text\":" + nativeText + "}"));
+    std::string r = react({fiber(-1, 3, nullptr, 0, "null"),
+                           fiber(0, 5, "RCTSinglelineTextInputView", 70,
+                                 R"({"testID":"field","style":{"color":"#0E1726","fontSize":17},"placeholderTextColor":"#9AA1AE"})",
+                                 arr4(0, 0, 300, 48))});
+    Json st = query("styles", R"({"visibleOnly":false})", native, r);
+    return *find(*st.get("nodes"), "field");
+  };
+  // Empty: the placeholder is drawn in its declared color; the typing color is not compared.
+  Json empty = run(R"({"color":"#9AA1AEFF","textColor":"#0E1726FF","placeholderColor":"#9AA1AEFF","showingPlaceholder":true,"fontSize":17})");
+  CHECK_EQ(str(at(&empty, {"react", "text", "placeholderColor"})), "#9AA1AEFF");
+  CHECK(at(&empty, {"diffs"})->a.empty());
+  // A placeholder drawn in another color is reported as such.
+  Json wrongPh = run(R"({"color":"#FF0000FF","showingPlaceholder":true,"fontSize":17})");
+  CHECK_EQ(str(at(&wrongPh.get("diffs")->a.at(0), {"prop"})), "text.placeholderColor");
+  // With text typed, the text color is compared.
+  Json typed = run(R"({"color":"#FF0000FF","showingPlaceholder":false,"fontSize":17})");
+  CHECK_EQ(str(at(&typed.get("diffs")->a.at(0), {"prop"})), "text.color");
+}
+
+TEST(query_nested_text_is_measured_from_its_paragraph_runs) {
+  // "€😀$84,312" + nested ".57": the run boundary is at UTF-16 offset 10 (€ is 1 unit, 😀 is 2).
+  std::string runs = R"J(,"textMetrics":{"natural":{"w":200,"h":48},"wrapped":{"w":200,"h":48},"lines":1,"truncated":false,
+    "runs":[{"start":0,"end":10,"rects":[{"x":0,"y":10,"w":160,"h":40}]},{"start":10,"end":13,"rects":[{"x":160,"y":16,"w":34.5,"h":28}]}]})J";
+  std::string native = window(nv(95, 20, 100, 350, 48, runs));
+  std::string r = react({
+      fiber(-1, 3, nullptr, 0, "null"),
+      fiber(0, 5, "RCTText", 95, R"({"testID":"total"})", arr4(20, 100, 350, 48)),
+      fiber(1, 6, nullptr, 0, "null", "null", R"(,"text":"€😀$84,312")"),
+      fiber(1, 5, "RCTVirtualText", 96, R"({"testID":"cents"})", "null"),
+      fiber(3, 6, nullptr, 0, "null", "null", R"(,"text":".57")"),
+  });
+  Json m = query("measure", R"({"visibleOnly":false})", native, r);
+  const Json *cents = find(*m.get("joined"), "cents");
+  CHECK(cents != nullptr);
+  CHECK_EQ(str(at(cents, {"status"})), "flattened");
+  CHECK_EQ(num(at(cents, {"textSpan", "start"})), 10);
+  CHECK_EQ(num(at(cents, {"textSpan", "end"})), 13);
+  CHECK_EQ(num(at(cents, {"textSpan", "screenFrame", "x"})), 180);
+  CHECK_EQ(num(at(cents, {"textSpan", "screenFrame", "y"})), 116);
+  CHECK_EQ(num(at(cents, {"textSpan", "screenFrame", "w"})), 34.5);
+  CHECK_EQ(num(at(cents, {"textSpan", "screenFrame", "h"})), 28);
+  // The paragraph itself is not a nested Text and gets no span.
+  CHECK(at(find(*m.get("joined"), "total"), {"textSpan"}) == nullptr);
+  // Without native runs there is nothing to measure.
+  Json m2 = query("measure", R"({"visibleOnly":false})", window(nv(95, 20, 100, 350, 48)), r);
+  CHECK(at(find(*m2.get("joined"), "cents"), {"textSpan"}) == nullptr);
+}
+
 TEST(query_scroll_svg_and_nested_text_are_not_false_positives) {
   // Screen 400x800. A vertical scroll view (tag 80) whose content (81) runs past the bottom holds:
   // a row (82) past the bottom, a row (83) wider than the screen, and a horizontal scroll view (84)
@@ -717,6 +785,16 @@ TEST(testids_lists_react_native_fallback_and_native_only_ids) {
   Json measured = query("measure", R"({"match":{"testID":"from-native"}})", native, r);
   CHECK_EQ(str(at(&measured.get("joined")->a[0], {"testID"})), "from-native");
   CHECK(measured.get("duplicateTestIDs"));
+}
+
+TEST(glob_question_mark_matches_one_character) {
+  CHECK(uitq::globMatch("Blue?Bottle*", "Blue Bottle Coffee"));
+  CHECK(!uitq::globMatch("a?c", "ac"));
+  CHECK(uitq::globMatch("a?c", "abc"));
+  CHECK(uitq::globMatch("\xC3\xBC?", "\xC3\xBC\xC3\xA9"));  // one code point, not one byte
+  CHECK(!uitq::globMatch("??", "\xC3\xA9"));
+  CHECK(uitq::globMatch("*?", "x"));
+  CHECK(!uitq::globMatch("*?", ""));
 }
 
 TEST(glob_matching_rules) {

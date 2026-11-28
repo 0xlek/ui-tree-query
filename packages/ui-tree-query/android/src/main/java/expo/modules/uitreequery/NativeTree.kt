@@ -4,6 +4,7 @@ import android.app.Activity
 import android.graphics.RectF
 import android.graphics.drawable.ColorDrawable
 import android.text.Layout
+import android.text.Spanned
 import android.text.StaticLayout
 import android.view.View
 import android.view.ViewGroup
@@ -180,7 +181,7 @@ object NativeTree {
     val wrappedWidth = (0 until full.lineCount).maxOfOrNull { full.getLineWidth(it) } ?: 0f
     val ellipsized = (0 until layout.lineCount).any { layout.getEllipsisCount(it) > 0 }
 
-    return JSONObject()
+    val out = JSONObject()
       .put("text", text.toString())
       .put("natural", size(naturalWidth + padH, (natural.height + padV).toFloat(), d))
       .put("wrapped", size(wrappedWidth + padH, (full.height + padV).toFloat(), d))
@@ -188,5 +189,47 @@ object NativeTree {
       .put("renderedLines", layout.lineCount)
       .put("ellipsized", ellipsized)
       .put("truncated", ellipsized || full.lineCount > layout.lineCount || full.height + padV > v.height + 1)
+    textRuns(layout, text, v.paddingLeft, v.paddingTop, d)?.let { out.put("runs", it) }
+    return out
+  }
+
+  /**
+   * Boxes of the span runs of a paragraph that has more than one: every nested Text is its own run
+   * (Fabric marks each fragment with its own spans). Each box spans the glyphs horizontally and the
+   * font's ascent to descent around the baseline, like a browser's inline box. Ranges are UTF-16
+   * offsets; rects are in the view's own coordinates, from the layout the view actually draws.
+   */
+  private fun textRuns(layout: Layout, text: CharSequence, padLeft: Int, padTop: Int, d: Float): JSONArray? {
+    if (text !is Spanned) return null
+    val bounds = ArrayList<Int>()
+    var i = 0
+    while (i < text.length && bounds.size <= 64) {
+      bounds.add(i)
+      i = text.nextSpanTransition(i, text.length, Any::class.java)
+    }
+    if (bounds.size < 2 || bounds.size > 64) return null
+    bounds.add(text.length)
+    val runs = JSONArray()
+    for (k in 0 until bounds.size - 1) {
+      val start = bounds[k]
+      val end = bounds[k + 1]
+      if (end <= start || end > layout.text.length) continue
+      val paint = android.text.TextPaint(layout.paint)
+      for (span in text.getSpans(start, start + 1, android.text.style.MetricAffectingSpan::class.java)) span.updateMeasureState(paint)
+      val fm = paint.fontMetrics
+      val rects = JSONArray()
+      for (line in layout.getLineForOffset(start)..layout.getLineForOffset(end - 1)) {
+        val ls = maxOf(start, layout.getLineStart(line))
+        val lineEnd = layout.getLineEnd(line)
+        val le = minOf(end, lineEnd)
+        if (le <= ls) continue
+        val x1 = layout.getPrimaryHorizontal(ls)
+        val x2 = if (le == lineEnd && line < layout.lineCount - 1) layout.getLineRight(line) else layout.getPrimaryHorizontal(le)
+        val baseline = layout.getLineBaseline(line).toFloat()
+        rects.put(rect(RectF(padLeft + minOf(x1, x2), padTop + baseline + fm.ascent, padLeft + maxOf(x1, x2), padTop + baseline + fm.descent), d))
+      }
+      if (rects.length() > 0) runs.put(JSONObject().put("start", start).put("end", end).put("rects", rects))
+    }
+    return if (runs.length() > 1) runs else null
   }
 }

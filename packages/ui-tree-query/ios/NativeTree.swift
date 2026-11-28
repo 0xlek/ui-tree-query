@@ -19,12 +19,29 @@ enum NativeTree {
     return scenes
   }
 
-  /// Windows of the visible scenes (without the FPS overlay) with their origin on screen, and the screen.
+  /// Windows of the visible scenes with their origin on screen, and the screen. Leaves out the FPS
+  /// overlay and UIKit's keyboard host windows (UITextEffectsWindow, UIRemoteKeyboardWindow): they
+  /// hold the system keyboard's views, not the app's, and the keyboard is reported as a rect instead.
+  /// UIKit's own identifiers are not test ids: ids in Apple's "com.apple." namespace (the text
+  /// selection grabbers), and ids on private classes of Apple frameworks (`_UI…`, from a com.apple
+  /// bundle). Public UIKit classes keep their ids, since apps and libraries set ids on plain UIViews.
+  /// The keyboard's controls (dictation, emoji) live in its host windows, which are left out entirely.
+  private static var privateSystemClass: [ObjectIdentifier: Bool] = [:]
+  static func isSystemIdentifier(_ v: UIView, _ id: String) -> Bool {
+    if id.hasPrefix("com.apple.") { return true }
+    let cls: AnyClass = type(of: v)
+    let key = ObjectIdentifier(cls)
+    if let known = privateSystemClass[key] { return known }
+    let system = NSStringFromClass(cls).hasPrefix("_") && Bundle(for: cls).bundleIdentifier?.hasPrefix("com.apple.") == true
+    privateSystemClass[key] = system
+    return system
+  }
+
   static func visibleWindows() -> (windows: [(UIWindow, CGPoint)], screen: UIScreen?) {
     var windows: [(UIWindow, CGPoint)] = []
     let scenes = visibleScenes()
     for ws in scenes {
-      for w in ws.windows where w.accessibilityIdentifier != FpsMeter.overlayIdentifier {
+      for w in ws.windows where w.accessibilityIdentifier != FpsMeter.overlayIdentifier && !Screenshot.isKeyboardHost(w) {
         windows.append((w, w.convert(CGPoint.zero, to: ws.screen.coordinateSpace)))
       }
     }
@@ -110,7 +127,7 @@ enum NativeTree {
     }
     if scroll != .zero { node["scrollOffset"] = ["x": scroll.x, "y": scroll.y] }
     if own != .zero { node["contentOffset"] = ["x": own.x, "y": own.y] }
-    if let id = v.accessibilityIdentifier, !id.isEmpty { node["testID"] = id }
+    if let id = v.accessibilityIdentifier, !id.isEmpty, !isSystemIdentifier(v, id) { node["testID"] = id }
     if let label = v.accessibilityLabel, !label.isEmpty { node["label"] = label }
     if let bg = v.backgroundColor { node["backgroundColor"] = hex(bg) }
     if v.layer.cornerRadius > 0 { node["cornerRadius"] = finite(v.layer.cornerRadius) }
@@ -150,7 +167,7 @@ enum NativeTree {
     let lineHeight = text.boundingRect(with: CGSize(width: unbounded, height: unbounded), options: [], context: nil).height
     let lines = lineHeight > 0 ? max(count(wrapped.height / lineHeight, .toNearestOrAwayFromZero), 1) : 1
     let fitting = lineHeight > 0 ? max(count((content.height + 1) / lineHeight, .down), 1) : lines
-    return [
+    var out: [String: Any] = [
       "text": text.string,
       "natural": size(CGSize(width: natural.width + padW, height: natural.height + padH)),
       "wrapped": size(CGSize(width: wrapped.width + padW, height: wrapped.height + padH)),
@@ -159,6 +176,45 @@ enum NativeTree {
       "renderedLines": min(lines, fitting),
       "truncated": wrapped.height > content.height + 1,
     ]
+    if let runs = textRuns(original, content: content) { out["runs"] = runs }
+    return out
+  }
+
+  /// Boxes of the attribute runs of a paragraph that has more than one: every nested Text is its own
+  /// run (Fabric gives each fragment its own event emitter and attributes). Each box spans the glyphs
+  /// horizontally and the font's ascent to descent around the baseline, like a browser's inline box.
+  /// Ranges are UTF-16 offsets; rects are in the paragraph view's own coordinates. Laid out with
+  /// TextKit 1 at the paragraph's content width, as React Native's own text layout manager does.
+  private static func textRuns(_ text: NSAttributedString, content: CGRect) -> [[String: Any]]? {
+    var ranges: [NSRange] = []
+    text.enumerateAttributes(in: NSRange(location: 0, length: text.length)) { _, range, _ in ranges.append(range) }
+    guard ranges.count > 1, ranges.count <= 64, content.width > 0 else { return nil }
+    let storage = NSTextStorage(attributedString: text)
+    let manager = NSLayoutManager()
+    let container = NSTextContainer(size: CGSize(width: content.width, height: unbounded))
+    container.lineFragmentPadding = 0
+    manager.addTextContainer(container)
+    storage.addLayoutManager(manager)
+    manager.ensureLayout(for: container)
+    var runs: [[String: Any]] = []
+    for range in ranges {
+      let font = text.attribute(.font, at: range.location, effectiveRange: nil) as? UIFont
+      let glyphs = manager.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+      var rects: [[String: Any]] = []
+      // One box per line the run occupies.
+      manager.enumerateLineFragments(forGlyphRange: glyphs) { lineRect, _, _, lineGlyphs, _ in
+        let part = NSIntersectionRange(lineGlyphs, glyphs)
+        guard part.length > 0 else { return }
+        let ink = manager.boundingRect(forGlyphRange: part, in: container)
+        let baseline = lineRect.minY + manager.location(forGlyphAt: part.location).y
+        let ascent = font?.ascender ?? ink.height
+        let descent = font.map { -$0.descender } ?? 0
+        let r = CGRect(x: content.minX + ink.minX, y: content.minY + baseline - ascent, width: ink.width, height: ascent + descent)
+        rects.append(rect(r))
+      }
+      if !rects.isEmpty { runs.append(["start": range.location, "end": NSMaxRange(range), "rects": rects]) }
+    }
+    return runs.isEmpty ? nil : runs
   }
 
   /// Truncating line-break modes make boundingRect report a single line; measure the full text instead.

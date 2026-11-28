@@ -1,5 +1,6 @@
 // Trace recorder storage, frame clock, native watch registry and commands. See Trace.hpp for the
 // write-path rules: append() must stay lock-free and allocation-free.
+#include "Glob.hpp"
 #include "Trace.hpp"
 #include "UiTreeQueryCore.h"
 
@@ -124,19 +125,6 @@ const std::string &keyName(uint32_t id) {
   if (id == 0 || id > kInternCap) return empty;
   const std::string *p = gIntern[id - 1].s.load(std::memory_order_acquire);
   return p ? *p : empty;
-}
-
-bool globMatch(const char *p, const char *s) {
-  // '*' matches any run; everything else literally (case-sensitive), like the CLI's testID filter.
-  const char *star = nullptr, *ss = nullptr;
-  while (*s) {
-    if (*p == '*') { star = p++; ss = s; continue; }
-    if (*p == *s) { p++; s++; continue; }
-    if (star) { p = star + 1; s = ++ss; continue; }
-    return false;
-  }
-  while (*p == '*') p++;
-  return !*p;
 }
 
 uint32_t parseProps(const Json *props) {
@@ -279,7 +267,7 @@ void refreshWatchLocked() {
       e.props[i] = 0;
       Rec &r = gRecs[i];
       if (r.state.load() != 1) continue;
-      for (auto &[pattern, props] : r.watches) if (globMatch(pattern.c_str(), e.testID.c_str())) e.props[i] |= props;
+      for (auto &[pattern, props] : r.watches) if (uitq::globMatch(pattern, e.testID)) e.props[i] |= props;
     }
     e.hasLast = false;
   }
@@ -753,7 +741,7 @@ extern "C" int UiTreeQueryTraceResolve(const char *testID, unsigned *propsOut) {
   for (int i = 0; i < kRecs; i++) {
     Rec &r = gRecs[i];
     if (r.state.load() != 1) continue;
-    for (auto &[pattern, pr] : r.watches) if (globMatch(pattern.c_str(), testID)) props[i] |= pr;
+    for (auto &[pattern, pr] : r.watches) if (uitq::globMatch(pattern, testID)) props[i] |= pr;
     any |= props[i];
   }
   if (!any) return -1;

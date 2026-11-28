@@ -201,6 +201,15 @@ final class NativeTreeTests: XCTestCase {
     XCTAssertEqual(find(snap, tag: 2)?["transformed"] as? Bool, true)
   }
 
+  func testUIKitOwnIdentifiersAreNotTestIDs() {
+    let w = window()
+    _ = add(w, CGRect(x: 0, y: 0, width: 10, height: 10), tag: 11) { $0.accessibilityIdentifier = "com.apple.text.grabber.leading" }
+    _ = add(w, CGRect(x: 0, y: 20, width: 10, height: 10), tag: 12) { $0.accessibilityIdentifier = "plain-view-id" }
+    let snap = snapshot(w)
+    XCTAssertNil(find(snap, tag: 11)?["testID"])
+    XCTAssertEqual(find(snap, tag: 12)?["testID"] as? String, "plain-view-id")
+  }
+
   func testIdentityFields() {
     let w = window()
     _ = add(w, CGRect(x: 0, y: 0, width: 10, height: 10), tag: 9) {

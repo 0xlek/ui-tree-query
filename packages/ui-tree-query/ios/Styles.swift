@@ -93,11 +93,31 @@ enum Styles {
        let n = len.value(forKey: "value") as? NSNumber {
       out["strokeWidth"] = r2(CGFloat(truncating: n))
     }
-    // clientRect is in the coordinate space of the enclosing SvgView.
-    if has("clientRect"), let r = (o.value(forKey: "clientRect") as? NSValue)?.cgRectValue, !r.isNull, r.width.isFinite, r.height.isFinite,
-       let window, let root = sequence(first: v, next: { $0.superview }).first(where: { String(describing: type(of: $0)).contains("SvgView") }) {
-      let f = root.convert(r, to: window).offsetBy(dx: origin.x, dy: origin.y)
-      out["drawnFrame"] = ["x": r2(f.minX), "y": r2(f.minY), "w": r2(f.width), "h": r2(f.height)]
+    if has("strokeDasharray"), let dashes = o.value(forKey: "strokeDasharray") as? [NSObject], !dashes.isEmpty {
+      let values = dashes.compactMap { d -> CGFloat? in
+        guard d.responds(to: NSSelectorFromString("value")), let n = d.value(forKey: "value") as? NSNumber else { return nil }
+        return r2(CGFloat(truncating: n))
+      }
+      if values.count == dashes.count { out["strokeDasharray"] = values }
+    }
+    if has("strokeDashoffset"), let n = o.value(forKey: "strokeDashoffset") as? NSNumber, (out["strokeDasharray"] as? [CGFloat])?.isEmpty == false {
+      out["strokeDashoffset"] = r2(CGFloat(truncating: n))
+    }
+    // clientRect and fillBounds·ctm are in the coordinate space of the enclosing SvgView.
+    if let window, let root = sequence(first: v, next: { $0.superview }).first(where: { String(describing: type(of: $0)).contains("SvgView") }) {
+      let onScreen = { (r: CGRect) -> [String: Any]? in
+        guard !r.isNull, r.minX.isFinite, r.minY.isFinite, r.width.isFinite, r.height.isFinite else { return nil }
+        let f = root.convert(r, to: window).offsetBy(dx: origin.x, dy: origin.y)
+        return ["x": r2(f.minX), "y": r2(f.minY), "w": r2(f.width), "h": r2(f.height)]
+      }
+      // Drawn: what react-native-svg uses as the view frame on iOS, the path bounds including the stroke.
+      if has("clientRect"), let r = (o.value(forKey: "clientRect") as? NSValue)?.cgRectValue { out["drawnFrame"] = onScreen(r) }
+      // Geometry: the fill path's bounding box without the stroke, like SVG getBBox() and browsers'
+      // getBoundingClientRect. Same definition on Android, so this is what layout checks compare.
+      if has("fillBounds"), has("ctm"), let fb = (o.value(forKey: "fillBounds") as? NSValue)?.cgRectValue,
+         let ctm = (o.value(forKey: "ctm") as? NSValue)?.cgAffineTransformValue {
+        out["geometry"] = onScreen(fb.applying(ctm))
+      }
     }
     return out
   }
@@ -250,14 +270,27 @@ enum Styles {
   /// Font, color and paragraph attributes of the first character UIKit draws for this view.
   static func text(_ v: UIView) -> [String: Any]? {
     var attrs: [NSAttributedString.Key: Any]
+    // Text inputs: `color` is what is drawn, the placeholder's color while the field is empty and
+    // shows one; `textColor` and `placeholderColor` are reported separately.
+    var inputColors: [String: Any] = [:]
     if let tf = v as? UITextField {
       attrs = tf.defaultTextAttributes
       if let f = tf.font { attrs[.font] = f }
       if let c = tf.textColor { attrs[.foregroundColor] = c }
+      let placeholder = tf.attributedPlaceholder
+      let placeholderColor = placeholder.flatMap { $0.length > 0 ? $0.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? UIColor : nil }
+        ?? (tf.placeholder?.isEmpty == false ? UIColor.placeholderText : nil)
+      inputColors = inputColorInfo(text: tf.text ?? "", hasPlaceholder: (placeholder?.length ?? tf.placeholder?.count ?? 0) > 0, textColor: attrs[.foregroundColor] as? UIColor, placeholderColor: placeholderColor)
     } else if let tv = v as? UITextView, tv.isEditable {
       attrs = tv.typingAttributes
       if let f = tv.font { attrs[.font] = f }
       if let c = tv.textColor { attrs[.foregroundColor] = c }
+      // RCTUITextView draws its own placeholder from `placeholder` / `placeholderColor`.
+      let o = tv as NSObject
+      let placeholder = o.responds(to: NSSelectorFromString("placeholder")) ? o.value(forKey: "placeholder") as? String : nil
+      let placeholderColor = o.responds(to: NSSelectorFromString("placeholderColor")) ? o.value(forKey: "placeholderColor") as? UIColor : nil
+      inputColors = inputColorInfo(text: tv.text ?? "", hasPlaceholder: !(placeholder ?? "").isEmpty, textColor: attrs[.foregroundColor] as? UIColor,
+                                   placeholderColor: placeholderColor ?? (placeholder?.isEmpty == false ? UIColor.placeholderText : nil))
     } else if v.responds(to: attributedTextSelector),
               let s = v.perform(attributedTextSelector)?.takeUnretainedValue() as? NSAttributedString, s.length > 0 {
       attrs = s.attributes(at: 0, effectiveRange: nil)
@@ -282,6 +315,17 @@ enum Styles {
     }
     if let u = attrs[.underlineStyle] as? NSNumber, u.intValue != 0 { out["underline"] = true }
     if let s = attrs[.strikethroughStyle] as? NSNumber, s.intValue != 0 { out["strikethrough"] = true }
+    out.merge(inputColors) { _, new in new }
+    return out
+  }
+
+  private static func inputColorInfo(text: String, hasPlaceholder: Bool, textColor: UIColor?, placeholderColor: UIColor?) -> [String: Any] {
+    var out: [String: Any] = [:]
+    if let c = textColor { out["textColor"] = hex(c.cgColor) }
+    if let c = placeholderColor { out["placeholderColor"] = hex(c.cgColor) }
+    let showing = text.isEmpty && hasPlaceholder
+    out["showingPlaceholder"] = showing
+    if showing, let c = placeholderColor { out["color"] = hex(c.cgColor) }
     return out
   }
 

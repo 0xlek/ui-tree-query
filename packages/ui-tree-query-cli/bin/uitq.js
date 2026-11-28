@@ -106,6 +106,8 @@ Options
       --quality <n>    screenshot: JPEG quality, 0.1 to 1 (default 0.7)
       --png            screenshot: save a PNG instead of a JPEG
       --settle <ms>    tap, scroll: wait this long for the app to re-render before returning (default 300);
+                       focus, type, blur: wait at most this long for the keyboard and the field to stop
+                       moving before judging whether the keyboard covers it (default 3000; 0 = don't wait);
                        screenshot: wait this long before capturing (default 0)
   -h, --help           Show this help
   -v, --version        Show the version
@@ -346,8 +348,9 @@ async function main() {
       if (o.clear) params.clear = true;
       if (o.submit) params.submit = true;
     }
-    // Keyboards animate in and out; give it longer than a tap before reading the result back.
-    const settle = process.argv.some((a) => a === '--settle' || a.startsWith('--settle=')) ? wholeNumber(o.settle, '--settle') : 700;
+    // Keyboards animate in and out, and the app may scroll the field into view after them. The result
+    // is read once the keyboard rect and the field's frame stop changing (up to --settle ms, default 3000).
+    const settle = process.argv.some((a) => a === '--settle' || a.startsWith('--settle=')) ? wholeNumber(o.settle, '--settle') : 3000;
     // Like a person: type, let the app re-render, then press return. Pressing return in the same native
     // turn would let onSubmitEditing see state from before the typed text.
     const submitLater = cmd === 'type' && params.submit && (params.text || params.clear);
@@ -360,12 +363,49 @@ async function main() {
     if (o.json && !settle) return console.log(JSON.stringify(res, null, 2));
     if (res.ok === false) throw new Error(res.error || 'The app returned an error');
     if (!res.result || res.result.ok !== true) throw new Error((res.result && res.result.error) || `${cmd} failed`);
-    if (settle) await new Promise((r) => setTimeout(r, Math.min(settle, 10000)));
+    const read = async () => {
+      const f = await query({ port, device: res.device, cmd: 'fits', params: { visibleOnly: false, ...(testID ? { match: { testID } } : {}) }, waitMs: Number(o.wait) * 1000 });
+      const n = testID && f.result && Array.isArray(f.result.nodes) ? f.result.nodes.find((x) => x.input) || f.result.nodes[0] : null;
+      return {
+        keyboard: f.result ? f.result.keyboard : undefined,
+        input: n && n.input,
+        issue: n && Array.isArray(n.issues) ? n.issues.find((i) => i.kind === 'under-keyboard') : undefined,
+        // What has to stop moving: the keyboard and the field's on-screen frame. Compared as numbers in a
+        // fixed order (iOS serializes object keys in no particular order).
+        key: (() => {
+          const kb = (f.result && f.result.keyboard) || {};
+          const fr = (n && (n.screenFrame || n.frame)) || {};
+          return [kb.x, kb.y, kb.w, kb.h, fr.x, fr.y, fr.w, fr.h].map((v) => (typeof v === 'number' ? Math.round(v * 10) / 10 : null)).join(',') +
+            `|${!!(n && n.input && n.input.focused)}`;
+        })(),
+      };
+    };
     let after;
-    if (testID) {
-      const f = await query({ port, device: res.device, cmd: 'fits', params: { visibleOnly: false, match: { testID } }, waitMs: Number(o.wait) * 1000 });
-      const n = f.result && Array.isArray(f.result.nodes) ? f.result.nodes.find((x) => x.input) || f.result.nodes[0] : null;
-      after = { keyboard: f.result ? f.result.keyboard : undefined, input: n && n.input, issue: n && Array.isArray(n.issues) ? n.issues.find((i) => i.kind === 'under-keyboard') : undefined };
+    let settledMs;
+    if (settle) {
+      // Poll every 100 ms; settled after 3 identical reads (200 ms without movement), never before 300 ms.
+      const start = Date.now();
+      const limit = Math.min(settle, 10000);
+      let last = null;
+      let same = 0;
+      await new Promise((r) => setTimeout(r, Math.min(300, limit)));
+      for (;;) {
+        after = await read();
+        same = last !== null && after.key === last ? same + 1 : 0;
+        last = after.key;
+        if (same >= 2) { settledMs = Date.now() - start; break; }
+        if (Date.now() - start >= limit) break;
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      if (settledMs === undefined) after.unsettled = limit;
+      else after.settledMs = settledMs;
+    } else if (testID) {
+      after = await read();
+    }
+    if (after) delete after.key;
+    if (!testID && after) {
+      delete after.input;
+      delete after.issue;
     }
     if (o.json) return console.log(JSON.stringify({ ...res, after }, null, 2));
     return console.log(format.action(res, after));
@@ -410,7 +450,7 @@ async function main() {
     });
     if (o.json) console.log(JSON.stringify({ device: res.device, ...report }, null, 2));
     else console.log(format.compare(res, report, { all: o.verbose }));
-    if (report.rows.some((r) => r.status !== 'ok')) process.exitCode = 1;
+    if (report.rows.some((r) => r.status !== 'ok' && r.status !== 'unmeasurable')) process.exitCode = 1;
     return;
   }
 
@@ -422,8 +462,12 @@ async function main() {
       const s = await query({ port, device, cmd: 'styles', params: { visibleOnly: false, match: { testID: o.testID } }, waitMs: Number(o.wait) * 1000 });
       node = s.result && Array.isArray(s.result.nodes) ? s.result.nodes.find((n) => n.screenFrame) : null;
       if (!node) throw new Error(`No element with testID "${o.testID}" and a native view`);
-      // Inside the top-left corner, past the border and the corner arc: usually the element's own background.
-      const f = node.screenFrame;
+      if (node.status && node.status !== 'visible' && node.status !== 'clipped') {
+        throw new Error(`"${o.testID}" is ${node.status}${node.status === 'offscreen' ? ' (scroll it into view first)' : node.status === 'keyboard' ? ' (behind the keyboard; run uitq blur)' : ''}, so the screen does not show it`);
+      }
+      // Inside the top-left corner of the part that is on screen, past the border and the corner arc:
+      // usually the element's own background. The visible rect excludes what a scroll view clips.
+      const f = node.screenVisibleRect && node.screenVisibleRect.w > 0 && node.screenVisibleRect.h > 0 ? node.screenVisibleRect : node.screenFrame;
       const st = flattenStyle(node.native);
       const inset = Math.max(st['borderWidths.left'] || 0, st['borderWidths.top'] || 0, (st['radii.topLeft'] || 0) * 0.3) + 2;
       x = f.x + Math.min(inset, f.w / 2);
@@ -437,6 +481,9 @@ async function main() {
     const res = await query({ port, device, cmd: 'screenshot', params: { scale, format: 'png' }, waitMs: Number(o.wait) * 1000 });
     const shot = res.result && res.result.screenshot;
     if (!shot || !shot.image) throw new Error((shot && shot.error) || 'The app returned no image');
+    if (!(x >= 0 && y >= 0 && x < shot.w && y < shot.h)) {
+      throw new Error(`${Math.round(x * 10) / 10},${Math.round(y * 10) / 10} is outside the ${shot.w}×${shot.h} screen`);
+    }
     const img = decodePng(Buffer.from(shot.image, 'base64'));
     const color = pixelAt(img, x * (img.width / shot.w), y * (img.height / shot.h));
     const out = { device: res.device, x: Math.round(x * 10) / 10, y: Math.round(y * 10) / 10, color };
@@ -476,6 +523,9 @@ async function main() {
     match.tag = Number(o.tag);
   }
   if (Object.keys(match).length) params.match = match;
+  // Asking for one exact test id means "that element", wherever it is: scrolled away, behind the
+  // keyboard or hidden. Its status says which. Globs and unfiltered queries stay visible-only.
+  if ((cmd === 'measure' || cmd === 'styles') && typeof match.testID === 'string' && !match.testID.includes('*')) params.visibleOnly = false;
 
   const res = await query({ port, device, cmd, params, waitMs: Number(o.wait) * 1000 });
   let allowed = 0;
@@ -496,7 +546,7 @@ async function main() {
 /** Why a filtered query came back empty: an unsupported pattern, or matches that are off screen. */
 async function emptyHint({ port, device, cmd, params }) {
   const t = params.match.testID;
-  if (typeof t === 'string' && /[?[\]{}]/.test(t)) return `No matches. --testID supports only * as a wildcard, not ? [ ] { }.`;
+  if (typeof t === 'string' && /[[\]{}]/.test(t)) return `No matches. --testID supports * (any run) and ? (one character), not [ ] { }.`;
   if (params.visibleOnly === false) return 'No matches, including hidden and off-screen nodes.';
   try {
     const all = await query({ port, device, cmd: 'measure', params: { ...params, visibleOnly: false }, waitMs: 5000 });

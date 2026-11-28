@@ -338,6 +338,29 @@ Json reactStyles(const Json &style, const std::vector<const Json *> &textChain, 
         if (auto p = component(*s, 0); p && s->find('%') == std::string::npos) svg.set("strokeWidth", Json::number(r2(*p)));
       }
     }
+    // Dashes: an array of numbers, or a string of numbers separated by spaces or commas.
+    if (auto da = props->get("strokeDasharray")) {
+      Json dashes = Json::array();
+      if (da->isArr()) {
+        // react-native-svg passes the processed lengths, numbers or numeric strings.
+        for (auto &v : da->a) {
+          if (auto n = num(&v)) dashes.push(Json::number(r2(*n)));
+          else if (v.isStr()) dashes.push(Json::number(r2(std::atof(v.s.c_str()))));
+        }
+      } else if (auto s = str(da)) {
+        std::string cur;
+        for (char c : *s + " ") {
+          if (c == ' ' || c == ',') {
+            if (!cur.empty()) dashes.push(Json::number(r2(std::atof(cur.c_str()))));
+            cur.clear();
+          } else {
+            cur += c;
+          }
+        }
+      }
+      if (!dashes.a.empty()) svg.set("strokeDasharray", std::move(dashes));
+    }
+    if (auto v = num(props->get("strokeDashoffset"))) svg.set("strokeDashoffset", Json::number(r2(*v)));
     for (const char *k : {"d", "x", "y", "width", "height", "r", "rx", "ry", "cx", "cy", "x1", "y1", "x2", "y2", "points", "viewBox"}) {
       if (auto v = props->get(k)) svg.set(k, *v);
     }
@@ -382,6 +405,10 @@ Json reactStyles(const Json &style, const std::vector<const Json *> &textChain, 
     if (auto v = str(pick("textDecorationLine"))) {
       t.set("underline", Json::boolean(v->find("underline") != std::string::npos));
       t.set("strikethrough", Json::boolean(v->find("line-through") != std::string::npos));
+    }
+    // An empty text input draws its placeholder instead, in this color.
+    if (props && type && type->find("TextInput") != std::string::npos) {
+      if (auto c = parse(props->get("placeholderTextColor"))) t.set("placeholderColor", Json::string(hex(*c)));
     }
     if (!t.o.empty()) out.set("text", std::move(t));
   }
@@ -466,9 +493,15 @@ Json styleDiffs(const Json &react, const Json &native, bool isText) {
       bool differ = bothColors ? colorDistance(a, b) > 2 : !(a->t == b->t && a->dump() == b->dump());
       if (differ) add(std::string("svg.") + k, a, b);
     }
-    for (auto [k, tol] : {std::pair<const char *, double>{"strokeWidth", 0.5}, {"fillOpacity", 0.02}, {"strokeOpacity", 0.02}, {"opacity", 0.02}}) {
+    for (auto [k, tol] : {std::pair<const char *, double>{"strokeWidth", 0.5}, {"fillOpacity", 0.02}, {"strokeOpacity", 0.02}, {"opacity", 0.02},
+                          {"strokeDashoffset", 0.5}}) {
       auto a = rs->get(k), b = ns.get(k);
       if (a && b && std::fabs(numOr(a, 0) - numOr(b, 0)) > tol) add(std::string("svg.") + k, a, b);
+    }
+    if (auto a = rs->get("strokeDasharray"), b = ns.get("strokeDasharray"); a && a->isArr()) {
+      bool differ = !b || !b->isArr() || a->a.size() != b->a.size();
+      for (size_t i = 0; !differ && i < a->a.size(); i++) differ = std::fabs(numOr(&a->a[i], 0) - numOr(&b->a[i], 0)) > 0.5;
+      if (differ) add("svg.strokeDasharray", a, b);
     }
   }
 
@@ -485,7 +518,13 @@ Json styleDiffs(const Json &react, const Json &native, bool isText) {
 
   const Json *rt = react.get("text"), *nt = native.get("text");
   if (isText && rt && nt) {
-    if (auto c = rt->get("color"); c && colorDistance(c, nt->get("color")) > 2) add("text.color", c, nt->get("color"));
+    // While an empty input shows its placeholder, the drawn color is the placeholder color.
+    auto sp = nt->get("showingPlaceholder");
+    if (sp && sp->t == Json::T::Bool && sp->b) {
+      if (auto c = rt->get("placeholderColor"); c && colorDistance(c, nt->get("color")) > 2) add("text.placeholderColor", c, nt->get("color"));
+    } else if (auto c = rt->get("color"); c && colorDistance(c, nt->get("color")) > 2) {
+      add("text.color", c, nt->get("color"));
+    }
     for (auto [k, tol] : {std::pair<const char *, double>{"fontSize", 0.5}, {"lineHeight", 0.5}, {"letterSpacing", 0.1}}) {
       if (auto v = rt->get(k); v && std::fabs(numOr(v, 0) - numOr(nt->get(k), 0)) > tol) add(std::string("text.") + k, v, nt->get(k));
     }

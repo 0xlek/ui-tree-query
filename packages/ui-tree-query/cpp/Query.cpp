@@ -1,4 +1,5 @@
 #include "UiTreeQueryCore.h"
+#include "Glob.hpp"
 #include "Json.hpp"
 #include "Styles.hpp"
 
@@ -37,6 +38,18 @@ const std::string *str(const Json *j) { return j && j->isStr() ? &j->s : nullptr
 bool truthy(const Json *j) { return j && j->t == Json::T::Bool && j->b; }
 
 double round1(double v) { return std::round(v * 10) / 10; }
+
+/// Length in UTF-16 code units (what NSString and Java strings index by) of UTF-8 text.
+size_t utf16Length(const std::string &s) {
+  size_t n = 0;
+  for (size_t i = 0; i < s.size();) {
+    unsigned char c = (unsigned char)s[i];
+    size_t len = c < 0x80 ? 1 : (c >> 5) == 0x6 ? 2 : (c >> 4) == 0xE ? 3 : (c >> 3) == 0x1E ? 4 : 1;
+    n += len == 4 ? 2 : 1;
+    i += len;
+  }
+  return n;
+}
 
 bool isTextHost(const std::string *type) {
   if (!type || type->find("TextInput") != std::string::npos) return false;
@@ -169,33 +182,12 @@ Json nativeStyleOf(const Json *nv, const std::string *type) {
   return out;
 }
 
-// Test ids match exactly and case-sensitively; `*` matches any run of characters (e.g. "row-*").
-bool globMatch(const std::string &pattern, const std::string &s) {
-  size_t p = 0, i = 0, star = std::string::npos, mark = 0;
-  while (i < s.size()) {
-    if (p < pattern.size() && pattern[p] == '*') {
-      star = p++;
-      mark = i;
-    } else if (p < pattern.size() && pattern[p] == s[i]) {
-      p++;
-      i++;
-    } else if (star != std::string::npos) {
-      p = star + 1;
-      i = ++mark;
-    } else {
-      return false;
-    }
-  }
-  while (p < pattern.size() && pattern[p] == '*') p++;
-  return p == pattern.size();
-}
-
 bool matches(const Json &rn, const Json *m) {
   if (!m || !m->isObj()) return true;
   if (auto t = m->get("tag"); t && t->isNum() && num(rn.get("tag"), -1) != t->n) return false;
   if (auto want = str(m->get("testID"))) {
     auto have = str(rn.get("testID"));
-    if (!have || !globMatch(*want, *have)) return false;
+    if (!have || !uitq::globMatch(*want, *have)) return false;
   }
   if (auto want = str(m->get("type"))) {
     auto have = str(rn.get("type"));
@@ -377,9 +369,17 @@ Json testIDs(const std::vector<size_t> &hosts, std::unordered_map<size_t, Json> 
     add(std::move(e), *id, status, frame);
   }
 
+  // React Native also sets the id on a component's inner native views (iOS: the RCTUITextField inside
+  // a TextInput's wrapper). An id React already reports is that element, not another one.
+  std::unordered_set<std::string> reactIDs;
+  for (auto &e : entries) reactIDs.insert(e.id);
+  for (size_t i : hosts) {
+    if (auto id = str(reactNodes[i].get("testID"))) reactIDs.insert(*id);
+  }
   for (const Json *nv : idx.withTestID) {
     if (claimed.count(nv)) continue;
     auto id = str(nv->get("testID"));
+    if (id && reactIDs.count(*id)) continue;
     std::string status = statusOf(nv, true, keyboard);
     Json e = Json::object();
     e.set("testID", Json::string(*id));
@@ -447,6 +447,11 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
   std::vector<size_t> rootOf(n, 0);
   std::vector<std::vector<std::string>> owners(n);
   std::unordered_map<long, std::string> texts;
+  // UTF-16 range of every Text host inside its paragraph (the outermost Text, which owns the native
+  // view), in fiber order: the same offsets the native attributed string / Spanned uses.
+  std::unordered_map<long, size_t> paragraphLength;
+  std::unordered_map<long, std::pair<size_t, size_t>> textRange;
+  std::unordered_map<long, long> paragraphOf;
   std::unordered_map<long, std::vector<size_t>> hostChildren;
   std::vector<size_t> hosts;
 
@@ -477,7 +482,22 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
       hostChildren[hostParent[i]].push_back(i);
     } else if (kind == kText) {
       if (auto t = str(fibers[i].get("text"))) {
-        for (long h = hostParent[i]; h >= 0 && isTextHost(str(fibers[h].get("type"))); h = hostParent[h]) texts[h] += *t;
+        long outer = -1;
+        for (long h = hostParent[i]; h >= 0 && isTextHost(str(fibers[h].get("type"))); h = hostParent[h]) {
+          texts[h] += *t;
+          outer = h;
+        }
+        if (outer >= 0) {
+          size_t len = utf16Length(*t), at = paragraphLength[outer];
+          for (long h = hostParent[i]; h >= 0; h = hostParent[h]) {
+            auto it = textRange.find(h);
+            if (it == textRange.end()) textRange[h] = {at, at + len};
+            else it->second.second = at + len;
+            paragraphOf[h] = outer;
+            if (h == outer) break;
+          }
+          paragraphLength[outer] = at + len;
+        }
       }
     }
   }
@@ -610,6 +630,43 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
     }
   }
 
+  // Boxes of a nested Text: the native runs of its paragraph that overlap its UTF-16 range, placed
+  // on screen with the paragraph view's frame.
+  auto nestedTextSpan = [&](size_t i) -> std::optional<Json> {
+    auto range = textRange.find((long)i);
+    auto para = paragraphOf.find((long)i);
+    if (range == textRange.end() || para == paragraphOf.end() || para->second == (long)i) return std::nullopt;
+    const Json *pv = nativeOf(fibers[(size_t)para->second].get("tag"));
+    auto origin = pv ? Rect::from(pv->get("screenFrame")) : std::nullopt;
+    const Json *tm = pv ? pv->get("textMetrics") : nullptr;
+    const Json *runs = tm ? tm->get("runs") : nullptr;
+    if (!origin || !runs || !runs->isArr()) return std::nullopt;
+    auto [s0, e0] = range->second;
+    Json rects = Json::array();
+    std::optional<Rect> all;
+    for (auto &run : runs->a) {
+      double rs = num(run.get("start")), re = num(run.get("end"));
+      if (re <= double(s0) || rs >= double(e0)) continue;
+      if (auto rl = run.get("rects"); rl && rl->isArr()) {
+        for (auto &r : rl->a) {
+          auto local = Rect::from(&r);
+          if (!local) continue;
+          Rect onScreen{origin->x + local->x, origin->y + local->y, local->w, local->h};
+          rects.push(onScreen.json());
+          all = all ? all->unite(onScreen) : onScreen;
+        }
+      }
+    }
+    if (!all) return std::nullopt;
+    Json out = Json::object();
+    out.set("screenFrame", all->json());
+    out.set("rects", std::move(rects));
+    out.set("start", Json::number(double(s0)));
+    out.set("end", Json::number(double(e0)));
+    if (auto pt = fibers[(size_t)para->second].get("tag")) out.set("paragraphTag", *pt);
+    return out;
+  };
+
   Json joined = Json::array();
   std::unordered_set<size_t> shown;
   auto match = params.get("match");
@@ -640,6 +697,10 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
     }
     j.set("status", Json::string(status));
     if (input) j.set("input", *input);
+    // A nested Text has no view of its own: measure its run inside the paragraph that draws it.
+    if (!nv && isTextHost(hostType)) {
+      if (auto span = nestedTextSpan(i)) j.set("textSpan", *span);
+    }
 
     // Declared (React) vs rendered (native) styles, normalized to one schema, with the differences.
     Json styles = Json::object();
@@ -649,7 +710,8 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
         chain.insert(chain.begin(), reactNodes[(size_t)h].get("style"));
       }
       auto type = str(rn.get("type"));
-      bool isText = isTextHost(type);
+      // Text inputs draw text too: their declared text styles are compared like a Text's.
+      bool isText = isTextHost(type) || (type && type->find("TextInput") != std::string::npos);
       auto size = layout ? layout : box;
       Json react = reactStyles(*rn.get("style"), chain, isText, size ? size->w : 0, size ? size->h : 0, rn.get("props"), type);
       Json native = nativeStyleOf(nv, type);
@@ -689,6 +751,7 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
       if (params.get("diffsOnly") && truthy(params.get("diffsOnly")) && styles.get("diffs")->a.empty()) continue;
       for (auto &kv : styles.o) j.set(kv.first, kv.second);
       if (nv && nv->get("screenFrame")) j.set("screenFrame", *nv->get("screenFrame"));
+      if (nv && nv->get("screenVisibleRect")) j.set("screenVisibleRect", *nv->get("screenVisibleRect"));
       joined.push(std::move(j));
       continue;
     }
@@ -728,6 +791,12 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
             }
             break;
           }
+        }
+      }
+      // SVG shapes: the geometry (fill path bounds without stroke) is the platform-independent frame.
+      if (auto st = nv->get("style")) {
+        if (auto svg = st->get("svg")) {
+          if (auto g = svg->get("geometry"); g && Rect::from(g)) nat.set("geometry", *g);
         }
       }
       j.set("native", std::move(nat));

@@ -152,6 +152,13 @@ function measure(res) {
       ['visible', rect(native.screenVisibleRect)],
       ['delta', j.delta ? `${str(delta.x) || 0},${str(delta.y) || 0} ${str(delta.w) || 0}×${str(delta.h) || 0}` : '-'],
     ];
+    if (native.geometry) rows.push(['geometry', `${rect(native.geometry)}   ${c.dim('SVG shape without stroke; compare uses this')}`]);
+    if (j.textSpan) {
+      const ts = obj(j.textSpan);
+      rows.push(['span', `${rect(ts.screenFrame)}   ${c.dim(`characters ${str(ts.start)}-${str(ts.end)} of its paragraph${arr(ts.rects).length > 1 ? `, ${arr(ts.rects).length} lines` : ''}`)}`]);
+    } else if (j.status === 'flattened') {
+      rows.push(['span', c.dim('nested Text without measurable runs in its paragraph')]);
+    }
     if (j.contentRect) rows.push(['content', rect(j.contentRect)]);
     if (j.input) rows.push(['input', inputText(j.input)]);
     const sd = arr(obj(j.styles).diffs).map(obj);
@@ -272,7 +279,12 @@ function action(res, position) {
     const state = p.input || r.input;
     const cover = p.issue ? c.red(` · ${issueText(p.issue)}`) : '';
     const kb = num(obj(p.keyboard).h) ? c.yellow(` · keyboard ${rect(p.keyboard)}`) : (p.keyboard === null ? ' · keyboard hidden' : '');
-    return `${header(res)} · ${verb} ${c.cyan(clean(r.testID))}${state ? ` · ${inputText(state)}` : ''}${kb}${cover}`;
+    const timing = num(p.unsettled) ? c.yellow(` · still moving after ${num(p.unsettled)} ms (judged on the last read)`) : '';
+    // Focused with no software keyboard: the platform is not showing one, so nothing can be covered.
+    const noKeyboard = (r.action === 'focus' || r.action === 'type') && state && obj(state).focused === true && p.keyboard === null
+      ? c.yellow(`\nThe field is focused but no software keyboard is on screen. On an iOS simulator a connected hardware keyboard hides it: turn it off in Device Hub (Device > Keyboard) or Simulator (I/O > Keyboard > Connect Hardware Keyboard). On Android, check the input method (for example Gboard's stylus handwriting mode).`)
+      : '';
+    return `${header(res)} · ${verb} ${c.cyan(clean(r.testID))}${state ? ` · ${inputText(state)}` : ''}${kb}${cover}${timing}${noKeyboard}`;
   }
   if (r.action !== 'scroll') return `${header(res)} · tapped ${c.cyan(clean(r.testID))}${r.handler ? c.dim(` (onPress of ${clean(r.handler)})`) : ''}`;
   const p = obj(position);
@@ -295,17 +307,17 @@ function compare(res, report, { all = false } = {}) {
   const shown = rows.filter((r) => all || r.status !== 'ok');
   const body = shown.length
     ? table(shown.map((r) => [
-      r.status === 'ok' ? c.green('ok') : r.status === 'off' ? c.red('OFF') : c.yellow('MISSING'),
+      r.status === 'ok' ? c.green('ok') : r.status === 'off' ? c.red('OFF') : r.status === 'unmeasurable' ? c.dim('n/a') : c.yellow('MISSING'),
       c.cyan(clean(r.id)),
       rect(r.ref),
-      r.app ? rect(r.app) : c.dim('not mounted'),
+      r.app ? rect(r.app) : r.status === 'unmeasurable' ? c.dim('nested Text: no frame of its own') : c.dim('not mounted'),
       fmt(r.delta),
     ]), ['', 'TEST ID', 'REFERENCE', 'APP', 'DELTA'])
     : '';
   const o = obj(report.offset);
   const ignored = num(report.ignored) ? ` · ${num(report.ignored)} ignored` : '';
   const shift = num(o.x) || num(o.y) ? c.dim(` · reference shifted by ${num(o.x)},${num(o.y)}`) : '';
-  const summary = `${rows.length} compared · ${n('ok')} ok · ${n('off')} off by more than ${num(report.tolerance)} (${clean(report.check)}) · ${n('missing')} missing${ignored}${shift}`;
+  const summary = `${rows.length} compared · ${n('ok')} ok · ${n('off')} off by more than ${num(report.tolerance)} (${clean(report.check)}) · ${n('missing')} missing${n('unmeasurable') ? ` · ${n('unmeasurable')} not measurable` : ''}${ignored}${shift}`;
   return `${header(res)} · ${summary}${body ? `\n${body}` : ''}`;
 }
 
@@ -336,9 +348,14 @@ function styles(res, { diffsOnly = false } = {}) {
     const diffs = new Set(arr(n.diffs).map(obj).map((d) => clean(d.prop)));
     let keys = [...new Set([...Object.keys(react), ...Object.keys(native)])].sort();
     if (diffsOnly) keys = keys.filter((k) => diffs.has(k) || [...diffs].some((d) => k.startsWith(d + '.')));
+    // Long values (SVG path data, point lists) are shortened so they do not stretch the table; --json has them whole.
+    const cell = (v) => {
+      const text = typeof v === 'string' ? v : Array.isArray(v) ? JSON.stringify(v) : null;
+      return text !== null && text.length > 40 ? c.dim(`${text.slice(0, 32)}… (${text.length} chars)`) : value(v);
+    };
     const rows = keys.map((k) => [
       diffs.has(k) ? c.red('≠') : k in react && k in native ? c.green('=') : c.dim('·'),
-      c.dim(clean(k)), value(react[k]), value(native[k]),
+      c.dim(clean(k)), cell(react[k]), cell(native[k]),
     ]);
     const count = diffs.size ? c.red(` · ${diffs.size} difference${diffs.size === 1 ? '' : 's'}`) : '';
     const head = `${c.bold(label(n))} ${c.dim(`${clean(n.type)} #${str(n.tag) || '-'} · ${clean(n.status)}`)}${count}`;

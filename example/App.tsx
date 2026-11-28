@@ -54,7 +54,7 @@ export default function App() {
             No numberOfLines here, the fixed height cuts the second line off
           </Text>
           <Text testID="nested-text" style={styles.wrapping}>
-            To <Text style={styles.bold}>Jordan Lee</Text> · 3310
+            To <Text testID="nested-bold" style={styles.bold}>Jordan Lee</Text> · 3310
           </Text>
           <TextInput
             testID="field-name"
@@ -66,7 +66,7 @@ export default function App() {
           />
           <Text testID="field-echo" style={styles.wrapping}>Name: {name}</Text>
           <Text testID="field-submitted" style={styles.wrapping}>Submitted: {submitted}</Text>
-          <TextInput testID="field-secret" secureTextEntry placeholder="Password" style={styles.field} />
+          <TextInput testID="field-secret" secureTextEntry placeholder="Password" placeholderTextColor="#9AA1AE" style={styles.field} />
           <Pressable testID="press-me" onPress={() => setPresses((n) => n + 1)} style={styles.button}>
             <Text testID="press-count">Pressed {presses}</Text>
           </Pressable>

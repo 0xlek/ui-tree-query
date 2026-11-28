@@ -126,3 +126,25 @@ test('parent links beat geometry for --ignore-within and containers', () => {
   const cyclic = referenceParents({ parents: { a: 'b', b: 'a' } });
   assert.equal(containerOf(parseReference({ a: [0, 0, 1, 1], b: [0, 0, 2, 2] }), 'a', () => false, cyclic), null);
 });
+
+test('appFrames: SVG geometry, nested Text spans, and nested Text without runs', () => {
+  const { appFrames, compare, glob } = require('../src/compare');
+  const frames = appFrames({
+    joined: [
+      { testID: 'arc', status: 'visible', native: { screenFrame: { x: 36, y: 709, w: 132, h: 132 }, geometry: { x: 44, y: 717, w: 116, h: 116 } } },
+      { testID: 'cents', status: 'flattened', textSpan: { screenFrame: { x: 180, y: 143, w: 34.5, h: 28 } } },
+      { testID: 'bare', status: 'flattened' },
+    ],
+  });
+  assert.deepEqual(frames.get('arc').rect, { x: 44, y: 717, w: 116, h: 116 });
+  assert.deepEqual(frames.get('cents').rect, { x: 180, y: 143, w: 34.5, h: 28 });
+  assert.equal(frames.get('bare').rect, null);
+  const ref = new Map([['arc', { x: 44, y: 717, w: 116, h: 116 }], ['cents', { x: 180.25, y: 143, w: 34.59, h: 28 }], ['bare', { x: 0, y: 0, w: 10, h: 10 }]]);
+  const report = compare(ref, frames);
+  assert.deepEqual(report.rows.map((r) => r.status), ['ok', 'ok', 'unmeasurable']);
+  assert.throws(() => compare(ref, frames, { align: 'bare' }), /nested Text/);
+  assert.ok(glob('Blue?Bottle*').test('Blue Bottle Coffee'));
+  assert.ok(!glob('a?c').test('ac'));
+  assert.ok(glob('ü?').test('üé'));
+  assert.ok(!glob('a.b').test('axb'));
+});
