@@ -15,7 +15,7 @@
     "test:e2e": "node scripts/test-e2e.js",
     "test:all": "npm test && npm run test:ios && npm run test:android && npm run test:e2e",
     "release": "scripts/release.sh",
-    "release:dry": "NODE_AUTH_TOKEN=${NODE_AUTH_TOKEN:-dry} scripts/publish.sh --dry-run"
+    "release:dry": "NODE_AUTH_TOKEN=${NODE_AUTH_TOKEN:-dry} scripts/publish.sh prod --dry-run"
   },
   "devDependencies": {
     "fast-check": "^3.23.2",

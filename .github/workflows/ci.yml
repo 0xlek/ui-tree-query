@@ -24,7 +24,24 @@ jobs:
       - run: npm ci
       - run: npm test
 
-  publish:
+  canary:
+    needs: test
+    if: github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    concurrency: canary
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - run: scripts/publish.sh canary
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  prod:
     needs: test
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
@@ -36,14 +53,12 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: 22
-          registry-url: https://npm.pkg.github.com
-          scope: '@0xlek'
       - name: Tag matches package versions
         run: |
           for ws in packages/ui-tree-query packages/ui-tree-query-cli; do
             v="$(node -p "require('./$ws/package.json').version")"
             [ "v$v" = "$GITHUB_REF_NAME" ] || { echo "$ws is $v, tag is $GITHUB_REF_NAME"; exit 1; }
           done
-      - run: scripts/publish.sh
+      - run: scripts/publish.sh prod
         env:
           NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

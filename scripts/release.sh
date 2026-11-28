@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Bumps both packages, commits, tags v<version> and pushes; the CI workflow tests and publishes the tag.
+# Prod release: bumps both packages, commits, tags v<version> and pushes; CI tests and publishes the tag.
 # Usage: scripts/release.sh <patch|minor|major|x.y.z>
 #        scripts/release.sh --current   (tag and push the current version as is)
 set -euo pipefail
