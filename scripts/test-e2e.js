@@ -6,6 +6,50 @@
 // Usage: node scripts/test-e2e.js [ios] [android]     (default: both)
 
 const assert = require('assert/strict');
+const zlib = require('zlib');
+
+/** Share of pixels that are not near-black in an 8- or 16-bit RGB/RGBA PNG; a blank frame is close to 0. */
+function inkShare(png) {
+  const width = png.readUInt32BE(16);
+  const height = png.readUInt32BE(20);
+  const bps = png[24] / 8; // bytes per sample
+  const channels = png[25] === 6 ? 4 : png[25] === 2 ? 3 : 0;
+  if ((bps !== 1 && bps !== 2) || !channels) throw new Error(`unsupported PNG (bit depth ${png[24]}, colour type ${png[25]})`);
+  const bpp = channels * bps;
+  const idat = [];
+  for (let i = 8; i + 8 <= png.length;) {
+    const len = png.readUInt32BE(i);
+    if (png.toString('ascii', i + 4, i + 8) === 'IDAT') idat.push(png.subarray(i + 8, i + 8 + len));
+    i += 12 + len;
+  }
+  const raw = zlib.inflateSync(Buffer.concat(idat));
+  const stride = width * bpp;
+  const prev = Buffer.alloc(stride);
+  const row = Buffer.alloc(stride);
+  let ink = 0;
+  for (let y = 0; y < height; y++) {
+    const off = y * (stride + 1);
+    const filter = raw[off];
+    for (let x = 0; x < stride; x++) {
+      const a = x >= bpp ? row[x - bpp] : 0;
+      const b = prev[x];
+      const c = x >= bpp ? prev[x - bpp] : 0;
+      let v = raw[off + 1 + x];
+      if (filter === 1) v += a;
+      else if (filter === 2) v += b;
+      else if (filter === 3) v += (a + b) >> 1;
+      else if (filter === 4) {
+        const pa = Math.abs(b - c), pb = Math.abs(a - c), pc = Math.abs(a + b - 2 * c);
+        v += pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+      }
+      row[x] = v & 0xff;
+    }
+    // High byte of each of R, G, B.
+    for (let x = 0; x < stride; x += bpp) if (row[x] > 16 || row[x + bps] > 16 || row[x + 2 * bps] > 16) ink++;
+    row.copy(prev);
+  }
+  return ink / (width * height);
+}
 const path = require('path');
 const { query, api, NoServer } = require(path.join(__dirname, '../packages/ui-tree-query-cli/src/client'));
 const { createServer } = require(path.join(__dirname, '../packages/ui-tree-query-cli/src/server'));
@@ -23,6 +67,7 @@ const EXPECTED = {
   'padded-fits': 'wraps', 'padded-cut': 'truncated', 'clip-mode': 'truncated', 'height-cut': 'truncated',
   // scroll content past the edge and nested Text are not layout problems
   'nested-text': 'fits', 'press-me': 'fits', chips: 'fits', 'chip-0': 'fits', 'chip-7': 'fits',
+  'field-name': 'fits', 'field-secret': 'fits',
 };
 const STATUS = { 'clipped-child': 'clipped', invisible: 'hidden', offscreen: 'offscreen', title: 'visible', 'box-a': 'visible' };
 const ELLIPSIS = { squeezed: true, 'truncated-2': true, 'padded-cut': true, 'clip-mode': false, 'height-cut': false };
@@ -53,7 +98,9 @@ async function main() {
   const results = {};
   try {
     for (const platform of platforms) {
-      // Start from a known state: the fixture list scrolled to the top.
+      // Start from a known state: no keyboard, the fixture list scrolled to the top.
+      await run(platform, 'blur', {});
+      await sleep(800);
       await run(platform, 'scroll', { testID: 'main', to: 'start' });
       await sleep(400);
       const fits = await run(platform, 'fits', { visibleOnly: false });
@@ -175,6 +222,64 @@ async function main() {
         assert.ok(Math.abs(x2 - x0) < 0.5, `chip-7 back at ${x2}, started at ${x0}`);
       });
 
+      // Text fields: type through the platform's input path, read the field back, and watch the keyboard.
+      const fieldOf = async (id) => {
+        const f = await run(platform, 'fits', { visibleOnly: false, match: { testID: id } });
+        return { node: f.result.nodes.find((n) => n.testID === id), keyboard: f.result.keyboard };
+      };
+      const textOf = async (id) => (await run(platform, 'measure', { visibleOnly: false, match: { testID: id } })).result.joined[0].text;
+      await run(platform, 'blur', {});
+      await sleep(800);
+      const typed = await run(platform, 'type', { testID: 'field-name', text: 'Ada', clear: true });
+      await sleep(400);
+      const nameAfterType = (await fieldOf('field-name')).node.input;
+      const echo1 = await textOf('field-echo');
+      await run(platform, 'type', { testID: 'field-name', text: ' Lovelace' });
+      await sleep(400);
+      const appended = (await fieldOf('field-name')).node.input;
+      await run(platform, 'type', { testID: 'field-name', text: 'Bo', clear: true });
+      await sleep(300);
+      await run(platform, 'type', { testID: 'field-name', text: '', submit: true });
+      await sleep(400);
+      const submittedText = await textOf('field-submitted');
+      await run(platform, 'type', { testID: 'field-secret', text: 'hunter2', clear: true });
+      await sleep(400);
+      const secret = (await fieldOf('field-secret')).node.input;
+      const notAField = await run(platform, 'type', { testID: 'press-me', text: 'x' });
+      check(`${platform}: type fires onChangeText and onSubmitEditing, and fields read back`, () => {
+        assert.equal(typed.result.ok, true, JSON.stringify(typed.result));
+        assert.equal(nameAfterType.text, 'Ada');
+        assert.equal(nameAfterType.focused, true);
+        assert.equal(echo1, 'Name: Ada');
+        assert.equal(appended.text, 'Ada Lovelace');
+        assert.equal(submittedText, 'Submitted: Bo');
+        assert.equal(secret.secure, true);
+        assert.equal(secret.length, 7);
+        assert.equal(secret.text, undefined, 'secure text is never reported');
+        assert.equal(notAField.result.ok, false);
+      });
+
+      await run(platform, 'focus', { testID: 'field-bottom' });
+      await sleep(1200);
+      const covered = await fieldOf('field-bottom');
+      await run(platform, 'blur', {});
+      await sleep(1200);
+      const uncovered = await fieldOf('field-bottom');
+      check(`${platform}: the keyboard is reported and a field behind it is under-keyboard`, () => {
+        if (process.env.ALLOW_FLOATING_KEYBOARD && !covered.keyboard) {
+          // A floating (stylus / handwriting) keyboard covers nothing; the field must then be fine.
+          assert.equal(covered.node.verdict, 'fits');
+          return;
+        }
+        assert.ok(covered.keyboard && covered.keyboard.h > 100, `keyboard ${JSON.stringify(covered.keyboard)} (a floating keyboard reports none; set ALLOW_FLOATING_KEYBOARD=1 to accept that)`);
+        assert.equal(covered.node.verdict, 'under-keyboard', JSON.stringify(covered.node.issues));
+        assert.equal(covered.node.status, 'keyboard');
+        assert.equal(covered.node.input.focused, true);
+        assert.equal(uncovered.keyboard, null);
+        assert.equal(uncovered.node.verdict, 'fits');
+        assert.equal(uncovered.node.input.focused, false);
+      });
+
       const ids = await run(platform, 'testids', { visibleOnly: false });
       check(`${platform}: testids lists every fixture test id once, in screen order`, () => {
         const list = ids.result.testIDs.map((e) => e.testID);
@@ -185,6 +290,7 @@ async function main() {
       });
 
       const shotTree = await run(platform, 'tree', { visibleOnly: false, screenshot: { scale: 1 } });
+      const png = await run(platform, 'screenshot', { scale: 1, format: 'png' });
       check(`${platform}: screenshot taken with the tree matches the screen exactly`, () => {
         const shot = shotTree.result.screenshot;
         const s = shotTree.result.native.screen;
@@ -195,6 +301,8 @@ async function main() {
         const bytes = Buffer.from(shot.image, 'base64');
         assert.ok(bytes.length > 5000, 'a real image, not a blank frame');
         assert.equal(bytes[0], 0xff, 'JPEG');
+        const ink = inkShare(Buffer.from(png.result.screenshot.image, 'base64'));
+        assert.ok(ink > 0.2, `the screenshot is blank (${(ink * 100).toFixed(1)}% non-zero bytes)`);
       });
 
       await run(platform, 'fps', { action: 'start', interval: 250 });

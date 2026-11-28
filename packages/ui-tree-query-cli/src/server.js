@@ -7,7 +7,7 @@ const { EventEmitter } = require('events');
 const { WebSocketServer } = require('ws');
 const { Registry, httpError } = require('./registry');
 
-const COMMANDS = new Set(['ping', 'tree', 'measure', 'fits', 'squeezed', 'testids', 'screenshot', 'fps', 'tap', 'scroll']);
+const COMMANDS = new Set(['ping', 'tree', 'measure', 'fits', 'squeezed', 'testids', 'screenshot', 'fps', 'tap', 'scroll', 'focus', 'type', 'blur']);
 const WEB_ROOT = path.join(__dirname, '..', 'web');
 const STATIC = { '/': 'index.html', '/app.js': 'app.js', '/geometry.js': 'geometry.js', '/style.css': 'style.css' };
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8' };
@@ -98,12 +98,38 @@ function validateAction(params, cmd) {
   return out;
 }
 
+/** focus: { testID, index? }; type: { testID, text, clear?, submit?, index? }; blur: { testID?, index? }. */
+function validateTextInput(params, cmd) {
+  const allowed = cmd === 'type' ? ['testID', 'index', 'text', 'clear', 'submit'] : ['testID', 'index'];
+  for (const k of Object.keys(params)) if (!allowed.includes(k)) throw httpError(400, `Unknown ${cmd} field "${k}"`);
+  const out = {};
+  if (params.testID !== undefined || cmd !== 'blur') {
+    if (typeof params.testID !== 'string' || !params.testID || params.testID.length > 256) throw httpError(400, `${cmd} needs a testID (1-256 characters)`);
+    out.testID = params.testID;
+  }
+  if (params.index !== undefined) {
+    if (!Number.isInteger(params.index) || params.index < 0 || params.index > 10000) throw httpError(400, 'index must be a whole number from 0 to 10000');
+    out.index = params.index;
+  }
+  if (cmd === 'type') {
+    if (typeof params.text !== 'string' || params.text.length > 10000) throw httpError(400, 'type needs text (a string of at most 10000 characters)');
+    out.text = params.text;
+    for (const k of ['clear', 'submit']) {
+      if (params[k] === undefined) continue;
+      if (typeof params[k] !== 'boolean') throw httpError(400, `${k} must be true or false`);
+      out[k] = params[k];
+    }
+  }
+  return out;
+}
+
 function validateParams(params, cmd) {
   if (params == null) params = {};
   if (typeof params !== 'object' || Array.isArray(params)) throw httpError(400, 'params must be a JSON object');
   if (cmd === 'screenshot') return validateScreenshot(params, 'params');
   if (cmd === 'fps') return validateFps(params);
   if (cmd === 'tap' || cmd === 'scroll') return validateAction(params, cmd);
+  if (cmd === 'focus' || cmd === 'type' || cmd === 'blur') return validateTextInput(params, cmd);
   const out = {};
   if (params.wraps !== undefined) {
     if (typeof params.wraps !== 'boolean') throw httpError(400, 'wraps must be true or false');

@@ -36,6 +36,12 @@ Commands
               (calls the onPress of the element or its nearest pressable ancestor)
   scroll      Scroll a ScrollView: uitq scroll <testID> [--to end|start] [--x n] [--y n] [--animated]
               (onScroll fires on both platforms; Android fires no momentum-end events for it)
+  focus       Focus a text field (shows the keyboard): uitq focus <testID>
+  type        Type like a keyboard does: uitq type <testID> "text" [--clear] [--submit]
+              (--submit presses return 300 ms after typing, once the app has re-rendered)
+              (fires onChangeText / onSubmitEditing; prints the field afterwards and whether
+              the keyboard covers it)
+  blur        Unfocus a field, or with no testID dismiss the keyboard: uitq blur [testID]
   compare     Compare frames with reference rectangles: uitq compare ref.json [--tolerance 1]
               [--align <testID>] [--check xywh] [--ignore 'glob,glob'] [--ignore-within 'glob']
               [--anchor left|any] [--verbose]; --ignore-within also skips everything inside a match;
@@ -116,6 +122,8 @@ async function main() {
       y: { type: 'string' },
       animated: { type: 'boolean', default: false },
       settle: { type: 'string', default: '300' },
+      clear: { type: 'boolean', default: false },
+      submit: { type: 'boolean', default: false },
       tolerance: { type: 'string', default: '1' },
       align: { type: 'string' },
       check: { type: 'string', default: 'xywh' },
@@ -235,6 +243,43 @@ async function main() {
       }
     }
     return console.log(format.action(res, position));
+  }
+
+  if (cmd === 'focus' || cmd === 'type' || cmd === 'blur') {
+    const testID = positionals[1] || o.testID;
+    if (!testID && cmd !== 'blur') throw new Error(cmd === 'type' ? 'Usage: uitq type <testID> "text" [--clear] [--submit]' : `Usage: uitq ${cmd} <testID>`);
+    const params = {};
+    if (testID) params.testID = testID;
+    if (o.index !== undefined) params.index = wholeNumber(o.index, '--index');
+    if (cmd === 'type') {
+      if (positionals[2] === undefined && !o.clear) throw new Error('Usage: uitq type <testID> "text" [--clear] [--submit]');
+      params.text = positionals[2] ?? '';
+      if (o.clear) params.clear = true;
+      if (o.submit) params.submit = true;
+    }
+    // Keyboards animate in and out; give it longer than a tap before reading the result back.
+    const settle = process.argv.some((a) => a === '--settle' || a.startsWith('--settle=')) ? wholeNumber(o.settle, '--settle') : 700;
+    // Like a person: type, let the app re-render, then press return. Pressing return in the same native
+    // turn would let onSubmitEditing see state from before the typed text.
+    const submitLater = cmd === 'type' && params.submit && (params.text || params.clear);
+    if (submitLater) delete params.submit;
+    let res = await query({ port, device, cmd, params, waitMs: Number(o.wait) * 1000 });
+    if (submitLater && res.result && res.result.ok === true) {
+      await new Promise((r) => setTimeout(r, 300));
+      res = await query({ port, device: res.device, cmd, params: { testID, ...(params.index !== undefined ? { index: params.index } : {}), text: '', submit: true }, waitMs: Number(o.wait) * 1000 });
+    }
+    if (o.json && !settle) return console.log(JSON.stringify(res, null, 2));
+    if (res.ok === false) throw new Error(res.error || 'The app returned an error');
+    if (!res.result || res.result.ok !== true) throw new Error((res.result && res.result.error) || `${cmd} failed`);
+    if (settle) await new Promise((r) => setTimeout(r, Math.min(settle, 10000)));
+    let after;
+    if (testID) {
+      const f = await query({ port, device: res.device, cmd: 'fits', params: { visibleOnly: false, match: { testID } }, waitMs: Number(o.wait) * 1000 });
+      const n = f.result && Array.isArray(f.result.nodes) ? f.result.nodes.find((x) => x.input) || f.result.nodes[0] : null;
+      after = { keyboard: f.result ? f.result.keyboard : undefined, input: n && n.input, issue: n && Array.isArray(n.issues) ? n.issues.find((i) => i.kind === 'under-keyboard') : undefined };
+    }
+    if (o.json) return console.log(JSON.stringify({ ...res, after }, null, 2));
+    return console.log(format.action(res, after));
   }
 
   if (cmd === 'compare') {

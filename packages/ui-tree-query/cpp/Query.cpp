@@ -105,14 +105,41 @@ struct NativeIndex {
   }
 };
 
-std::string statusOf(const Json *n, bool hasTag) {
+double overlap(const Rect &a, const Rect &b) {
+  double w = std::min(a.right(), b.right()) - std::max(a.x, b.x);
+  double h = std::min(a.bottom(), b.bottom()) - std::max(a.y, b.y);
+  return w > 0 && h > 0 ? w * h : 0;
+}
+
+// "keyboard": on screen, but every visible point is behind the on-screen keyboard (screen coordinates).
+std::string statusOf(const Json *n, bool hasTag, const std::optional<Rect> &keyboard = std::nullopt) {
   if (!n) return hasTag ? "flattened" : "not-mounted";
   if (isHidden(*n)) return "hidden";
   auto vis = Rect::from(n->get("visibleRect"));
   if (!vis) return "offscreen";
+  if (keyboard) {
+    auto sv = Rect::from(n->get("screenVisibleRect"));
+    if (sv && sv->area() > 0 && overlap(*sv, *keyboard) + kEps >= sv->area()) return "keyboard";
+  }
   auto frame = Rect::from(n->get("frame"));
   return frame && vis->area() + kEps < frame->area() ? "clipped" : "visible";
 }
+
+// Text field state reported by the platform: on the tagged view, or (iOS) on the UITextField /
+// UITextView the RN component view wraps.
+const Json *inputOf(const Json *n, int depth = 0) {
+  if (!n) return nullptr;
+  if (auto in = n->get("input"); in && in->isObj()) return in;
+  if (depth >= 3) return nullptr;
+  if (auto kids = n->get("children"); kids && kids->isArr()) {
+    for (auto &c : kids->a) {
+      if (auto in = inputOf(&c, depth + 1)) return in;
+    }
+  }
+  return nullptr;
+}
+
+bool shownStatus(const std::string &s) { return s == "visible" || s == "clipped" || s == "keyboard"; }
 
 // Test ids match exactly and case-sensitively; `*` matches any run of characters (e.g. "row-*").
 bool globMatch(const std::string &pattern, const std::string &s) {
@@ -161,7 +188,7 @@ bool matches(const Json &rn, const Json *m) {
 }
 
 // Ordered from most to least severe; the verdict is the most severe issue found.
-const char *const kSeverity[] = {"truncated", "squeezed", "exceeds-screen", "clipping-content", "overflowing", "wraps"};
+const char *const kSeverity[] = {"truncated", "squeezed", "under-keyboard", "exceeds-screen", "clipping-content", "overflowing", "wraps"};
 
 int severity(const std::string &kind) {
   int i = 0;
@@ -184,7 +211,8 @@ Json issue(const char *kind, std::initializer_list<std::pair<const char *, Json>
 constexpr int kScrollX = 1, kScrollY = 2;
 
 Json analyzeFit(const Json *nv, const Json &style, const Json &props, const std::optional<Rect> &reactBox, const std::optional<Rect> &frame,
-                bool clips, bool scroll, const std::optional<Rect> &painted, const std::optional<Rect> &screen, int scrollAxes) {
+                bool clips, bool scroll, const std::optional<Rect> &painted, const std::optional<Rect> &screen, int scrollAxes,
+                const Json *input = nullptr, const std::optional<Rect> &keyboard = std::nullopt) {
   Json issues = Json::array();
   Json fit = Json::object();
   std::optional<Rect> assigned = reactBox ? reactBox : frame;
@@ -260,6 +288,15 @@ Json analyzeFit(const Json *nv, const Json &style, const Json &props, const std:
                       sf->y >= screen->bottom();
       if (outside && !fullyOff) issues.push(issue("exceeds-screen", {{"screenFrame", sf->json()}}));
     }
+    // A text field the keyboard covers: the user cannot see what they type.
+    if (input && keyboard && sf && sf->area() > 0 && !isHidden(*nv)) {
+      double covered = overlap(*sf, *keyboard) / sf->area();
+      if (covered > 0.01) {
+        issues.push(issue("under-keyboard", {{"covered", Json::number(std::round(covered * 100) / 100)},
+                                             {"focused", Json::boolean(truthy(input->get("focused")))},
+                                             {"keyboard", keyboard->json()}}));
+      }
+    }
   }
 
   std::string verdict = "fits";
@@ -277,7 +314,7 @@ using NativeLookup = std::function<const Json *(const Json *)>;
 /// Every test id on screen: React hosts (with the native view they map to) plus native views that
 /// carry a test id but have no React host. Sorted top-to-bottom, left-to-right; repeats are counted.
 Json testIDs(const std::vector<size_t> &hosts, std::unordered_map<size_t, Json> &reactNodes, const NativeIndex &idx,
-             const NativeLookup &nativeOf, bool visibleOnly, const Json *match) {
+             const NativeLookup &nativeOf, bool visibleOnly, const Json *match, const std::optional<Rect> &keyboard) {
   struct Entry {
     Json json;
     std::string id;
@@ -286,7 +323,7 @@ Json testIDs(const std::vector<size_t> &hosts, std::unordered_map<size_t, Json> 
   std::vector<Entry> entries;
   std::unordered_set<const Json *> claimed;
   auto add = [&](Json e, const std::string &id, const std::string &status, std::optional<Rect> frame) {
-    if (visibleOnly && status != "visible" && status != "clipped") return;
+    if (visibleOnly && !shownStatus(status)) return;
     if (!matches(e, match)) return;
     entries.push_back({std::move(e), id, frame});
   };
@@ -297,7 +334,7 @@ Json testIDs(const std::vector<size_t> &hosts, std::unordered_map<size_t, Json> 
     if (nv) claimed.insert(nv);
     auto id = str(rn.get("testID"));
     if (!id) continue;
-    std::string status = statusOf(nv, rn.get("tag") != nullptr);
+    std::string status = statusOf(nv, rn.get("tag") != nullptr, keyboard);
     Json e = Json::object();
     e.set("testID", Json::string(*id));
     auto source = str(rn.get("testIDSource"));
@@ -315,7 +352,7 @@ Json testIDs(const std::vector<size_t> &hosts, std::unordered_map<size_t, Json> 
   for (const Json *nv : idx.withTestID) {
     if (claimed.count(nv)) continue;
     auto id = str(nv->get("testID"));
-    std::string status = statusOf(nv, true);
+    std::string status = statusOf(nv, true, keyboard);
     Json e = Json::object();
     e.set("testID", Json::string(*id));
     e.set("source", Json::string("native-only"));
@@ -367,6 +404,8 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
   }
   std::optional<Rect> screen;
   if (auto s = native.get("screen"); s && s->isObj()) screen = Rect{0, 0, num(s->get("w")), num(s->get("h"))};
+  std::optional<Rect> keyboard;
+  if (auto k = Rect::from(native.get("keyboard")); k && k->w > 0 && k->h > 0 && std::isfinite(k->area())) keyboard = k;
 
   auto nativeOf = [&](const Json *tag) -> const Json * {
     auto t = asInt(tag);
@@ -549,8 +588,12 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
     const Json &rn = reactNodes[i];
     auto tagJ = rn.get("tag");
     const Json *nv = nativeOf(tagJ);
-    std::string status = statusOf(nv, tagJ != nullptr);
-    if (status == "visible" || status == "clipped") shown.insert(i);
+    std::string status = statusOf(nv, tagJ != nullptr, keyboard);
+    if (shownStatus(status)) shown.insert(i);
+    // Only a text input host takes the state of the field it wraps; containers never inherit it.
+    auto hostType = str(rn.get("type"));
+    const Json *input = hostType && hostType->find("TextInput") != std::string::npos ? inputOf(nv)
+                        : (nv && nv->get("input") && nv->get("input")->isObj() ? nv->get("input") : nullptr);
     if (visibleOnly && !shown.count(i)) continue;
     if (!matches(rn, match)) continue;
 
@@ -558,7 +601,7 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
     auto box = Rect::from(rn.get("box"));
     const HostGeom &g = geom[i];
     Json fit = analyzeFit(nv, *rn.get("style"), *rn.get("props"), box ? box : layout, g.frame, g.clips, g.scroll,
-                          g.inSvg ? std::nullopt : g.painted, screen, g.inSvg ? kScrollX | kScrollY : g.scrollAxes);
+                          g.inSvg ? std::nullopt : g.painted, screen, g.inSvg ? kScrollX | kScrollY : g.scrollAxes, input, keyboard);
     std::string verdict = *str(fit.get("verdict"));
     if (cmd == "squeezed" && (verdict == "fits" || (verdict == "wraps" && !wraps))) continue;
 
@@ -567,6 +610,7 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
       if (auto v = rn.get(k)) j.set(k, *v);
     }
     j.set("status", Json::string(status));
+    if (input) j.set("input", *input);
 
     if (fitCmd) {
       j.set("verdict", Json::string(verdict));
@@ -648,6 +692,7 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
     out.set("native", std::move(native));
   }
   if (screen) out.set("screen", size(screen->w, screen->h));
+  out.set("keyboard", keyboard ? keyboard->json() : Json());
 
   // Test ids used by more than one mounted React host make selectors ambiguous; report them.
   std::unordered_map<std::string, int> testIDCount;
@@ -666,7 +711,7 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
   if (!duplicates.a.empty()) out.set("duplicateTestIDs", duplicates);
 
   if (cmd == "testids") {
-    out.set("testIDs", testIDs(hosts, reactNodes, idx, nativeOf, visibleOnly, params.get("match")));
+    out.set("testIDs", testIDs(hosts, reactNodes, idx, nativeOf, visibleOnly, params.get("match"), keyboard));
     return out;
   }
   out.set(fitCmd ? "nodes" : "joined", std::move(joined));

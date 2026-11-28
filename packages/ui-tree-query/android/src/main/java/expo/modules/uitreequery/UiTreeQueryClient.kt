@@ -183,6 +183,13 @@ object UiTreeQueryClient {
           reply()
         }
       }
+      "focus", "type", "blur" -> {
+        params.remove("cmd")
+        val result = try { TextInputs.command(cmd, params, currentActivity()) } catch (t: Throwable) {
+          JSONObject().put("ok", false).put("error", t.message ?: t.toString())
+        }
+        socket.send("{\"type\":\"response\",\"id\":$id,\"ok\":true,\"platform\":\"android\",\"result\":$result}")
+      }
       "tap", "scroll" -> {
         params.put("action", cmd)
         params.remove("cmd")

@@ -28,11 +28,11 @@ object NativeTree {
       val inWindow = IntArray(2).also { root.getLocationInWindow(it) }
       root to floatArrayOf((onScreen[0] - inWindow[0]).toFloat(), (onScreen[1] - inWindow[1]).toFloat())
     }
-    return snapshot(roots, dm.density, dm.widthPixels, dm.heightPixels, visibleOnly)
+    return snapshot(roots, dm.density, dm.widthPixels, dm.heightPixels, visibleOnly, TextInputs.keyboardPx(activity))
   }
 
   /** Snapshot of the given root views, each with its window's offset on screen in pixels. */
-  fun snapshot(roots: List<Pair<View, FloatArray>>, density: Float, screenWidthPx: Int, screenHeightPx: Int, visibleOnly: Boolean): JSONObject {
+  fun snapshot(roots: List<Pair<View, FloatArray>>, density: Float, screenWidthPx: Int, screenHeightPx: Int, visibleOnly: Boolean, keyboardPx: IntArray? = null): JSONObject {
     val d = if (density.isFinite() && density > 0f) density else 1f
     val windows = JSONArray()
     for ((root, origin) in roots) {
@@ -40,8 +40,12 @@ object NativeTree {
       val clip = RectF(inWindow[0].toFloat(), inWindow[1].toFloat(), (inWindow[0] + root.width).toFloat(), (inWindow[1] + root.height).toFloat())
       walk(root, clip, floatArrayOf(finite(origin.getOrElse(0) { 0f }), finite(origin.getOrElse(1) { 0f })), 0f, 0f, d, visibleOnly, 0)?.let { windows.put(it) }
     }
+    val keyboard = keyboardPx?.takeIf { it.size == 4 }?.let {
+      JSONObject().put("x", r1(it[0] / d)).put("y", r1(it[1] / d)).put("w", r1(it[2] / d)).put("h", r1(it[3] / d))
+    }
     return JSONObject()
       .put("windows", windows)
+      .put("keyboard", keyboard ?: JSONObject.NULL)
       .put("screen", JSONObject().put("w", r1(screenWidthPx / d)).put("h", r1(screenHeightPx / d)).put("scale", r1(d)))
   }
 
@@ -135,7 +139,9 @@ object NativeTree {
     // #RRGGBBAA, the same order iOS reports (Android ints are AARRGGBB).
     (v.background as? ColorDrawable)?.let { node.put("backgroundColor", String.format("#%08X", (it.color shl 8) or (it.color ushr 24))) }
     if (!v.matrix.isIdentity) node.put("transformed", true)
-    (try { textMetrics(v, d) } catch (_: Throwable) { null })?.let {
+    TextInputs.info(v)?.let { node.put("input", it) }
+    // Text fields scroll their text instead of wrapping or truncating it: no text metrics for them.
+    (if (v is android.widget.EditText) null else try { textMetrics(v, d) } catch (_: Throwable) { null })?.let {
       val content = RectF(frame.left + v.paddingLeft, frame.top + v.paddingTop, frame.right - v.paddingRight, frame.bottom - v.paddingBottom)
       node.put("textMetrics", it.put("textFrame", rect(content, d)))
     }

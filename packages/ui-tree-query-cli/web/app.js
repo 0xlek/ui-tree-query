@@ -181,6 +181,8 @@ function setModel(id, res) {
   const joinedByTag = new Map(joined.filter((j) => Number.isInteger(j.tag)).map((j) => [j.tag, j]));
   const screen = obj(obj(result.native).screen);
   const model = { res, nodes, joined, joinedByTag, screen: { w: fin(screen.w) ? screen.w : 0, h: fin(screen.h) ? screen.h : 0, scale: fin(screen.scale) ? screen.scale : null }, image: null };
+  // The software keyboard is another process's window: it is not in the screenshot, so mark it.
+  model.keyboard = G.rect(obj(result.native).keyboard) || G.rect(result.keyboard);
   const shot = obj(result.screenshot);
   if (typeof shot.image === 'string' && shot.image && !shot.error) {
     const img = new Image();
@@ -447,6 +449,26 @@ function draw(model) {
   ctx.lineWidth = 2 * px;
   ctx.strokeStyle = cssVar('--accent');
   ctx.strokeRect(0, 0, screenRect.w, screenRect.h);
+
+  // Last, so element labels never cover the keyboard marker.
+  if (model.keyboard && model.keyboard.w > 0 && model.keyboard.h > 0) {
+    const kb = model.keyboard;
+    ctx.save();
+    ctx.fillStyle = 'rgba(10,15,19,0.35)';
+    ctx.fillRect(kb.x, kb.y, kb.w, kb.h);
+    ctx.setLineDash([4 * px, 3 * px]);
+    ctx.lineWidth = 1.5 * px;
+    ctx.strokeStyle = '#fff';
+    ctx.strokeRect(kb.x, kb.y, kb.w, kb.h);
+    ctx.font = `600 ${12 * px}px ui-monospace, Menlo, monospace`;
+    const text = `keyboard ${n1(kb.w)}×${n1(kb.h)} at y ${n1(kb.y)}`;
+    ctx.fillStyle = 'rgba(10,15,19,0.85)';
+    ctx.fillRect(kb.x + 4 * px, kb.y + 4 * px, ctx.measureText(text).width + 8 * px, 18 * px);
+    ctx.fillStyle = '#fff';
+    ctx.textBaseline = 'top';
+    ctx.fillText(text, kb.x + 8 * px, kb.y + 7 * px);
+    ctx.restore();
+  }
 }
 
 // ----- results -----

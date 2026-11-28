@@ -16,7 +16,7 @@ const clean = (s) => str(s).replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ');
 
 const VERDICT_COLOR = {
   truncated: c.red, squeezed: c.magenta, 'exceeds-screen': c.magenta, 'clipping-content': c.yellow,
-  overflowing: c.yellow, wraps: c.blue, fits: c.green,
+  overflowing: c.yellow, wraps: c.blue, fits: c.green, 'under-keyboard': c.red,
 };
 const visibleLen = (s) => String(s).replace(/\x1b\[[0-9;]*m/g, '').length;
 const pad = (s, n) => String(s) + ' '.repeat(Math.max(0, n - visibleLen(s)));
@@ -61,6 +61,7 @@ function issueText(i) {
     case 'overflowing': case 'clipping-content': return Object.entries(obj(o.by)).filter(([, v]) => num(v) > 0).map(([k, v]) => `${clean(k)} +${v}`).join(' ') || clean(o.kind);
     case 'exceeds-screen': return `at ${rect(o.screenFrame)}`;
     case 'wraps': return `natural w ${str(o.naturalWidth) || '?'} in ${str(o.hasWidth) || '?'}`;
+    case 'under-keyboard': return `${Math.round((num(o.covered) ?? 0) * 100)}% behind the keyboard${o.focused === true ? ', focused' : ''}`;
     default: return clean(o.kind) || '?';
   }
 }
@@ -104,7 +105,22 @@ function devices(list) {
 
 function header(res) {
   const r = obj(res);
-  return c.dim(`${clean(r.device) || '?'} · ${clean(r.app) || ''} · ${num(r.ms) === null ? '?' : r.ms} ms`);
+  const kb = obj(obj(r.result).keyboard);
+  const keyboard = num(kb.h) ? ` · keyboard ${rect(kb)}` : '';
+  return c.dim(`${clean(r.device) || '?'} · ${clean(r.app) || ''} · ${num(r.ms) === null ? '?' : r.ms} ms`) + (keyboard ? c.yellow(keyboard) : '');
+}
+
+/** One line for a text field: its text (or length when secure), focus, selection and placeholder. */
+function inputText(input) {
+  const i = obj(input);
+  const text = i.secure === true ? `secure, ${num(i.length) ?? '?'} characters` : `"${clean(i.text)}"`;
+  const sel = obj(i.selection);
+  const parts = [text, i.focused === true ? c.cyan('focused') : 'not focused'];
+  if (num(sel.start) !== null) parts.push(`selection ${num(sel.start)}-${num(sel.end)}`);
+  if (i.placeholder) parts.push(`placeholder "${clean(i.placeholder)}"`);
+  if (i.editable === false) parts.push('read-only');
+  if (i.multiline === true) parts.push('multiline');
+  return parts.join(' · ');
 }
 
 function errors(res) {
@@ -137,6 +153,7 @@ function measure(res) {
       ['delta', j.delta ? `${str(delta.x) || 0},${str(delta.y) || 0} ${str(delta.w) || 0}×${str(delta.h) || 0}` : '-'],
     ];
     if (j.contentRect) rows.push(['content', rect(j.contentRect)]);
+    if (j.input) rows.push(['input', inputText(j.input)]);
     if (fit.natural) rows.push(['text', `natural ${size(fit.natural)}   wrapped ${size(fit.wrapped)}   lines ${str(fit.lines) || '?'}/${str(fit.renderedLines) || '?'}`]);
     return `${c.bold(label(j))} ${c.dim(`${clean(j.type)} #${str(j.tag) || '?'}`)}\n` + rows.map(([k, v]) => `  ${c.dim(pad(k, 8))} ${v}`).join('\n');
   });
@@ -246,6 +263,15 @@ function ping(res) {
 /** `position`: for scroll, { offset, max, requested } read back from the app after it settled. */
 function action(res, position) {
   const r = obj(obj(res).result);
+  if (r.action === 'blur' && !r.testID) return `${header(res)} · dismissed the keyboard`;
+  if (r.action === 'focus' || r.action === 'type' || r.action === 'blur') {
+    const verb = { focus: 'focused', type: 'typed into', blur: 'blurred' }[r.action];
+    const p = obj(position);
+    const state = p.input || r.input;
+    const cover = p.issue ? c.red(` · ${issueText(p.issue)}`) : '';
+    const kb = num(obj(p.keyboard).h) ? c.yellow(` · keyboard ${rect(p.keyboard)}`) : (p.keyboard === null ? ' · keyboard hidden' : '');
+    return `${header(res)} · ${verb} ${c.cyan(clean(r.testID))}${state ? ` · ${inputText(state)}` : ''}${kb}${cover}`;
+  }
   if (r.action !== 'scroll') return `${header(res)} · tapped ${c.cyan(clean(r.testID))}${r.handler ? c.dim(` (onPress of ${clean(r.handler)})`) : ''}`;
   const p = obj(position);
   const at = (o) => `${r1(num(obj(o).x) ?? 0)},${r1(num(obj(o).y) ?? 0)}`;
@@ -281,4 +307,4 @@ function compare(res, report, { all = false } = {}) {
   return `${header(res)} · ${summary}${body ? `\n${body}` : ''}`;
 }
 
-module.exports = { c, devices, fits, squeezed: fits, measure, tree, ping, testids, fps, action, compare, issueText, rect, clean };
+module.exports = { c, devices, fits, squeezed: fits, measure, tree, ping, testids, fps, action, compare, issueText, inputText, rect, clean };

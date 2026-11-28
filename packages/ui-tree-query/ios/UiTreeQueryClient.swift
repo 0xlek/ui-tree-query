@@ -68,6 +68,7 @@ final class UiTreeQueryClient: NSObject {
     DispatchQueue.main.async {
       guard !self.started else { return }
       self.started = true
+      TextInputs.startTracking()
       self.connect()
     }
   }
@@ -134,6 +135,10 @@ final class UiTreeQueryClient: NSObject {
         let result = shot.map { Self.withField(body, "screenshot", $0) } ?? body
         self?.send(t, raw: "{\"type\":\"response\",\"id\":\(id),\"ok\":true,\"platform\":\"ios\",\"result\":\(result)}")
       }
+    case "focus", "type", "blur":
+      params.removeValue(forKey: "cmd")
+      let result = Self.json(TextInputs.command(cmd, params)) ?? "{\"ok\":false,\"error\":\"result not serializable\"}"
+      send(t, raw: "{\"type\":\"response\",\"id\":\(id),\"ok\":true,\"platform\":\"ios\",\"result\":\(result)}")
     case "tap", "scroll":
       params["action"] = cmd
       params.removeValue(forKey: "cmd")

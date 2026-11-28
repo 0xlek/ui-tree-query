@@ -442,6 +442,59 @@ TEST(query_scroll_svg_and_nested_text_are_not_false_positives) {
   CHECK(find(*sqw.get("nodes"), "para"));
 }
 
+TEST(query_keyboard_covers_text_fields) {
+  // Screen 400x800 with a keyboard over the bottom 300. An iOS-style wrapper (110) holds the field
+  // view with the input state; 111 is a focused Android-style field half under the keyboard; 112 is
+  // a plain view fully under it; 113 is a field above it.
+  std::string in = R"(,"input":{"text":"hi","length":2,"focused":true,"secure":false})";
+  std::string native = std::string("{\"screen\":{\"w\":400,\"h\":800},\"keyboard\":{\"x\":0,\"y\":500,\"w\":400,\"h\":300},\"windows\":[") +
+                       nv(1, 0, 0, 400, 800, "",
+                          nv(110, 20, 600, 200, 40, "", nv(0, 20, 600, 200, 40, in)) + "," +
+                          nv(111, 20, 480, 200, 40, R"(,"input":{"length":3,"focused":false,"secure":true})") + "," +
+                          nv(112, 20, 700, 200, 40) + "," +
+                          nv(113, 20, 100, 200, 40, R"(,"input":{"text":"","length":0,"focused":false})")) + "]}";
+  std::string r = react({
+      fiber(-1, 3, nullptr, 0, "null"),
+      fiber(0, 5, "RCTSinglelineTextInputView", 110, R"({"testID":"covered"})", arr4(20, 600, 200, 40)),
+      fiber(0, 5, "AndroidTextInput", 111, R"({"testID":"half"})", arr4(20, 480, 200, 40)),
+      fiber(0, 5, "RCTView", 112, R"({"testID":"plain"})", arr4(20, 700, 200, 40)),
+      fiber(0, 5, "AndroidTextInput", 113, R"({"testID":"above"})", arr4(20, 100, 200, 40)),
+  });
+  Json j = query("fits", "{}", native, r);
+  auto nodes = j.get("nodes");
+  auto node = [&](const char *id) { return find(*nodes, id); };
+  CHECK_EQ(num(at(&j, {"keyboard", "y"})), 500);
+  CHECK_EQ(str(at(node("covered"), {"status"})), "keyboard");
+  CHECK_EQ(str(at(node("covered"), {"verdict"})), "under-keyboard");
+  CHECK_EQ(num(at(&node("covered")->get("issues")->a[0], {"covered"})), 1);
+  CHECK(at(&node("covered")->get("issues")->a[0], {"focused"})->b);
+  CHECK_EQ(str(at(node("covered"), {"input", "text"})), "hi");  // lifted from the wrapped field
+  CHECK_EQ(str(at(node("half"), {"status"})), "visible");
+  CHECK_EQ(num(at(&node("half")->get("issues")->a[0], {"covered"})), 0.5);
+  CHECK(at(node("half"), {"input", "text"}) == nullptr);  // secure: length only
+  CHECK_EQ(str(at(node("plain"), {"status"})), "keyboard");
+  CHECK_EQ(str(at(node("plain"), {"verdict"})), "fits");  // only text fields get under-keyboard
+  CHECK_EQ(str(at(node("above"), {"verdict"})), "fits");
+
+  Json sq = query("squeezed", "{}", native, r);
+  CHECK(find(*sq.get("nodes"), "covered") && find(*sq.get("nodes"), "half") && !find(*sq.get("nodes"), "plain"));
+  // A plain container above a field never inherits its input state.
+  std::string nested = std::string("{\"screen\":{\"w\":400,\"h\":800},\"keyboard\":{\"x\":0,\"y\":500,\"w\":400,\"h\":300},\"windows\":[") +
+                       nv(1, 0, 0, 400, 800, "", nv(120, 0, 0, 400, 800, "", nv(0, 20, 600, 200, 40, in))) + "]}";
+  Json c = query("fits", "{}", nested, react({fiber(-1, 3, nullptr, 0, "null"), fiber(0, 5, "RNCSafeAreaView", 120, R"({"testID":"wrap"})", arr4(0, 0, 400, 800))}));
+  CHECK_EQ(str(at(find(*c.get("nodes"), "wrap"), {"verdict"})), "fits");
+  CHECK(at(find(*c.get("nodes"), "wrap"), {"input"}) == nullptr);
+  Json ids = query("testids", "{}", native, r);
+  CHECK_EQ(str(at(find(*ids.get("testIDs"), "plain"), {"status"})), "keyboard");
+
+  // No keyboard: null in the output, nothing covered.
+  std::string noKb = native;
+  noKb.replace(noKb.find("{\"x\":0,\"y\":500,\"w\":400,\"h\":300}"), std::string("{\"x\":0,\"y\":500,\"w\":400,\"h\":300}").size(), "null");
+  Json k = query("fits", "{}", noKb, r);
+  CHECK(k.get("keyboard") && k.get("keyboard")->t == Json::T::Null);
+  CHECK_EQ(str(at(find(*k.get("nodes"), "covered"), {"verdict"})), "fits");
+}
+
 TEST(query_match_filters) {
   std::string native = window(nv(70, 0, 0, 10, 10) + "," + nv(71, 0, 20, 10, 10));
   std::string r = react({

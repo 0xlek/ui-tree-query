@@ -126,3 +126,16 @@ test('rects are rounded, cut single lines report width, scroll reports where it 
   assert.doesNotMatch(format.action(res, { offset: { x: 0, y: 400 }, max: { x: 0, y: 900 }, requested: { y: 400 } }), /clamped/);
   assert.match(format.action({ ...res, result: { ok: true, action: 'tap', testID: 'go', handler: 'Pressable' } }), /tapped go/);
 });
+
+test('text fields, the keyboard and under-keyboard issues', () => {
+  assert.equal(format.inputText({ text: 'Bo', length: 2, focused: true, selection: { start: 2, end: 2 }, placeholder: 'Name' }), '"Bo" · focused · selection 2-2 · placeholder "Name"');
+  assert.equal(format.inputText({ secure: true, length: 7, focused: false }), 'secure, 7 characters · not focused');
+  assert.equal(format.issueText({ kind: 'under-keyboard', covered: 0.5, focused: true }), '50% behind the keyboard, focused');
+  const res = { device: 'ios-1', app: 'A', ms: 3, result: { ok: true, action: 'type', testID: 'name', input: { text: 'B', length: 1 } } };
+  const out = format.action(res, { keyboard: { x: 0, y: 500, w: 390, h: 344 }, input: { text: 'Bo', length: 2, focused: true }, issue: { kind: 'under-keyboard', covered: 1, focused: true } });
+  assert.match(out, /typed into name · "Bo" · focused · keyboard 0,500 390×344 · 100% behind the keyboard, focused/);
+  assert.match(format.action({ ...res, result: { ok: true, action: 'blur' } }), /dismissed the keyboard/);
+  assert.match(format.action({ ...res, result: { ok: true, action: 'blur', testID: 'name' } }, { keyboard: null }), /blurred name.*keyboard hidden/);
+  assert.match(format.fits({ device: 'd', result: { keyboard: { x: 0, y: 500, w: 390, h: 344 }, nodes: [] } }), /keyboard 0,500 390×344/);
+  for (const v of [{}, { input: 5 }, { input: { text: {} } }]) assert.doesNotMatch(format.inputText(v.input), CONTROL);
+});

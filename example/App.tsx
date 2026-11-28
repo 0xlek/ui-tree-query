@@ -1,9 +1,11 @@
 import { useState } from 'react';
-import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 
 export default function App() {
   const [presses, setPresses] = useState(0);
+  const [name, setName] = useState('');
+  const [submitted, setSubmitted] = useState('');
   return (
     <SafeAreaProvider>
       <SafeAreaView style={styles.container}>
@@ -50,6 +52,17 @@ export default function App() {
           <Text testID="nested-text" style={styles.wrapping}>
             To <Text style={styles.bold}>Jordan Lee</Text> · 3310
           </Text>
+          <TextInput
+            testID="field-name"
+            value={name}
+            onChangeText={setName}
+            onSubmitEditing={() => setSubmitted(name)}
+            placeholder="Your name"
+            style={styles.field}
+          />
+          <Text testID="field-echo" style={styles.wrapping}>Name: {name}</Text>
+          <Text testID="field-submitted" style={styles.wrapping}>Submitted: {submitted}</Text>
+          <TextInput testID="field-secret" secureTextEntry placeholder="Password" style={styles.field} />
           <Pressable testID="press-me" onPress={() => setPresses((n) => n + 1)} style={styles.button}>
             <Text testID="press-count">Pressed {presses}</Text>
           </Pressable>
@@ -63,6 +76,8 @@ export default function App() {
           <View testID="invisible" style={[styles.box, { opacity: 0 }]} />
           <View testID="offscreen" style={styles.offscreen} />
         </ScrollView>
+        {/* Pinned to the bottom with no keyboard avoidance: the keyboard covers it. */}
+        <TextInput testID="field-bottom" placeholder="Covered by the keyboard" style={[styles.field, styles.bottomField]} />
       </SafeAreaView>
     </SafeAreaProvider>
   );
@@ -83,6 +98,8 @@ const styles = StyleSheet.create({
   wrapping: { width: 160, marginHorizontal: 20, marginTop: 20, fontSize: 16 },
   padded: { width: 200, padding: 24, marginHorizontal: 20, marginTop: 20, fontSize: 16, backgroundColor: '#dde' },
   bold: { fontWeight: '700' },
+  field: { marginHorizontal: 20, marginTop: 20, height: 40, paddingHorizontal: 10, borderWidth: 1, borderColor: '#999', borderRadius: 6, backgroundColor: '#fff', fontSize: 16 },
+  bottomField: { position: 'absolute', left: 0, right: 0, bottom: 16 },
   button: { marginHorizontal: 20, marginTop: 20, padding: 12, borderRadius: 8, backgroundColor: '#cde', alignSelf: 'flex-start' },
   chips: { marginTop: 20, height: 40 },
   chipsContent: { gap: 10, paddingHorizontal: 20 },

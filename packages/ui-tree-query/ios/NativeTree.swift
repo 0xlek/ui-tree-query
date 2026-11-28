@@ -8,16 +8,31 @@ enum NativeTree {
   /// refuses documents nested deeper than 512, which would otherwise drop the whole snapshot.
   static let maxDepth = 240
 
-  static func snapshot(visibleOnly: Bool) -> [String: Any] {
+  /// The scenes the user is looking at: foreground-active ones, else foreground-inactive ones, else
+  /// any. A rotated or relaunched app can keep a background scene whose stale windows draw black.
+  static func visibleScenes() -> [UIWindowScene] {
+    let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+    for state in [UIScene.ActivationState.foregroundActive, .foregroundInactive] {
+      let match = scenes.filter { $0.activationState == state }
+      if !match.isEmpty { return match }
+    }
+    return scenes
+  }
+
+  /// Windows of the visible scenes (without the FPS overlay) with their origin on screen, and the screen.
+  static func visibleWindows() -> (windows: [(UIWindow, CGPoint)], screen: UIScreen?) {
     var windows: [(UIWindow, CGPoint)] = []
-    var screen: UIScreen?
-    for scene in UIApplication.shared.connectedScenes {
-      guard let ws = scene as? UIWindowScene else { continue }
-      if screen == nil || ws.activationState == .foregroundActive { screen = ws.screen }
+    let scenes = visibleScenes()
+    for ws in scenes {
       for w in ws.windows where w.accessibilityIdentifier != FpsMeter.overlayIdentifier {
         windows.append((w, w.convert(CGPoint.zero, to: ws.screen.coordinateSpace)))
       }
     }
+    return (windows, scenes.first?.screen)
+  }
+
+  static func snapshot(visibleOnly: Bool) -> [String: Any] {
+    let (windows, screen) = visibleWindows()
     return snapshot(windows: windows, screenSize: screen.map { ($0.bounds.size, $0.scale) }, visibleOnly: visibleOnly)
   }
 
@@ -31,7 +46,7 @@ enum NativeTree {
         nodes.append(node)
       }
     }
-    var result: [String: Any] = ["windows": nodes]
+    var result: [String: Any] = ["windows": nodes, "keyboard": TextInputs.keyboard ?? NSNull()]
     if let (size, scale) = screenSize {
       result["screen"] = ["w": finite(size.width), "h": finite(size.height), "scale": finite(scale)]
     }
@@ -101,6 +116,7 @@ enum NativeTree {
     if v.layer.borderWidth > 0 { node["borderWidth"] = finite(v.layer.borderWidth) }
     if !CATransform3DIsIdentity(v.layer.transform) { node["transformed"] = true }
     if let text = textMetrics(v, window: window) { node["textMetrics"] = text }
+    if let input = TextInputs.info(v) { node["input"] = input }
     return node
   }
 

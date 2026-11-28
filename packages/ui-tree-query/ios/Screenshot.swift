@@ -17,15 +17,14 @@ enum Screenshot {
   }
 
   static func capture(_ options: Options) -> [String: Any] {
-    var windows: [(UIWindow, CGPoint)] = []
-    var screen: UIScreen?
-    for scene in UIApplication.shared.connectedScenes {
-      guard let ws = scene as? UIWindowScene, ws.activationState == .foregroundActive || screen == nil else { continue }
-      screen = ws.screen
-      for w in ws.windows where w.accessibilityIdentifier != FpsMeter.overlayIdentifier { windows.append((w, w.convert(CGPoint.zero, to: ws.screen.coordinateSpace))) }
-    }
+    let (windows, screen) = NativeTree.visibleWindows()
     guard let screen else { return ["error": "no screen"] }
     return capture(windows: windows, screenSize: screen.bounds.size, options: options)
+  }
+
+  static func isKeyboardHost(_ w: UIWindow) -> Bool {
+    let name = String(describing: type(of: w))
+    return name.hasPrefix("UITextEffects") || name.hasPrefix("UIRemoteKeyboard")
   }
 
   static func capture(windows: [(UIWindow, CGPoint)], screenSize: CGSize, options: Options) -> [String: Any] {
@@ -39,8 +38,11 @@ enum Screenshot {
     let image = UIGraphicsImageRenderer(size: size, format: format).image { ctx in
       UIColor.black.setFill()
       ctx.fill(CGRect(origin: .zero, size: size))
+      // UIKit's keyboard host windows (UITextEffectsWindow, UIRemoteKeyboardWindow) appear once a text
+      // field has been used; drawHierarchy paints them opaque black over the app, and the keyboard
+      // itself lives in another process and cannot be drawn from here anyway.
       for (window, origin) in windows.sorted(by: { $0.0.windowLevel < $1.0.windowLevel })
-        where !window.isHidden && window.alpha > 0.01 {
+        where !window.isHidden && window.alpha > 0.01 && !isKeyboardHost(window) {
         window.drawHierarchy(in: CGRect(origin: NativeTree.finite(origin), size: window.bounds.size), afterScreenUpdates: false)
       }
     }

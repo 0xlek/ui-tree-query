@@ -285,6 +285,56 @@ final class NativeTreeTests: XCTestCase {
 
   /// Fuzz: random UIKit hierarchies with hostile geometry must always snapshot to valid JSON that
   /// the C++ core accepts. Iterations scale with the FUZZ environment variable.
+  func testTextFieldStateAndKeyboard() {
+    let w = window()
+    let field = UITextField(frame: CGRect(x: 10, y: 10, width: 200, height: 40))
+    field.tag = 5
+    field.text = "hello"
+    field.placeholder = "Name"
+    let secret = UITextField(frame: CGRect(x: 10, y: 60, width: 200, height: 40))
+    secret.tag = 6
+    secret.isSecureTextEntry = true
+    secret.text = "hunter2"
+    let area = UITextView(frame: CGRect(x: 10, y: 110, width: 200, height: 80))
+    area.tag = 7
+    area.text = "line one\nline two"
+    let label = UITextView(frame: CGRect(x: 10, y: 200, width: 200, height: 40))
+    label.tag = 8
+    label.isEditable = false
+    [field, secret, area, label].forEach { w.addSubview($0) }
+
+    let s = snapshot(w)
+    let input = find(s, tag: 5)?["input"] as? [String: Any]
+    XCTAssertEqual(input?["text"] as? String, "hello")
+    XCTAssertEqual(input?["length"] as? Int, 5)
+    XCTAssertEqual(input?["placeholder"] as? String, "Name")
+    XCTAssertEqual(input?["multiline"] as? Bool, false)
+    let secure = find(s, tag: 6)?["input"] as? [String: Any]
+    XCTAssertEqual(secure?["secure"] as? Bool, true)
+    XCTAssertEqual(secure?["length"] as? Int, 7)
+    XCTAssertNil(secure?["text"], "secure text is never reported")
+    XCTAssertEqual((find(s, tag: 7)?["input"] as? [String: Any])?["multiline"] as? Bool, true)
+    XCTAssertNil(find(s, tag: 8)?["input"], "read-only text views are not inputs")
+    XCTAssertNotNil(try? JSONSerialization.data(withJSONObject: s))
+
+    let screen = CGRect(x: 0, y: 0, width: 400, height: 800)
+    TextInputs.update(CGRect(x: 0, y: 500, width: 400, height: 300), screen: screen)
+    XCTAssertEqual(TextInputs.keyboard?["y"] as? CGFloat, 500)
+    TextInputs.update(CGRect(x: 0, y: 700, width: 400, height: 300), screen: screen)
+    XCTAssertEqual(TextInputs.keyboard?["h"] as? CGFloat, 100, "only the on-screen part counts")
+    TextInputs.update(CGRect(x: 0, y: 5000, width: 400, height: 300), screen: screen)
+    XCTAssertNil(TextInputs.keyboard, "a keyboard moved off screen covers nothing")
+    TextInputs.update(CGRect(x: CGFloat.nan, y: 0, width: 1, height: 1), screen: screen)
+    XCTAssertNil(TextInputs.keyboard)
+    XCTAssertTrue(snapshot(w)["keyboard"] is NSNull)
+  }
+
+  func testTextInputCommandsValidate() {
+    XCTAssertEqual(TextInputs.command("type", [:])["ok"] as? Bool, false)
+    XCTAssertEqual(TextInputs.command("focus", ["testID": "no-such-view-\(UUID().uuidString)"])["ok"] as? Bool, false)
+    XCTAssertEqual(TextInputs.command("blur", [:])["ok"] as? Bool, true)
+  }
+
   func testFuzzRandomHierarchies() {
     let iterations = (ProcessInfo.processInfo.environment["FUZZ"] ?? "").isEmpty ? 150 : 3000
     let seed = UInt64(ProcessInfo.processInfo.environment["FUZZ_SEED"] ?? "") ?? UInt64(Date().timeIntervalSince1970)

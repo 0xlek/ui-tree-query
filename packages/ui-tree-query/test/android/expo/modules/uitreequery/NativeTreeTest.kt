@@ -2,7 +2,9 @@ package expo.modules.uitreequery
 
 import android.app.Application
 import android.content.Context
+import android.text.InputType
 import android.text.TextUtils
+import android.widget.EditText
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
@@ -64,6 +66,35 @@ class NativeTreeTest {
     JSONObject(text)
     val out = UiTreeQueryCore.build("measure", "{\"visibleOnly\":false}", text, null, null) ?: error("core returned null")
     return JSONObject(out)
+  }
+
+  @Test fun textFieldStateAndKeyboard() = onMain {
+    val r = root()
+    EditText(context).child(r, 10, 10, 200, 40, id = 5).apply { setText("hello"); hint = "Name" }
+    EditText(context).child(r, 10, 60, 200, 40, id = 6).apply {
+      inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+      setText("hunter2")
+    }
+    EditText(context).child(r, 10, 110, 200, 80, id = 7).apply { inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE }
+    val s = NativeTree.snapshot(listOf(r to floatArrayOf(0f, 0f)), 2f, r.width, r.height, false, intArrayOf(0, 500, 400, 300))
+    val input = find(s, 5)?.optJSONObject("input")
+    assertEquals("hello", input?.optString("text"))
+    assertEquals(5, input?.optInt("length"))
+    assertEquals("Name", input?.optString("placeholder"))
+    assertNull("text fields get no text metrics", find(s, 5)?.optJSONObject("textMetrics"))
+    val secure = find(s, 6)?.optJSONObject("input")
+    assertTrue(secure!!.getBoolean("secure"))
+    assertEquals(7, secure.getInt("length"))
+    assertFalse("secure text is never reported", secure.has("text"))
+    assertTrue(find(s, 7)!!.getJSONObject("input").getBoolean("multiline"))
+    assertEquals(250.0, s.getJSONObject("keyboard").getDouble("y"), 0.01)
+    assertEquals(JSONObject.NULL, snap(r).get("keyboard"))
+    val out = throughCore(s)
+    assertNotNull(out.optJSONObject("keyboard"))
+  }
+
+  @Test fun textInputCommandsValidate() = onMain {
+    assertFalse(TextInputs.command("type", JSONObject(), null).getBoolean("ok"))
   }
 
   @Test fun framesAreInWindowAndScreenCoordinatesInDp() = onMain {

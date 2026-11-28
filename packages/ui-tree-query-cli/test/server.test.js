@@ -219,6 +219,27 @@ test('tap and scroll parameters are validated', () => {
   );
 });
 
+test('focus, type and blur parameters are validated', () => {
+  assert.deepEqual(validateParams({ testID: 'name', text: 'Bo', clear: true, submit: true }, 'type'), { testID: 'name', text: 'Bo', clear: true, submit: true });
+  assert.deepEqual(validateParams({ testID: 'name', text: '' }, 'type'), { testID: 'name', text: '' });
+  assert.deepEqual(validateParams({}, 'blur'), {});
+  assert.deepEqual(validateParams({ testID: 'n', index: 1 }, 'focus'), { testID: 'n', index: 1 });
+  for (const [p, cmd] of [[{ testID: 'n' }, 'type'], [{ testID: 'n', text: 5 }, 'type'], [{ testID: 'n', text: 'x'.repeat(10001) }, 'type'], [{ testID: 'n', text: 'a', clear: 'y' }, 'type'],
+    [{}, 'focus'], [{ testID: 'n', text: 'a' }, 'focus'], [{ testID: '' }, 'blur']]) {
+    assert.throws(() => validateParams(p, cmd), (e) => e.status === 400, `${cmd} ${JSON.stringify(p)}`);
+  }
+  fc.assert(
+    fc.property(fc.anything({ withBigInt: true }), fc.constantFrom('focus', 'type', 'blur'), (params, cmd) => {
+      try {
+        assert.equal(typeof validateParams(params, cmd), 'object');
+      } catch (e) {
+        assert.equal(e.status, 400);
+      }
+    }),
+    { numRuns: FUZZ ? 20000 : 500 },
+  );
+});
+
 test('fuzz: garbage frames from apps never break the server', async (t) => {
   const { server, port, url } = await startServer({ timeoutMs: 500 });
   t.after(() => server.close());
