@@ -30,7 +30,10 @@ uitq serve
 
 ## Release
 
+Publishing runs in GitHub Actions (`.github/workflows/ci.yml`) when a `v*` tag is pushed: tests, then both packages are published with the workflow token.
+
 ```sh
-npm run release:dry          # tests, then npm publish --dry-run
-npm run release -- patch     # bump both packages, commit, tag, publish, push
+npm run release -- patch     # bump both packages, commit, tag, push
+npm run release -- --current # tag and push the current version
+npm run release:dry          # local npm publish --dry-run
 ```
