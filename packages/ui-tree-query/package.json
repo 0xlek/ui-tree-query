@@ -38,8 +38,8 @@
     "expo-module.config.json"
   ],
   "scripts": {
-    "test": "node --test test/js/ && test/cpp/run.sh",
-    "fuzz": "FUZZ=1 node --test test/js/ && test/cpp/run.sh fuzz"
+    "test": "node --test \"test/js/*.test.js\" && test/cpp/run.sh",
+    "fuzz": "FUZZ=1 node --test \"test/js/*.test.js\" && test/cpp/run.sh fuzz"
   },
   "publishConfig": {
     "registry": "https://npm.pkg.github.com"

@@ -25,8 +25,8 @@
     "ui-tree-query"
   ],
   "scripts": {
-    "test": "node --test test/",
-    "fuzz": "FUZZ=1 node --test test/"
+    "test": "node --test \"test/*.test.js\"",
+    "fuzz": "FUZZ=1 node --test \"test/*.test.js\""
   },
   "repository": {
     "type": "git",
