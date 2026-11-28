@@ -656,10 +656,36 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
       styles.set("react", react);
       styles.set("native", native);
       styles.set("diffs", nv ? styleDiffs(react, native, isText) : Json::array());
+      // A container's visible text is usually a child Text (a button label, a tab title): report the
+      // first Text descendant's declared and rendered text styles with the container.
+      if (!isText && !react.get("text")) {
+        std::vector<std::pair<size_t, int>> queue;
+        for (size_t c : hostChildren[(long)i]) queue.push_back({c, 1});
+        for (size_t qi = 0; qi < queue.size() && qi < 200; qi++) {
+          auto [c, depth] = queue[qi];
+          auto ct = str(reactNodes[c].get("type"));
+          if (isTextHost(ct)) {
+            std::vector<const Json *> cchain;
+            for (long h = hostParent[c]; h >= 0 && isTextHost(str(fibers[h].get("type"))); h = hostParent[h]) cchain.insert(cchain.begin(), reactNodes[(size_t)h].get("style"));
+            auto cl = Rect::from(reactNodes[c].get("layout"));
+            Json cr = reactStyles(*reactNodes[c].get("style"), cchain, true, cl ? cl->w : 0, cl ? cl->h : 0);
+            Json cn = nativeStyleOf(nativeOf(reactNodes[c].get("tag")), ct);
+            Json dt = Json::object();
+            if (auto id = reactNodes[c].get("testID")) dt.set("testID", *id);
+            if (auto t = cr.get("text")) dt.set("react", *t);
+            if (auto t = cn.get("text")) dt.set("native", *t);
+            if (dt.get("react") || dt.get("native")) styles.set("descendantText", std::move(dt));
+            break;
+          }
+          if (depth < 4) for (size_t g : hostChildren[(long)c]) queue.push_back({g, depth + 1});
+        }
+      }
     }
 
     if (stylesCmd) {
-      if (styles.get("react")->o.empty() && styles.get("native")->o.empty()) continue;
+      // Elements with a test id are always listed (a design reference may check them); others only
+      // when they carry styles.
+      if (!rn.get("testID") && styles.get("react")->o.empty() && styles.get("native")->o.empty()) continue;
       if (params.get("diffsOnly") && truthy(params.get("diffsOnly")) && styles.get("diffs")->a.empty()) continue;
       for (auto &kv : styles.o) j.set(kv.first, kv.second);
       if (nv && nv->get("screenFrame")) j.set("screenFrame", *nv->get("screenFrame"));

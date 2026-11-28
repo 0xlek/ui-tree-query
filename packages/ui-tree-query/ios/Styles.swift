@@ -180,10 +180,20 @@ enum Styles {
     }
     var widths: [String: CGFloat] = [:]
     var colors: [String: String] = [:]
-    for (name, r) in [("top", run(cx, 0, 0, 1, h / 2)), ("bottom", run(cx, h - 1, 0, -1, h / 2)),
-                      ("left", run(0, cy, 1, 0, w / 2)), ("right", run(w - 1, cy, -1, 0, w / 2))] {
-      widths[name] = r?.0 ?? 0
-      if let c = r?.1 { colors[name] = c }
+    // Resizable images (solid borders) have one stretch row / column; full-size images (dashed and
+    // dotted borders) are sampled at several points along each edge so a gap between dashes does
+    // not read as "no border". The widest run wins.
+    let resizable = center.width < 1 || center.height < 1
+    let xs = resizable ? [cx] : stride(from: 0.2, through: 0.8, by: 0.075).map { Int(CGFloat(w) * $0) }
+    let ys = resizable ? [cy] : stride(from: 0.2, through: 0.8, by: 0.075).map { Int(CGFloat(h) * $0) }
+    let edges: [(String, [(Int, Int, Int, Int, Int)])] = [
+      ("top", xs.map { ($0, 0, 0, 1, h / 2) }), ("bottom", xs.map { ($0, h - 1, 0, -1, h / 2) }),
+      ("left", ys.map { (0, $0, 1, 0, w / 2) }), ("right", ys.map { (w - 1, $0, -1, 0, w / 2) }),
+    ]
+    for (name, samples) in edges {
+      let best = samples.compactMap { run($0.0, $0.1, $0.2, $0.3, $0.4) }.max(by: { $0.0 < $1.0 })
+      widths[name] = best?.0 ?? 0
+      if let c = best?.1 { colors[name] = c }
     }
     return widths.values.contains(where: { $0 > 0 }) ? (widths, colors) : nil
   }

@@ -578,6 +578,16 @@ TEST(styles_declared_vs_rendered) {
   CHECK_EQ(barDiffs, "svg.fill;svg.strokeWidth;");
   CHECK_EQ(m.get("nodes")->a.size(), size_t(2));
 
+  // Containers list their first Text descendant's styles; ids are listed even without styles.
+  std::string tabs = window(nv(150, 0, 0, 100, 48) + "," + nv(151, 0, 30, 100, 14, R"(,"style":{"text":{"color":"#3B5BFDFF","fontSize":11}})"));
+  Json t = query("styles", R"({"visibleOnly":false})", tabs, react({
+      fiber(-1, 3, nullptr, 0, "null"),
+      fiber(0, 5, "RCTView", 150, R"({"testID":"tab-cards"})", arr4(0, 0, 100, 48)),
+      fiber(1, 5, "RCTText", 151, R"({"style":{"color":"#3B5BFD","fontSize":11}})", arr4(0, 30, 100, 14)),
+  }));
+  CHECK_EQ(str(at(find(*t.get("nodes"), "tab-cards"), {"descendantText", "native", "color"})), "#3B5BFDFF");
+  CHECK_EQ(num(at(find(*t.get("nodes"), "tab-cards"), {"descendantText", "react", "fontSize"})), 11);
+
   // measure carries the same block per node.
   Json me = query("measure", R"({"visibleOnly":false})", off, react({fiber(-1, 3, nullptr, 0, "null"), fiber(0, 5, "RCTView", 140, R"({"testID":"box","style":{"backgroundColor":"#FF0000"}})", arr4(0, 0, 100, 40))}));
   CHECK(at(find(*me.get("joined"), "box"), {"styles", "diffs"}) != nullptr);

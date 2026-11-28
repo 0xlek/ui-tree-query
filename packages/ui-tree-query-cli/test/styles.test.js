@@ -90,6 +90,8 @@ test('compareStyles: rendered first, declared as fallback, tolerances per proper
   assert.equal(compareStyles(ref, nodes, { colorTolerance: 0.1 }).find((r) => r.prop === 'backgroundColor' && r.id === 'card').status, 'off');
   assert.equal(compareStyles(ref, 'junk').filter((r) => r.status === 'missing').length, 13, 'every reference property of every id');
   assert.deepEqual(flatten({ a: { b: 1, c: [1, 2] }, d: null }), { 'a.b': 1, 'a.c': [1, 2], d: null });
+  const tab = compareStyles({ tab: { text: { color: '#3B5BFDFF', fontSize: 11 } } }, [{ testID: 'tab', native: {}, react: {}, descendantText: { native: { color: '#3B5BFDFF', fontSize: 11 } } }]);
+  assert.deepEqual(tab.map((r) => `${r.prop}:${r.status}:${r.source}`), ['text.color:ok:native (child Text)', 'text.fontSize:ok:native (child Text)']);
 });
 
 test('styles output marks declared vs rendered differences', () => {

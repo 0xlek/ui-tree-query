@@ -69,6 +69,13 @@ function appValue(node, prop) {
   const react = flatten(node && node.react);
   if (prop in native) return { value: native[prop], source: 'native' };
   if (prop in react) return { value: react[prop], source: 'react' };
+  // Text on a container (a tab, a button) is drawn by its first Text descendant.
+  const dt = node && node.descendantText;
+  if (dt && prop.startsWith('text.')) {
+    const k = prop.slice(5);
+    if (dt.native && k in dt.native) return { value: dt.native[k], source: 'native (child Text)' };
+    if (dt.react && k in dt.react) return { value: dt.react[k], source: 'react (child Text)' };
+  }
   // Borders and radii the app never set are 0, matching the design's computed "0px".
   if (/^(borderWidths|radii)\./.test(prop)) return { value: 0, source: 'default' };
   return null;
