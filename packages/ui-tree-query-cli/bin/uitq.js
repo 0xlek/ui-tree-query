@@ -8,10 +8,12 @@ const { spawn } = require('child_process');
 const { createServer } = require('../src/server');
 const { query, api } = require('../src/client');
 const format = require('../src/format');
-const { parseReference, referenceScreen, referenceParents, appFrames, compare, allowNodes } = require('../src/compare');
+const { parseReference, referenceScreen, referenceParents, appFrames, compare, allowNodes, glob } = require('../src/compare');
+const { compareStyles, deltaE, flatten: flattenStyle } = require('../src/styles');
+const { decodePng, pixelAt } = require('../src/png');
 const { version } = require('../package.json');
 
-const QUERY_COMMANDS = ['ping', 'tree', 'measure', 'fits', 'squeezed', 'testids'];
+const QUERY_COMMANDS = ['ping', 'tree', 'measure', 'fits', 'squeezed', 'testids', 'styles'];
 const FPS_ACTIONS = ['status', 'show', 'hide', 'start', 'stop', 'read', 'list'];
 
 const HELP = `uitq ${version} · ui-tree-query CLI
@@ -31,6 +33,10 @@ Commands
   squeezed    Only nodes that do not fit (--wraps also lists text that wraps). --allow 'glob[=verdict]'
               (repeatable, matches testID or text) counts intended issues instead of listing them;
               with --allow, anything left makes the command exit 1
+  styles      Declared (React) vs rendered (native) styles per element: colors, borders, radii,
+              shadows, opacity, blend modes, blur / Liquid Glass effects, SVG fills and strokes, text
+              font and color. --diffs shows only properties where the two disagree
+  pixel       The color on screen: uitq pixel <x> <y>, or uitq pixel --testID <id> (inside its corner)
   testids     Every test id on screen (React and native), top to bottom; --plain prints one id per line
   tap         Press an element like a user would: uitq tap <testID> [--index n]
               (calls the onPress of the element or its nearest pressable ancestor)
@@ -51,6 +57,8 @@ Commands
               and --anchor any; without it, containment is guessed from the rectangles).
               --anchor any accepts x when the element keeps its left, right, centre or proportional
               position on the screen or inside its smallest containing reference element.
+              --styles compares the reference's "styles" (colors as ΔE, borders, radii, text, SVG)
+              with what the app renders instead of frames (--color-tolerance 2.3)
   screenshot  Save what is on screen: uitq screenshot -o screen.jpg [--scale 2] [--quality 0.8] [--png]
   fps         FPS from hardware vsync timestamps:
                 uitq fps show | hide         on-screen counter (numbers only)
@@ -133,6 +141,9 @@ async function main() {
       allow: { type: 'string', multiple: true },
       anchor: { type: 'string', default: 'left' },
       'ref-width': { type: 'string' },
+      diffs: { type: 'boolean', default: false },
+      styles: { type: 'boolean', default: false },
+      'color-tolerance': { type: 'string', default: '2.3' },
       help: { type: 'boolean', short: 'h', default: false },
       version: { type: 'boolean', short: 'v', default: false },
     },
@@ -290,6 +301,18 @@ async function main() {
     } catch (e) {
       throw new Error(`Cannot read ${positionals[1]}: ${e.message}`);
     }
+    if (o.styles) {
+      if (!data || typeof data.styles !== 'object' || !data.styles) throw new Error(`${positionals[1]} has no "styles"; regenerate it with styles`);
+      if (!/^\d*\.?\d+$/.test(o['color-tolerance'])) throw new Error('--color-tolerance must be a number');
+      const skip = (o.ignore || []).flatMap((s) => s.split(',')).map((s) => s.trim()).filter(Boolean).map(glob);
+      const res = await query({ port, device, cmd: 'styles', params: { visibleOnly: false }, waitMs: Number(o.wait) * 1000 });
+      if (res.ok === false) throw new Error(res.error || 'The app returned an error');
+      const rows = compareStyles(data.styles, res.result && res.result.nodes, { colorTolerance: Number(o['color-tolerance']), only: (id) => !skip.some((re) => re.test(id)) });
+      if (o.json) console.log(JSON.stringify({ device: res.device, rows }, null, 2));
+      else console.log(format.compareStyles(res, rows, { all: o.verbose }));
+      if (rows.some((r) => r.status !== 'ok')) process.exitCode = 1;
+      return;
+    }
     const reference = parseReference(data);
     if (!/^\d*\.?\d+$/.test(o.tolerance)) throw new Error('--tolerance must be a number');
     if (!/^[xywh]+$/.test(o.check)) throw new Error('--check takes any of the letters x, y, w, h');
@@ -313,9 +336,61 @@ async function main() {
     return;
   }
 
+  if (cmd === 'pixel') {
+    let x;
+    let y;
+    let node;
+    if (o.testID) {
+      const s = await query({ port, device, cmd: 'styles', params: { visibleOnly: false, match: { testID: o.testID } }, waitMs: Number(o.wait) * 1000 });
+      node = s.result && Array.isArray(s.result.nodes) ? s.result.nodes.find((n) => n.screenFrame) : null;
+      if (!node) throw new Error(`No element with testID "${o.testID}" and a native view`);
+      // Inside the top-left corner, past the border and the corner arc: usually the element's own background.
+      const f = node.screenFrame;
+      const st = flattenStyle(node.native);
+      const inset = Math.max(st['borderWidths.left'] || 0, st['borderWidths.top'] || 0, (st['radii.topLeft'] || 0) * 0.3) + 2;
+      x = f.x + Math.min(inset, f.w / 2);
+      y = f.y + Math.min(inset, f.h / 2);
+    } else {
+      if (!/^-?\d*\.?\d+$/.test(positionals[1] || '') || !/^-?\d*\.?\d+$/.test(positionals[2] || '')) throw new Error('Usage: uitq pixel <x> <y>  or  uitq pixel --testID <id>');
+      x = Number(positionals[1]);
+      y = Number(positionals[2]);
+    }
+    const scale = 3;
+    const res = await query({ port, device, cmd: 'screenshot', params: { scale, format: 'png' }, waitMs: Number(o.wait) * 1000 });
+    const shot = res.result && res.result.screenshot;
+    if (!shot || !shot.image) throw new Error((shot && shot.error) || 'The app returned no image');
+    const img = decodePng(Buffer.from(shot.image, 'base64'));
+    const color = pixelAt(img, x * (img.width / shot.w), y * (img.height / shot.h));
+    const out = { device: res.device, x: Math.round(x * 10) / 10, y: Math.round(y * 10) / 10, color };
+    if (node) {
+      const bg = flattenStyle(node.native).backgroundColor;
+      out.testID = o.testID;
+      if (bg) {
+        out.backgroundColor = bg;
+        out.deltaE = Math.round(deltaE(bg, color) * 100) / 100;
+      }
+    }
+    if (o.json) return console.log(JSON.stringify(out, null, 2));
+    let why = '';
+    if (node && out.deltaE > 2.3) {
+      // Name the rendered reasons the screen differs from the element's own background.
+      const st = flattenStyle(node.native);
+      const reasons = [];
+      if (typeof st.effectiveOpacity === 'number' && st.effectiveOpacity < 1) reasons.push(`opacity ${st.effectiveOpacity} mixes it with what is behind`);
+      if (st.blendMode) reasons.push(`blend mode ${st.blendMode}`);
+      if (st['effect.kind']) reasons.push(`${st['effect.kind']} effect`);
+      if (st.gradient || st['gradient.colors']) reasons.push('gradient');
+      why = format.c.yellow(` (${reasons.length ? reasons.join('; ') : 'something is drawn over it'})`);
+      out.reasons = reasons;
+    }
+    const vs = out.backgroundColor ? ` · native backgroundColor ${format.value(out.backgroundColor)} · ΔE ${out.deltaE}${why}` : '';
+    return console.log(`${res.device} · ${format.value(color)} at ${out.x},${out.y}${node ? ` in ${o.testID}` : ''}${vs}`);
+  }
+
   if (!QUERY_COMMANDS.includes(cmd)) throw new Error(`Unknown command "${cmd}". Run uitq --help`);
   const params = { visibleOnly: !o.all };
   if (o.wraps) params.wraps = true;
+  if (o.diffs && cmd === 'styles') params.diffsOnly = true;
   const match = {};
   for (const k of ['testID', 'type', 'owner', 'text']) if (o[k]) match[k] = o[k];
   if (o.tag) {
@@ -332,7 +407,7 @@ async function main() {
   }
   if (o.json) return console.log(JSON.stringify(allowed ? { ...res, allowed } : res, null, 2));
   if (res.ok === false) throw new Error(res.error || 'The app returned an error');
-  console.log(cmd === 'testids' ? format.testids(res, { plain: o.plain }) : format[cmd](res));
+  console.log(cmd === 'testids' ? format.testids(res, { plain: o.plain }) : cmd === 'styles' ? format.styles(res, { diffsOnly: o.diffs }) : format[cmd](res));
   if (allowed) console.log(format.c.dim(`${allowed} allowed by --allow`));
   if (params.match && cmd !== 'ping') {
     const list = res.result && (res.result.joined || res.result.nodes || res.result.testIDs || res.result.react);

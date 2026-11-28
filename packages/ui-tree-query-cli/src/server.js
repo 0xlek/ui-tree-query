@@ -7,7 +7,7 @@ const { EventEmitter } = require('events');
 const { WebSocketServer } = require('ws');
 const { Registry, httpError } = require('./registry');
 
-const COMMANDS = new Set(['ping', 'tree', 'measure', 'fits', 'squeezed', 'testids', 'screenshot', 'fps', 'tap', 'scroll', 'focus', 'type', 'blur']);
+const COMMANDS = new Set(['ping', 'tree', 'measure', 'fits', 'squeezed', 'testids', 'styles', 'screenshot', 'fps', 'tap', 'scroll', 'focus', 'type', 'blur']);
 const WEB_ROOT = path.join(__dirname, '..', 'web');
 const STATIC = { '/': 'index.html', '/app.js': 'app.js', '/geometry.js': 'geometry.js', '/style.css': 'style.css' };
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8' };
@@ -131,6 +131,10 @@ function validateParams(params, cmd) {
   if (cmd === 'tap' || cmd === 'scroll') return validateAction(params, cmd);
   if (cmd === 'focus' || cmd === 'type' || cmd === 'blur') return validateTextInput(params, cmd);
   const out = {};
+  if (params.diffsOnly !== undefined) {
+    if (typeof params.diffsOnly !== 'boolean') throw httpError(400, 'diffsOnly must be true or false');
+    out.diffsOnly = params.diffsOnly;
+  }
   if (params.wraps !== undefined) {
     if (typeof params.wraps !== 'boolean') throw httpError(400, 'wraps must be true or false');
     out.wraps = params.wraps;

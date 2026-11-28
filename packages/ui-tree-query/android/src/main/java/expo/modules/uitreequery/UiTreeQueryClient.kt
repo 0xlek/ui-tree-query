@@ -154,7 +154,7 @@ object UiTreeQueryClient {
       "screenshot" -> Screenshot.capture(currentActivity(), Screenshot.Options(params)) { shot ->
         socket.send("{\"type\":\"response\",\"id\":$id,\"ok\":true,\"platform\":\"android\",\"result\":{\"screenshot\":$shot}}")
       }
-      "tree", "measure", "fits", "squeezed", "testids" -> {
+      "tree", "measure", "fits", "squeezed", "testids", "styles" -> {
         val a = currentActivity()
         val nativeJson = NativeTree.snapshot(a, params.optBoolean("visibleOnly", true)).toString()
         val shotOptions = params.optJSONObject("screenshot") ?: if (params.optBoolean("screenshot", false)) JSONObject() else null

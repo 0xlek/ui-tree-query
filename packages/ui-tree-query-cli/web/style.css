@@ -114,3 +114,12 @@ td.mono { font-family: var(--mono); font-size: 12px; }
 .fps-actions button.on { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
 .fps-chart { width: 100%; height: 160px; display: block; background: var(--sunken); border-radius: 6px; }
 .fps-summary { font: 12px var(--mono); color: var(--muted); overflow-wrap: anywhere; }
+
+/* Declared vs rendered styles in the detail panel */
+#detail h4 { margin: 14px 0 6px; font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted, #8a94a6); }
+#detail table.styles { width: 100%; border-collapse: collapse; font: 12px/1.4 ui-monospace, Menlo, monospace; }
+#detail table.styles th { text-align: left; font-weight: 600; padding: 3px 6px; border-bottom: 1px solid var(--line, #2a3340); }
+#detail table.styles td { padding: 3px 6px; border-bottom: 1px solid var(--line, #2a3340); vertical-align: top; word-break: break-all; }
+#detail table.styles tr.diff td { color: var(--bad, #ff6b6b); }
+#detail table.styles tr.one td { opacity: 0.65; }
+#detail .swatch { display: inline-block; width: 10px; height: 10px; margin-right: 6px; border-radius: 2px; vertical-align: -1px; box-shadow: 0 0 0 1px rgba(127, 127, 127, 0.5); }

@@ -1,6 +1,9 @@
 import { useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
+import Svg, { Circle, Line, Rect } from 'react-native-svg';
+import { BlurView } from 'expo-blur';
+import { GlassView } from 'expo-glass-effect';
 
 export default function App() {
   const [presses, setPresses] = useState(0);
@@ -71,6 +74,18 @@ export default function App() {
               <View key={i} testID={`chip-${i}`} style={styles.chip} />
             ))}
           </ScrollView>
+          {/* Styling fixtures: declared vs rendered styles must agree. */}
+          <View testID="style-card" style={styles.styleCard}>
+            <Text testID="style-text" style={styles.styleText}>Styled</Text>
+          </View>
+          <View testID="blend-box" style={styles.blendBox} />
+          <Svg testID="chart" width={160} height={60} style={styles.chart}>
+            <Rect testID="chart-bar" x={10} y={10} width={30} height={40} fill="#12A150" stroke="#0E1726" strokeWidth={2} />
+            <Circle testID="chart-dot" cx={80} cy={30} r={12} fill="rgba(59,91,253,0.5)" />
+            <Line testID="chart-line" x1={100} y1={50} x2={150} y2={10} stroke="#D93A3A" strokeWidth={3} opacity={0.8} />
+          </Svg>
+          <BlurView testID="blur" intensity={50} tint="dark" style={styles.effect} />
+          <GlassView testID="glass" glassEffectStyle="regular" isInteractive tintColor="#3B5BFD" style={styles.effect} />
           <View testID="rotated" style={styles.rotated} />
           <View testID="past-edge" style={styles.pastEdge} />
           <View testID="invisible" style={[styles.box, { opacity: 0 }]} />
@@ -98,6 +113,14 @@ const styles = StyleSheet.create({
   wrapping: { width: 160, marginHorizontal: 20, marginTop: 20, fontSize: 16 },
   padded: { width: 200, padding: 24, marginHorizontal: 20, marginTop: 20, fontSize: 16, backgroundColor: '#dde' },
   bold: { fontWeight: '700' },
+  styleCard: {
+    margin: 20, padding: 12, alignSelf: 'flex-start', backgroundColor: '#3B5BFD', borderWidth: 2, borderColor: '#0E1726', borderRadius: 12,
+    shadowColor: '#000', shadowOpacity: 0.25, shadowRadius: 6, shadowOffset: { width: 0, height: 3 }, elevation: 4, opacity: 0.9,
+  },
+  styleText: { color: '#FFFFFF', fontSize: 17, fontWeight: '600', letterSpacing: 0.5, lineHeight: 22 },
+  blendBox: { width: 60, height: 30, marginLeft: 20, backgroundColor: '#F2994A', mixBlendMode: 'multiply' },
+  chart: { marginLeft: 20, marginTop: 10 },
+  effect: { width: 120, height: 40, marginLeft: 20, marginTop: 10, borderRadius: 12, overflow: 'hidden' },
   field: { marginHorizontal: 20, marginTop: 20, height: 40, paddingHorizontal: 10, borderWidth: 1, borderColor: '#999', borderRadius: 6, backgroundColor: '#fff', fontSize: 16 },
   bottomField: { position: 'absolute', left: 0, right: 0, bottom: 16 },
   button: { marginHorizontal: 20, marginTop: 20, padding: 12, borderRadius: 8, backgroundColor: '#cde', alignSelf: 'flex-start' },

@@ -1,5 +1,6 @@
 #include "UiTreeQueryCore.h"
 #include "Json.hpp"
+#include "Styles.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -140,6 +141,33 @@ const Json *inputOf(const Json *n, int depth = 0) {
 }
 
 bool shownStatus(const std::string &s) { return s == "visible" || s == "clipped" || s == "keyboard"; }
+
+// Rendered styles of a host's native view. iOS text inputs keep font and color on the UITextField /
+// UITextView inside the component view, so a TextInput host takes "text" from there.
+Json nativeStyleOf(const Json *nv, const std::string *type) {
+  Json out = Json::object();
+  if (!nv) return out;
+  if (auto s = nv->get("style"); s && s->isObj()) out = *s;
+  // The first descendant (within a few levels) whose rendered style has `key`.
+  std::function<const Json *(const Json *, const char *, int)> find = [&](const Json *n, const char *key, int depth) -> const Json * {
+    if (depth > 3 || !n) return nullptr;
+    if (auto kids = n->get("children"); kids && kids->isArr()) {
+      for (auto &c : kids->a) {
+        if (auto st = c.get("style"); st && st->isObj() && st->get(key)) return st->get(key);
+        if (auto hit = find(&c, key, depth + 1)) return hit;
+      }
+    }
+    return nullptr;
+  };
+  if (type && type->find("TextInput") != std::string::npos && !out.get("text")) {
+    if (auto t = find(nv, "text", 0)) out.set("text", *t);
+  }
+  // Blur / glass components wrap the UIVisualEffectView that carries the effect.
+  if (!out.get("effect")) {
+    if (auto e = find(nv, "effect", 0)) out.set("effect", *e);
+  }
+  return out;
+}
 
 // Test ids match exactly and case-sensitively; `*` matches any run of characters (e.g. "row-*").
 bool globMatch(const std::string &pattern, const std::string &s) {
@@ -387,6 +415,7 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
   auto visibleOnlyJ = params.get("visibleOnly");
   bool visibleOnly = !(visibleOnlyJ && visibleOnlyJ->t == Json::T::Bool && !visibleOnlyJ->b);
   bool fitCmd = cmd == "fits" || cmd == "squeezed";
+  bool stylesCmd = cmd == "styles";
   auto wrapsJ = params.get("wraps");
   bool wraps = wrapsJ && wrapsJ->t == Json::T::Bool && wrapsJ->b;  // squeezed: also list text that wraps
 
@@ -612,6 +641,32 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
     j.set("status", Json::string(status));
     if (input) j.set("input", *input);
 
+    // Declared (React) vs rendered (native) styles, normalized to one schema, with the differences.
+    Json styles = Json::object();
+    {
+      std::vector<const Json *> chain;
+      for (long h = hostParent[i]; h >= 0 && isTextHost(str(fibers[h].get("type"))); h = hostParent[h]) {
+        chain.insert(chain.begin(), reactNodes[(size_t)h].get("style"));
+      }
+      auto type = str(rn.get("type"));
+      bool isText = isTextHost(type);
+      auto size = layout ? layout : box;
+      Json react = reactStyles(*rn.get("style"), chain, isText, size ? size->w : 0, size ? size->h : 0, rn.get("props"), type);
+      Json native = nativeStyleOf(nv, type);
+      styles.set("react", react);
+      styles.set("native", native);
+      styles.set("diffs", nv ? styleDiffs(react, native, isText) : Json::array());
+    }
+
+    if (stylesCmd) {
+      if (styles.get("react")->o.empty() && styles.get("native")->o.empty()) continue;
+      if (params.get("diffsOnly") && truthy(params.get("diffsOnly")) && styles.get("diffs")->a.empty()) continue;
+      for (auto &kv : styles.o) j.set(kv.first, kv.second);
+      if (nv && nv->get("screenFrame")) j.set("screenFrame", *nv->get("screenFrame"));
+      joined.push(std::move(j));
+      continue;
+    }
+
     if (fitCmd) {
       j.set("verdict", Json::string(verdict));
       for (auto &kv : fit.o) {
@@ -652,7 +707,9 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
       j.set("native", std::move(nat));
 
       auto frame = Rect::from(nv->get("frame"));
-      if (layout && frame) {
+      // Inside an SVG canvas React lays every shape out at the canvas size while the native view is
+      // the shape itself: no layout comparison there.
+      if (layout && frame && !g.inSvg) {
         Json delta = Json::object();
         bool mismatch = false;
         for (auto [k, d] : {std::pair<const char *, double>{"x", frame->x - layout->x},
@@ -668,6 +725,7 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
     }
     if (g.frame && g.painted) j.set("contentRect", g.frame->unite(*g.painted).json());
     j.set("fit", std::move(fit));
+    j.set("styles", std::move(styles));
     joined.push(std::move(j));
   }
 
@@ -714,7 +772,7 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
     out.set("testIDs", testIDs(hosts, reactNodes, idx, nativeOf, visibleOnly, params.get("match"), keyboard));
     return out;
   }
-  out.set(fitCmd ? "nodes" : "joined", std::move(joined));
+  out.set(fitCmd || stylesCmd ? "nodes" : "joined", std::move(joined));
   return out;
 }
 

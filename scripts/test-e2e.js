@@ -6,51 +6,10 @@
 // Usage: node scripts/test-e2e.js [ios] [android]     (default: both)
 
 const assert = require('assert/strict');
-const zlib = require('zlib');
 
-/** Share of pixels that are not near-black in an 8- or 16-bit RGB/RGBA PNG; a blank frame is close to 0. */
-function inkShare(png) {
-  const width = png.readUInt32BE(16);
-  const height = png.readUInt32BE(20);
-  const bps = png[24] / 8; // bytes per sample
-  const channels = png[25] === 6 ? 4 : png[25] === 2 ? 3 : 0;
-  if ((bps !== 1 && bps !== 2) || !channels) throw new Error(`unsupported PNG (bit depth ${png[24]}, colour type ${png[25]})`);
-  const bpp = channels * bps;
-  const idat = [];
-  for (let i = 8; i + 8 <= png.length;) {
-    const len = png.readUInt32BE(i);
-    if (png.toString('ascii', i + 4, i + 8) === 'IDAT') idat.push(png.subarray(i + 8, i + 8 + len));
-    i += 12 + len;
-  }
-  const raw = zlib.inflateSync(Buffer.concat(idat));
-  const stride = width * bpp;
-  const prev = Buffer.alloc(stride);
-  const row = Buffer.alloc(stride);
-  let ink = 0;
-  for (let y = 0; y < height; y++) {
-    const off = y * (stride + 1);
-    const filter = raw[off];
-    for (let x = 0; x < stride; x++) {
-      const a = x >= bpp ? row[x - bpp] : 0;
-      const b = prev[x];
-      const c = x >= bpp ? prev[x - bpp] : 0;
-      let v = raw[off + 1 + x];
-      if (filter === 1) v += a;
-      else if (filter === 2) v += b;
-      else if (filter === 3) v += (a + b) >> 1;
-      else if (filter === 4) {
-        const pa = Math.abs(b - c), pb = Math.abs(a - c), pc = Math.abs(a + b - 2 * c);
-        v += pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
-      }
-      row[x] = v & 0xff;
-    }
-    // High byte of each of R, G, B.
-    for (let x = 0; x < stride; x += bpp) if (row[x] > 16 || row[x + bps] > 16 || row[x + 2 * bps] > 16) ink++;
-    row.copy(prev);
-  }
-  return ink / (width * height);
-}
 const path = require('path');
+const { decodePng, inkShare: ink } = require(path.join(__dirname, '../packages/ui-tree-query-cli/src/png'));
+const inkShare = (png) => ink(decodePng(png));
 const { query, api, NoServer } = require(path.join(__dirname, '../packages/ui-tree-query-cli/src/client'));
 const { createServer } = require(path.join(__dirname, '../packages/ui-tree-query-cli/src/server'));
 
@@ -155,7 +114,8 @@ async function main() {
         assert.ok(withText.every((j) => /^RCT(Virtual)?Text$/.test(j.type)), withText.map((j) => j.type).join(','));
       });
       check(`${platform}: box equals layout except where transformed`, () => {
-        const differs = measure.result.joined.filter((j) => j.testID && j.react.box && Math.abs(j.react.box.y - j.react.layout.y) > 0.5).map((j) => j.testID);
+        // SVG shapes are laid out at the canvas size by React; their native views are the shapes.
+        const differs = measure.result.joined.filter((j) => j.testID && !j.testID.startsWith('chart-') && j.react.box && Math.abs(j.react.box.y - j.react.layout.y) > 0.5).map((j) => j.testID);
         assert.deepEqual(differs, ['rotated']);
       });
       check(`${platform}: tree returns both hierarchies`, () => {
@@ -280,13 +240,52 @@ async function main() {
         assert.equal(uncovered.node.input.focused, false);
       });
 
+      const st = await run(platform, 'styles', { visibleOnly: false });
+      const sn = Object.fromEntries(st.result.nodes.filter((n) => n.testID).map((n) => [n.testID, n]));
+      check(`${platform}: declared and rendered styles agree, read natively`, () => {
+        for (const id of ['style-card', 'style-text', 'chart-bar', 'chart-dot', 'chart-line', 'blend-box']) {
+          assert.ok(sn[id], `${id} missing`);
+          assert.deepEqual(sn[id].diffs, [], `${id} diffs ${JSON.stringify(sn[id].diffs)}`);
+        }
+        const card = sn['style-card'].native;
+        assert.equal(card.backgroundColor, '#3B5BFDFF');
+        assert.equal(card.opacity, 0.9);
+        assert.equal(card.radii.topLeft, 12);
+        assert.equal(card.borderWidths.top, 2);
+        assert.equal(card.borderColors.top, '#0E1726FF');
+        if (platform === 'ios') assert.equal(card.shadow.radius, 6);
+        else assert.equal(card.elevation, 4);
+        const text = sn['style-text'].native.text;
+        assert.equal(text.color, '#FFFFFFFF');
+        assert.equal(text.fontSize, 17);
+        assert.equal(text.fontWeight, 600);
+        assert.equal(text.lineHeight, 22);
+        assert.ok(Math.abs(text.letterSpacing - 0.5) < 0.05, `letterSpacing ${text.letterSpacing}`);
+        assert.equal(sn['style-text'].native.effectiveOpacity, 0.9, 'opacity inherited from the card');
+        const bar = sn['chart-bar'].native.svg;
+        assert.equal(bar.fill, '#12A150FF');
+        assert.equal(bar.stroke, '#0E1726FF');
+        assert.equal(bar.strokeWidth, 2);
+        assert.ok(bar.drawnFrame && bar.drawnFrame.w >= 30 && bar.drawnFrame.h >= 40, `drawn ${JSON.stringify(bar.drawnFrame)}`);
+        assert.equal(sn['chart-dot'].native.svg.fill, '#3B5BFD80');
+        assert.equal(sn['chart-line'].native.svg.opacity, 0.8);
+        assert.equal(sn['blend-box'].native.blendMode, 'multiply');
+        if (platform === 'ios') {
+          assert.equal(sn.blur.native.effect.kind, 'blur', JSON.stringify(sn.blur.native.effect));
+          assert.equal(sn.glass.native.effect.kind, 'glass', JSON.stringify(sn.glass.native.effect));
+          assert.equal(sn.glass.native.effect.interactive, true);
+          assert.equal(sn.glass.react.effect.glassEffectStyle, 'regular');
+        }
+      });
+
       const ids = await run(platform, 'testids', { visibleOnly: false });
       check(`${platform}: testids lists every fixture test id once, in screen order`, () => {
         const list = ids.result.testIDs.map((e) => e.testID);
         for (const id of [...Object.keys(EXPECTED), ...Object.keys(STATUS), 'past-edge', 'rotated']) assert.ok(list.includes(id), id);
         assert.equal(ids.result.duplicateTestIDs, undefined);
+        // Top to bottom; elements within 1 pt count as one row (ordered left to right).
         const ys = ids.result.testIDs.filter((e) => e.screenFrame).map((e) => e.screenFrame.y);
-        assert.deepEqual(ys, [...ys].sort((a, b) => a - b));
+        ys.forEach((y, i) => assert.ok(i === 0 || y >= ys[i - 1] - 1, `${y} after ${ys[i - 1]}`));
       });
 
       const shotTree = await run(platform, 'tree', { visibleOnly: false, screenshot: { scale: 1 } });

@@ -154,6 +154,8 @@ function measure(res) {
     ];
     if (j.contentRect) rows.push(['content', rect(j.contentRect)]);
     if (j.input) rows.push(['input', inputText(j.input)]);
+    const sd = arr(obj(j.styles).diffs).map(obj);
+    if (sd.length) rows.push(['styles', c.red(sd.map((d) => `${clean(d.prop)} ${value(d.react)} → ${value(d.native)}`).join('; '))]);
     if (fit.natural) rows.push(['text', `natural ${size(fit.natural)}   wrapped ${size(fit.wrapped)}   lines ${str(fit.lines) || '?'}/${str(fit.renderedLines) || '?'}`]);
     return `${c.bold(label(j))} ${c.dim(`${clean(j.type)} #${str(j.tag) || '?'}`)}\n` + rows.map(([k, v]) => `  ${c.dim(pad(k, 8))} ${v}`).join('\n');
   });
@@ -307,4 +309,57 @@ function compare(res, report, { all = false } = {}) {
   return `${header(res)} · ${summary}${body ? `\n${body}` : ''}`;
 }
 
-module.exports = { c, devices, fits, squeezed: fits, measure, tree, ping, testids, fps, action, compare, issueText, inputText, rect, clean };
+/** A color sample: truecolor block on a terminal, nothing otherwise. */
+function swatch(v) {
+  if (!useColor || typeof v !== 'string' || !/^#[0-9A-Fa-f]{8}$/.test(v)) return '';
+  const [r, g, b] = [1, 3, 5].map((i) => parseInt(v.slice(i, i + 2), 16));
+  return `\x1b[38;2;${r};${g};${b}m██\x1b[0m `;
+}
+
+function value(v) {
+  if (v === undefined) return c.dim('—');
+  if (v === null) return c.dim('none');
+  if (typeof v === 'string') return swatch(v) + clean(v.length > 60 ? v.slice(0, 59) + '…' : v);
+  if (typeof v === 'number') return Number.isFinite(v) ? String(Math.round(v * 100) / 100) : '-';
+  if (typeof v === 'boolean') return String(v);
+  const s = JSON.stringify(v);
+  return clean(s && s.length > 60 ? s.slice(0, 59) + '…' : s);
+}
+
+/** Declared (React) vs rendered (native) styles per element, with differences marked. */
+function styles(res, { diffsOnly = false } = {}) {
+  const { flatten } = require('./styles');
+  const nodes = arr(obj(obj(res).result).nodes).map(obj);
+  const blocks = nodes.map((n) => {
+    const react = flatten(n.react);
+    const native = flatten(n.native);
+    const diffs = new Set(arr(n.diffs).map(obj).map((d) => clean(d.prop)));
+    let keys = [...new Set([...Object.keys(react), ...Object.keys(native)])].sort();
+    if (diffsOnly) keys = keys.filter((k) => diffs.has(k) || [...diffs].some((d) => k.startsWith(d + '.')));
+    const rows = keys.map((k) => [
+      diffs.has(k) ? c.red('≠') : k in react && k in native ? c.green('=') : c.dim('·'),
+      c.dim(clean(k)), value(react[k]), value(native[k]),
+    ]);
+    const count = diffs.size ? c.red(` · ${diffs.size} difference${diffs.size === 1 ? '' : 's'}`) : '';
+    const head = `${c.bold(label(n))} ${c.dim(`${clean(n.type)} #${str(n.tag) || '-'} · ${clean(n.status)}`)}${count}`;
+    return rows.length ? `${head}\n${table(rows, ['', 'PROPERTY', 'REACT (declared)', 'NATIVE (rendered)'])}` : head;
+  });
+  return `${header(res)}\n${blocks.join('\n\n') || c.dim(diffsOnly ? 'No differences between declared and rendered styles.' : 'No styled elements matched.')}${errors(res)}`;
+}
+
+/** Rows from compareStyles(): problems unless `all`, then a summary. */
+function compareStyles(res, rows, { all = false } = {}) {
+  const list = arr(rows).map(obj);
+  const n = (k) => list.filter((r) => r.status === k).length;
+  const shown = list.filter((r) => all || r.status !== 'ok');
+  const body = shown.length
+    ? table(shown.map((r) => [
+      r.status === 'ok' ? c.green('ok') : r.status === 'off' ? c.red('OFF') : c.yellow('MISSING'),
+      c.cyan(clean(r.id)), c.dim(clean(r.prop)), value(r.ref), value(r.app), c.dim(clean(r.source || '')),
+      r.delta === null || r.delta === undefined ? '' : (String(r.prop).includes('olor') || /^svg\.(fill|stroke)$/.test(r.prop) ? `ΔE ${r.delta}` : `${r.delta >= 0 ? '+' : ''}${r.delta}`),
+    ]), ['', 'TEST ID', 'PROPERTY', 'DESIGN', 'APP', 'FROM', 'DELTA'])
+    : '';
+  return `${header(res)} · ${list.length} style checks · ${n('ok')} ok · ${n('off')} off · ${n('missing')} missing${body ? `\n${body}` : ''}`;
+}
+
+module.exports = { c, devices, fits, squeezed: fits, measure, tree, ping, testids, fps, action, compare, compareStyles, styles, value, issueText, inputText, rect, clean };

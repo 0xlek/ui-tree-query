@@ -335,6 +335,79 @@ final class NativeTreeTests: XCTestCase {
     XCTAssertEqual(TextInputs.command("blur", [:])["ok"] as? Bool, true)
   }
 
+  func testRenderedStylesFromLayersAndText() {
+    let v = UIView(frame: CGRect(x: 0, y: 0, width: 100, height: 40))
+    v.backgroundColor = UIColor(red: 59 / 255, green: 91 / 255, blue: 253 / 255, alpha: 1)
+    v.layer.borderWidth = 2
+    v.layer.borderColor = UIColor.black.cgColor
+    v.layer.cornerRadius = 12
+    v.layer.maskedCorners = [.layerMinXMinYCorner, .layerMaxXMinYCorner]
+    v.layer.shadowOpacity = 0.25
+    v.layer.shadowRadius = 6
+    v.layer.shadowOffset = CGSize(width: 0, height: 3)
+    v.alpha = 0.9
+    v.layer.compositingFilter = "colorDodgeBlendMode"
+    let s = Styles.rendered(v, effectiveOpacity: 0.45)
+    XCTAssertEqual(s["backgroundColor"] as? String, "#3B5BFDFF")
+    XCTAssertEqual(s["opacity"] as? CGFloat, 0.9)
+    XCTAssertEqual(s["effectiveOpacity"] as? CGFloat, 0.45)
+    XCTAssertEqual((s["borderWidths"] as? [String: CGFloat])?["left"], 2)
+    XCTAssertEqual((s["borderColors"] as? [String: String])?["top"], "#000000FF")
+    XCTAssertEqual((s["radii"] as? [String: CGFloat])?["topLeft"], 12)
+    XCTAssertEqual((s["radii"] as? [String: CGFloat])?["bottomLeft"], 0, "only masked corners are rounded")
+    XCTAssertEqual((s["shadow"] as? [String: Any])?["radius"] as? CGFloat, 6)
+    XCTAssertEqual(s["blendMode"] as? String, "color-dodge")
+
+    let label = UILabel()
+    label.attributedText = NSAttributedString(string: "Hi", attributes: [
+      .font: UIFont.systemFont(ofSize: 17, weight: .semibold), .foregroundColor: UIColor.white, .kern: 0.5,
+      .paragraphStyle: { let p = NSMutableParagraphStyle(); p.minimumLineHeight = 22; p.maximumLineHeight = 22; p.alignment = .center; return p }(),
+    ])
+    let t = Styles.text(label)
+    XCTAssertEqual(t?["fontSize"] as? CGFloat, 17)
+    XCTAssertEqual(t?["fontWeight"] as? Int, 600)
+    XCTAssertEqual(t?["color"] as? String, "#FFFFFFFF")
+    XCTAssertEqual(t?["letterSpacing"] as? CGFloat, 0.5)
+    XCTAssertEqual(t?["lineHeight"] as? CGFloat, 22)
+    XCTAssertEqual(t?["align"] as? String, "center")
+    XCTAssertEqual(Styles.cssBlendMode("multiplyBlendMode"), "multiply")
+    XCTAssertEqual(Styles.blurStyle("<UIBlurEffect: style=UIBlurEffectStyleSystemMaterialDark>"), "systemmaterial")
+  }
+
+  func testBorderImageAndMaskedRadiiAreReadBack() {
+    // A 40x40 @2x border image like React Native's: 3 pt red top edge, 1 pt blue elsewhere, clear middle.
+    let size = CGSize(width: 40, height: 40)
+    let format = UIGraphicsImageRendererFormat()
+    format.scale = 2
+    let image = UIGraphicsImageRenderer(size: size, format: format).image { ctx in
+      UIColor.blue.setFill()
+      ctx.fill(CGRect(origin: .zero, size: size))
+      UIColor.clear.setFill()
+      ctx.cgContext.clear(CGRect(x: 1, y: 3, width: 38, height: 36))
+      UIColor.red.setFill()
+      ctx.fill(CGRect(x: 0, y: 0, width: 40, height: 3))
+    }
+    let layer = CALayer()
+    layer.frame = CGRect(origin: .zero, size: size)
+    layer.contents = image.cgImage
+    layer.contentsScale = 2
+    let b = Styles.borderFromImageLayer(layer)
+    XCTAssertEqual(b?.widths["top"], 3)
+    XCTAssertEqual(b?.widths["left"], 1)
+    XCTAssertEqual(b?.colors["top"], "#FF0000FF")
+    XCTAssertEqual(b?.colors["bottom"], "#0000FFFF")
+
+    let shaped = CALayer()
+    shaped.frame = CGRect(x: 0, y: 0, width: 200, height: 100)
+    let mask = CAShapeLayer()
+    mask.path = UIBezierPath(roundedRect: shaped.bounds, byRoundingCorners: [.topLeft, .bottomRight], cornerRadii: CGSize(width: 20, height: 20)).cgPath
+    shaped.mask = mask
+    let r = Styles.radii(of: shaped)
+    XCTAssertEqual(r?["topLeft"] ?? 0, 20, accuracy: 0.6)
+    XCTAssertEqual(r?["bottomRight"] ?? 0, 20, accuracy: 0.6)
+    XCTAssertEqual(r?["topRight"] ?? 99, 0, accuracy: 0.6)
+  }
+
   func testFuzzRandomHierarchies() {
     let iterations = (ProcessInfo.processInfo.environment["FUZZ"] ?? "").isEmpty ? 150 : 3000
     let seed = UInt64(ProcessInfo.processInfo.environment["FUZZ_SEED"] ?? "") ?? UInt64(Date().timeIntervalSince1970)

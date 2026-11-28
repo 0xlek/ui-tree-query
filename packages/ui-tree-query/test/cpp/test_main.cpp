@@ -1,5 +1,6 @@
 // Unit tests for the shared C++ core: JSON codec and the query/join/fit logic.
 #include "Json.hpp"
+#include "Styles.hpp"
 #include "UiTreeQueryCore.h"
 
 #include <chrono>
@@ -493,6 +494,93 @@ TEST(query_keyboard_covers_text_fields) {
   Json k = query("fits", "{}", noKb, r);
   CHECK(k.get("keyboard") && k.get("keyboard")->t == Json::T::Null);
   CHECK_EQ(str(at(find(*k.get("nodes"), "covered"), {"verdict"})), "fits");
+}
+
+TEST(styles_normalize_every_color_form) {
+  auto c = [](const char *json) {
+    Json j = Json::parse(json);
+    auto v = uitq::normalizeColor(&j);
+    return v ? *v : std::string("none");
+  };
+  CHECK_EQ(c("\"#3B5BFD\""), "#3B5BFDFF");
+  CHECK_EQ(c("\"#fff\""), "#FFFFFFFF");
+  CHECK_EQ(c("\"#0008\""), "#00000088");
+  CHECK_EQ(c("\"#11223344\""), "#11223344");
+  CHECK_EQ(c("\"rgb(255, 0, 0)\""), "#FF0000FF");
+  CHECK_EQ(c("\"rgba(0,0,0,0.5)\""), "#00000080");
+  CHECK_EQ(c("\"rgb(0 128 255 / 50%)\""), "#0080FF80");
+  CHECK_EQ(c("\"hsl(120, 100%, 50%)\""), "#00FF00FF");
+  CHECK_EQ(c("\"RebeccaPurple\""), "#663399FF");
+  CHECK_EQ(c("\"transparent\""), "#00000000");
+  CHECK_EQ(c("4283058941"), "#4A4AFDFF");  // processed 0xFF4A4AFD
+  for (const char *bad : {"\"#12\"", "\"#ggg\"", "\"rgb(1,2)\"", "\"notacolor\"", "{}", "null", "1e300", "\"hsl(x,1%,1%)\""}) CHECK_EQ(c(bad), "none");
+}
+
+TEST(styles_declared_vs_rendered) {
+  // A card: per-side border override, radius clamped to half the 40 pt height, shadow with defaults,
+  // blend mode, a Text inheriting color from its parent Text, an SVG path, and a blur view.
+  std::string native = window(
+      nv(130, 0, 0, 200, 40, R"(,"style":{"backgroundColor":"#3B5BFDFF","borderWidths":{"top":1,"right":1,"bottom":2,"left":1},"borderColors":{"top":"#000000FF","right":"#000000FF","bottom":"#000000FF","left":"#000000FF"},"radii":{"topLeft":20,"topRight":20,"bottomRight":20,"bottomLeft":20},"shadow":{"color":"#000000FF","opacity":0.3,"radius":3,"offsetX":0,"offsetY":-3},"blendMode":"multiply"})") + "," +
+      nv(131, 0, 50, 200, 20, R"(,"style":{"text":{"color":"#FF0000FF","fontSize":15,"fontWeight":400,"letterSpacing":0}})") + "," +
+      nv(132, 0, 80, 50, 50, R"(,"style":{"svg":{"element":"RNSVGPath","fill":"#12A150FF","stroke":null,"strokeWidth":2,"opacity":1}})") + "," +
+      nv(133, 0, 140, 100, 100, R"(,"style":{"backgroundColor":"#FFFFFFFF","borderLayer":true})"));
+  std::string r = react({
+      fiber(-1, 3, nullptr, 0, "null"),
+      fiber(0, 5, "RCTView", 130, R"J({"testID":"card","style":[{"backgroundColor":"rgb(59,91,253)","borderWidth":1,"borderBottomWidth":2,"borderRadius":40,"shadowOpacity":0.3,"mixBlendMode":"multiply"}]})J", arr4(0, 0, 200, 40)),
+      fiber(0, 5, "RCTText", 0, R"({"testID":"outer","style":{"color":"red","fontSize":15}})", arr4(0, 50, 200, 20)),
+      fiber(2, 5, "RCTText", 131, R"({"testID":"inner","style":{"fontWeight":"600"}})", arr4(0, 50, 200, 20)),
+      fiber(0, 5, "RNSVGPath", 132, R"({"testID":"slice","fill":{"type":0,"payload":4279411024},"strokeWidth":"2","opacity":1,"d":"M0 0L10 10"})", arr4(0, 80, 50, 50)),
+      fiber(0, 5, "RCTView", 133, R"({"testID":"fancy","style":{"backgroundColor":"#fff","borderTopWidth":3,"borderTopLeftRadius":8}})", arr4(0, 140, 100, 100)),
+      fiber(0, 5, "ExpoBlurView", 0, R"({"testID":"blur","intensity":60,"tint":"dark"})", arr4(0, 250, 100, 100)),
+  });
+  Json j = query("styles", R"({"visibleOnly":false})", native, r);
+  auto nodes = j.get("nodes");
+  auto node = [&](const char *id) { return find(*nodes, id); };
+  auto diffProps = [&](const char *id) {
+    std::string out;
+    if (auto n = node(id)) {
+      for (auto &d : n->get("diffs")->a) out += str(d.get("prop")) + ";";
+    }
+    return out;
+  };
+  CHECK_EQ(str(at(node("card"), {"react", "backgroundColor"})), "#3B5BFDFF");
+  CHECK_EQ(num(at(node("card"), {"react", "borderWidths", "bottom"})), 2);
+  CHECK_EQ(num(at(node("card"), {"react", "borderWidths", "left"})), 1);
+  CHECK_EQ(str(at(node("card"), {"react", "borderColors", "top"})), "#000000FF");  // RN default
+  CHECK_EQ(num(at(node("card"), {"react", "radii", "topLeft"})), 20);           // clamped to h/2
+  CHECK_EQ(num(at(node("card"), {"react", "shadow", "offsetY"})), -3);          // RN default
+  CHECK_EQ(diffProps("card"), "");
+  // inner Text inherits red and 15 from the outer Text and declares 600; native draws 400.
+  CHECK_EQ(str(at(node("inner"), {"react", "text", "color"})), "#FF0000FF");
+  CHECK_EQ(num(at(node("inner"), {"react", "text", "fontSize"})), 15);
+  CHECK_EQ(diffProps("inner"), "text.fontWeight;");
+  CHECK_EQ(str(at(node("slice"), {"react", "svg", "fill"})), "#12A150FF");
+  CHECK_EQ(num(at(node("slice"), {"react", "svg", "strokeWidth"})), 2);
+  CHECK_EQ(str(at(node("slice"), {"react", "svg", "d"})), "M0 0L10 10");
+  CHECK_EQ(diffProps("slice"), "");
+  CHECK_EQ(diffProps("fancy"), "");  // drawn in a border layer: borders and radii are not compared
+  CHECK_EQ(num(at(node("blur"), {"react", "effect", "intensity"})), 60);
+  CHECK_EQ(str(at(node("blur"), {"react", "effect", "tint"})), "dark");
+
+  // Mismatches are reported per property.
+  std::string off = window(nv(140, 0, 0, 100, 40, R"(,"style":{"backgroundColor":"#FF0000FF","radii":{"topLeft":4,"topRight":4,"bottomRight":4,"bottomLeft":4},"opacity":0.5})") + "," +
+                           nv(141, 0, 50, 50, 50, R"(,"style":{"svg":{"fill":"#000000FF","strokeWidth":1}})"));
+  Json m = query("styles", R"({"visibleOnly":false,"diffsOnly":true})", off, react({
+      fiber(-1, 3, nullptr, 0, "null"),
+      fiber(0, 5, "RCTView", 140, R"({"testID":"box","style":{"backgroundColor":"#00f","borderRadius":8,"mixBlendMode":"screen"}})", arr4(0, 0, 100, 40)),
+      fiber(0, 5, "RNSVGRect", 141, R"({"testID":"bar","fill":"#12A150","strokeWidth":3})", arr4(0, 50, 50, 50)),
+  }));
+  auto mn = m.get("nodes");
+  std::string boxDiffs, barDiffs;
+  for (auto &d : find(*mn, "box")->get("diffs")->a) boxDiffs += str(d.get("prop")) + ";";
+  for (auto &d : find(*mn, "bar")->get("diffs")->a) barDiffs += str(d.get("prop")) + ";";
+  CHECK_EQ(boxDiffs, "backgroundColor;opacity;radii.topLeft;radii.topRight;radii.bottomRight;radii.bottomLeft;blendMode;");
+  CHECK_EQ(barDiffs, "svg.fill;svg.strokeWidth;");
+  CHECK_EQ(m.get("nodes")->a.size(), size_t(2));
+
+  // measure carries the same block per node.
+  Json me = query("measure", R"({"visibleOnly":false})", off, react({fiber(-1, 3, nullptr, 0, "null"), fiber(0, 5, "RCTView", 140, R"({"testID":"box","style":{"backgroundColor":"#FF0000"}})", arr4(0, 0, 100, 40))}));
+  CHECK(at(find(*me.get("joined"), "box"), {"styles", "diffs"}) != nullptr);
 }
 
 TEST(query_match_filters) {

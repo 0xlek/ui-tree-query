@@ -7,6 +7,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 add_library(uitreequery SHARED
   ../cpp/Json.cpp
   ../cpp/Query.cpp
+  ../cpp/Styles.cpp
   ../cpp/Fps.cpp
   src/main/cpp/UiTreeQueryJni.cpp
 )

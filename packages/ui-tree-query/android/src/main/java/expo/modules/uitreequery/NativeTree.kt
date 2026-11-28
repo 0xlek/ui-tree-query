@@ -93,7 +93,8 @@ object NativeTree {
     return if (overflow != null) overflow != "visible" else v.clipChildren
   }
 
-  private fun walk(v: View, clip: RectF?, origin: FloatArray, sx: Float, sy: Float, d: Float, visibleOnly: Boolean, depth: Int): JSONObject? {
+  private fun walk(v: View, clip: RectF?, origin: FloatArray, sx: Float, sy: Float, d: Float, visibleOnly: Boolean, depth: Int, opacity: Float = 1f): JSONObject? {
+    val effectiveOpacity = opacity * (if (v.alpha.isFinite()) v.alpha else 1f)
     if (v.tag == FpsMeter.OVERLAY_TAG) return null
     val hidden = v.visibility != View.VISIBLE || !(v.alpha >= 0.01f)
     if (visibleOnly && hidden) return null
@@ -108,7 +109,7 @@ object NativeTree {
     if (v is ViewGroup && !(visibleOnly && childClip == null) && depth < MAX_DEPTH) {
       for (i in 0 until v.childCount) {
         val child = v.getChildAt(i) ?: continue
-        walk(child, childClip, origin, sx + v.scrollX, sy + v.scrollY, d, visibleOnly, depth + 1)?.let { children.put(it) }
+        walk(child, childClip, origin, sx + v.scrollX, sy + v.scrollY, d, visibleOnly, depth + 1, effectiveOpacity)?.let { children.put(it) }
       }
     }
     if (visibleOnly && !hasVisible && children.length() == 0) return null
@@ -140,6 +141,7 @@ object NativeTree {
     (v.background as? ColorDrawable)?.let { node.put("backgroundColor", String.format("#%08X", (it.color shl 8) or (it.color ushr 24))) }
     if (!v.matrix.isIdentity) node.put("transformed", true)
     TextInputs.info(v)?.let { node.put("input", it) }
+    (try { Styles.rendered(v, effectiveOpacity, d) } catch (_: Throwable) { null })?.takeIf { it.length() > 0 }?.let { node.put("style", it) }
     // Text fields scroll their text instead of wrapping or truncating it: no text metrics for them.
     (if (v is android.widget.EditText) null else try { textMetrics(v, d) } catch (_: Throwable) { null })?.let {
       val content = RectF(frame.left + v.paddingLeft, frame.top + v.paddingTop, frame.right - v.paddingRight, frame.bottom - v.paddingBottom)
@@ -148,7 +150,7 @@ object NativeTree {
     return node
   }
 
-  private fun textLayout(v: View): Layout? {
+  internal fun textLayout(v: View): Layout? {
     if (v is TextView) return v.layout
     return try {
       val prepared = v.javaClass.getDeclaredField("preparedLayout").apply { isAccessible = true }.get(v) ?: return null

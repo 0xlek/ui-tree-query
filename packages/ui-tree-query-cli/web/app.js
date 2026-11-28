@@ -590,6 +590,45 @@ function renderDetail() {
       h('dt', { text: k }, dl);
       h('dd', { text: v }, dl);
     }
+    renderStyles(e.styles, box);
+  }
+}
+
+/** Declared (React) vs rendered (native) styles, differences first, with color swatches. */
+function renderStyles(styles, box) {
+  const st = obj(styles);
+  const flat = (o, prefix = '', out = {}) => {
+    for (const [k, v] of Object.entries(obj(o))) {
+      const key = prefix ? `${prefix}.${k}` : k;
+      if (v && typeof v === 'object' && !Array.isArray(v)) flat(v, key, out);
+      else out[key] = v;
+    }
+    return out;
+  };
+  const react = flat(st.react);
+  const native = flat(st.native);
+  const diffs = new Set(arr(st.diffs).map((d) => str(obj(d).prop)));
+  const keys = [...new Set([...Object.keys(react), ...Object.keys(native)])]
+    .sort((a, b) => Number(diffs.has(b)) - Number(diffs.has(a)) || a.localeCompare(b));
+  if (!keys.length) return;
+  h('h4', { text: diffs.size ? `Styles · ${diffs.size} difference${diffs.size === 1 ? '' : 's'}` : 'Styles · declared and rendered agree' }, box);
+  const table = h('table', { class: 'styles' }, box);
+  const head = h('tr', {}, h('thead', {}, table));
+  for (const t of ['property', 'React (declared)', 'native (rendered)']) h('th', { text: t }, head);
+  const body = h('tbody', {}, table);
+  const cell = (v, tr) => {
+    const td = h('td', {}, tr);
+    if (typeof v === 'string' && /^#[0-9A-Fa-f]{8}$/.test(v)) {
+      const sw = h('span', { class: 'swatch' }, td);
+      sw.style.background = `#${v.slice(1, 7)}${v.slice(7, 9)}`;
+    }
+    td.appendChild(document.createTextNode(v === undefined ? '—' : v === null ? 'none' : typeof v === 'number' ? String(Math.round(v * 100) / 100) : typeof v === 'string' ? v : JSON.stringify(v)));
+  };
+  for (const k of keys) {
+    const tr = h('tr', { class: diffs.has(k) ? 'diff' : k in react && k in native ? 'same' : 'one' }, body);
+    h('td', { text: k }, tr);
+    cell(react[k], tr);
+    cell(native[k], tr);
   }
 }
 

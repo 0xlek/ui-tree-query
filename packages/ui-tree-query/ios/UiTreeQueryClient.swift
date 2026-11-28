@@ -120,7 +120,7 @@ final class UiTreeQueryClient: NSObject {
     case "screenshot":
       let shot = Self.json(Screenshot.capture(Screenshot.Options(params))) ?? "null"
       send(t, raw: "{\"type\":\"response\",\"id\":\(id),\"ok\":true,\"platform\":\"ios\",\"result\":{\"screenshot\":\(shot)}}")
-    case "tree", "measure", "fits", "squeezed", "testids":
+    case "tree", "measure", "fits", "squeezed", "testids", "styles":
       // Same main-thread turn as the snapshot, so the pixels match the geometry. The screenshot goes
       // first: after the snapshot has read every view, drawHierarchy without a screen update draws black.
       let shot = params["screenshot"] != nil ? Self.json(Screenshot.capture(Screenshot.Options(params["screenshot"]))) : nil

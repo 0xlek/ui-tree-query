@@ -93,6 +93,39 @@ class NativeTreeTest {
     assertNotNull(out.optJSONObject("keyboard"))
   }
 
+  @Test fun renderedStylesForPlainViewsAndText() = onMain {
+    val r = root()
+    val v = View(context).child(r, 0, 0, 100, 40, id = 9).apply {
+      setBackgroundColor(android.graphics.Color.rgb(59, 91, 253))
+      alpha = 0.5f
+      elevation = 8f
+    }
+    val st = Styles.rendered(v, 0.25f, 2f)
+    assertEquals("#3B5BFDFF", st.getString("backgroundColor"))
+    assertEquals(0.5, st.getDouble("opacity"), 0.001)
+    assertEquals(0.25, st.getDouble("effectiveOpacity"), 0.001)
+    assertEquals(4.0, st.getDouble("elevation"), 0.001)
+
+    val tv = TextView(context).child(r, 0, 50, 200, 40).apply {
+      textSize = 17f
+      setTextColor(android.graphics.Color.WHITE)
+      letterSpacing = 0.1f
+      text = android.text.SpannableString("Hi").apply {
+        setSpan(android.text.style.ForegroundColorSpan(android.graphics.Color.RED), 0, 2, 0)
+        setSpan(android.text.style.UnderlineSpan(), 0, 2, 0)
+      }
+    }
+    val d = context.resources.displayMetrics.density
+    val t = Styles.text(tv, d)!!
+    assertEquals("#FF0000FF", t.getString("color"))
+    assertEquals(17.0, t.getDouble("fontSize"), 0.05)
+    assertEquals(1.7, t.getDouble("letterSpacing"), 0.05)
+    assertTrue(t.getBoolean("underline"))
+    val s = snap(r)
+    assertNotNull(find(s, 9)?.optJSONObject("style"))
+    assertEquals("own alpha times the (opaque) root", 0.5, find(s, 9)!!.getJSONObject("style").getDouble("effectiveOpacity"), 0.001)
+  }
+
   @Test fun textInputCommandsValidate() = onMain {
     assertFalse(TextInputs.command("type", JSONObject(), null).getBoolean("ok"))
   }

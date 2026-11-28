@@ -66,7 +66,8 @@ enum NativeTree {
     ["w": finite(ceil(s.width * 10) / 10), "h": finite(ceil(s.height * 10) / 10)]
   }
 
-  private static func walk(_ v: UIView, clip: CGRect, window: UIWindow, origin: CGPoint, scroll: CGPoint, visibleOnly: Bool, depth: Int = 0) -> [String: Any]? {
+  private static func walk(_ v: UIView, clip: CGRect, window: UIWindow, origin: CGPoint, scroll: CGPoint, visibleOnly: Bool, depth: Int = 0, opacity: CGFloat = 1) -> [String: Any]? {
+    let effectiveOpacity = opacity * (v.alpha.isFinite ? v.alpha : 1)
     let hidden = v.isHidden || !(v.alpha >= 0.01)
     if visibleOnly && hidden { return nil }
 
@@ -81,7 +82,7 @@ enum NativeTree {
     var children: [[String: Any]] = []
     if !(visibleOnly && childClip.isNull) && depth < maxDepth {
       for sub in v.subviews {
-        if let c = walk(sub, clip: childClip, window: window, origin: origin, scroll: childScroll, visibleOnly: visibleOnly, depth: depth + 1) {
+        if let c = walk(sub, clip: childClip, window: window, origin: origin, scroll: childScroll, visibleOnly: visibleOnly, depth: depth + 1, opacity: effectiveOpacity) {
           children.append(c)
         }
       }
@@ -117,6 +118,8 @@ enum NativeTree {
     if !CATransform3DIsIdentity(v.layer.transform) { node["transformed"] = true }
     if let text = textMetrics(v, window: window) { node["textMetrics"] = text }
     if let input = TextInputs.info(v) { node["input"] = input }
+    let style = Styles.rendered(v, effectiveOpacity: effectiveOpacity, window: window, origin: origin)
+    if !style.isEmpty { node["style"] = style }
     return node
   }
 
