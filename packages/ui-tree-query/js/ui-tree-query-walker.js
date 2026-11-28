@@ -38,6 +38,35 @@
     return inner && inner !== t ? name(inner, depth + 1) : null;
   }
 
+  // Names of the touch handlers a host element has (functions are never copied, only their names):
+  // they decide which element a touch at a point reaches.
+  var TOUCH = ['onPress', 'onPressIn', 'onPressOut', 'onLongPress', 'onClick', 'onTouchStart', 'onTouchEnd',
+    'onStartShouldSetResponder', 'onStartShouldSetResponderCapture', 'onMoveShouldSetResponder',
+    'onMoveShouldSetResponderCapture', 'onResponderGrant', 'onResponderRelease'];
+  function handlers(props) {
+    if (!props || typeof props !== 'object') return null;
+    var out = [];
+    for (var i = 0; i < TOUCH.length; i++) {
+      if (typeof read(props, TOUCH[i]) === 'function') out.push(TOUCH[i]);
+    }
+    return out.length ? out : null;
+  }
+
+  // Pressable / Touchable* keep a Pressability instance in a hook (useRef or useMemo); its
+  // `_touchState` says whether this component is the touch's responder right now (read only).
+  function pressState(f) {
+    var hook = read(f, 'memoizedState');
+    for (var i = 0; hook && typeof hook === 'object' && i < 40; i++, hook = read(hook, 'next')) {
+      var v = read(hook, 'memoizedState');
+      var candidates = [v, read(v, 'current'), Array.isArray(v) ? v[0] : undefined];
+      for (var c = 0; c < candidates.length; c++) {
+        var st = read(candidates[c], '_touchState');
+        if (typeof st === 'string') return st;
+      }
+    }
+    return null;
+  }
+
   // Copies a value into plain JSON data: no functions, symbols, BigInts or cycles, bounded in size.
   function json(v, depth, seen) {
     var type = typeof v;
@@ -182,7 +211,9 @@
         text: kind === 6 ? text(props) : null,
         rect: kind === 5 ? rect(sn, true) : null,
         box: kind === 5 ? rect(sn, false) : null,
-        rootTag: kind === 3 ? rootTag(f) : null
+        rootTag: kind === 3 ? rootTag(f) : null,
+        handlers: kind === 5 ? handlers(props) : null,
+        pressState: kind === 0 || kind === 11 || kind === 14 || kind === 15 ? pressState(f) : null
       });
       // Push siblings first so children are visited first, keeping pre-order for the C++ core.
       var sibling = read(f, 'sibling');

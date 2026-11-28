@@ -160,7 +160,7 @@ object UiTreeQueryClient {
       "screenshot" -> Screenshot.capture(currentActivity(), Screenshot.Options(params)) { shot ->
         socket.send("{\"type\":\"response\",\"id\":$id,\"ok\":true,\"platform\":\"android\",\"result\":{\"screenshot\":$shot}}")
       }
-      "tree", "measure", "fits", "squeezed", "testids", "styles" -> {
+      "tree", "measure", "fits", "squeezed", "testids", "styles", "covered", "layers", "touchmap" -> {
         val a = currentActivity()
         val nativeJson = NativeTree.snapshot(a, params.optBoolean("visibleOnly", true)).toString()
         val shotOptions = params.optJSONObject("screenshot") ?: if (params.optBoolean("screenshot", false)) JSONObject() else null
@@ -194,6 +194,11 @@ object UiTreeQueryClient {
         val result = try { TextInputs.command(cmd, params, currentActivity()) } catch (t: Throwable) {
           JSONObject().put("ok", false).put("error", t.message ?: t.toString())
         }
+        socket.send("{\"type\":\"response\",\"id\":$id,\"ok\":true,\"platform\":\"android\",\"result\":$result}")
+      }
+      "touch" -> {
+        params.remove("cmd")
+        val result = TouchInjector.inject(currentActivity(), params)
         socket.send("{\"type\":\"response\",\"id\":$id,\"ok\":true,\"platform\":\"android\",\"result\":$result}")
       }
       "tap", "scroll" -> {

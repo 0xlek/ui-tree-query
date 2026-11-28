@@ -66,7 +66,13 @@ export function AnimFixtures() {
         'worklet';
         const out: Record<string, number> = {};
         const ns = (s: number) => Math.round(((performance.now() - s) * 1e6) / count);
+        const empty = (_a: unknown, _b: unknown, _c: unknown) => {
+          'worklet';
+        };
         let s = performance.now();
+        for (let i = 0; i < count; i++) empty(handle, 'v', i);
+        out.uiEmptyFunction = ns(s);
+        s = performance.now();
         for (let i = 0; i < count; i++) trace.log(handle, 'v', i);
         out.uiNumberByHandle = ns(s);
         s = performance.now();

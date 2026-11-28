@@ -56,8 +56,14 @@ enum NativeTree {
   /// Snapshot of the given windows, each with its origin in screen coordinates.
   static func snapshot(windows: [(UIWindow, CGPoint)], screenSize: (CGSize, CGFloat)?, visibleOnly: Bool) -> [String: Any] {
     var nodes: [[String: Any]] = []
-    for (w, origin) in windows where !(visibleOnly && (w.isHidden || w.alpha < 0.01)) {
-      if var node = walk(w, clip: w.bounds, window: w, origin: finite(origin), scroll: .zero, visibleOnly: visibleOnly) {
+    // Paint order: windows by level (stable), then each view before its subviews, subviews by
+    // layer.zPosition (stable). `order` grows with what is drawn later, i.e. on top.
+    var order = 0
+    let stacked = windows.enumerated().sorted { a, b in
+      a.element.0.windowLevel != b.element.0.windowLevel ? a.element.0.windowLevel < b.element.0.windowLevel : a.offset < b.offset
+    }.map { $0.element }
+    for (w, origin) in stacked where !(visibleOnly && (w.isHidden || w.alpha < 0.01)) {
+      if var node = walk(w, clip: w.bounds, window: w, origin: finite(origin), scroll: .zero, visibleOnly: visibleOnly, order: &order) {
         node["windowLevel"] = finite(w.windowLevel.rawValue)
         node["isKey"] = w.isKeyWindow
         nodes.append(node)
@@ -83,10 +89,12 @@ enum NativeTree {
     ["w": finite(ceil(s.width * 10) / 10), "h": finite(ceil(s.height * 10) / 10)]
   }
 
-  private static func walk(_ v: UIView, clip: CGRect, window: UIWindow, origin: CGPoint, scroll: CGPoint, visibleOnly: Bool, depth: Int = 0, opacity: CGFloat = 1) -> [String: Any]? {
+  private static func walk(_ v: UIView, clip: CGRect, window: UIWindow, origin: CGPoint, scroll: CGPoint, visibleOnly: Bool, depth: Int = 0, opacity: CGFloat = 1, order: inout Int) -> [String: Any]? {
     let effectiveOpacity = opacity * (v.alpha.isFinite ? v.alpha : 1)
     let hidden = v.isHidden || !(v.alpha >= 0.01)
     if visibleOnly && hidden { return nil }
+    order += 1
+    let myOrder = order
 
     let converted = v.convert(v.bounds, to: window)
     let frame = converted.origin.x.isFinite && converted.origin.y.isFinite && converted.width.isFinite && converted.height.isFinite ? converted : .zero
@@ -98,8 +106,12 @@ enum NativeTree {
     let childScroll = finite(CGPoint(x: scroll.x + own.x, y: scroll.y + own.y))
     var children: [[String: Any]] = []
     if !(visibleOnly && childClip.isNull) && depth < maxDepth {
-      for sub in v.subviews {
-        if let c = walk(sub, clip: childClip, window: window, origin: origin, scroll: childScroll, visibleOnly: visibleOnly, depth: depth + 1, opacity: effectiveOpacity) {
+      // Core Animation composites sibling layers by zPosition, then by array order.
+      let subs = v.subviews.enumerated().sorted { a, b in
+        a.element.layer.zPosition != b.element.layer.zPosition ? a.element.layer.zPosition < b.element.layer.zPosition : a.offset < b.offset
+      }.map { $0.element }
+      for sub in subs {
+        if let c = walk(sub, clip: childClip, window: window, origin: origin, scroll: childScroll, visibleOnly: visibleOnly, depth: depth + 1, opacity: effectiveOpacity, order: &order) {
           children.append(c)
         }
       }
@@ -107,6 +119,9 @@ enum NativeTree {
     if visibleOnly && !hasVisible && children.isEmpty { return nil }
 
     var node: [String: Any] = [
+      "order": myOrder,
+      "effectiveAlpha": finite((effectiveOpacity * 1000).rounded() / 1000),
+      "touch": v.isUserInteractionEnabled,
       "cls": String(describing: type(of: v)),
       "frame": rect(frame),
       "screenFrame": rect(frame.offsetBy(dx: origin.x, dy: origin.y)),
@@ -133,6 +148,9 @@ enum NativeTree {
     if v.layer.cornerRadius > 0 { node["cornerRadius"] = finite(v.layer.cornerRadius) }
     if v.layer.borderWidth > 0 { node["borderWidth"] = finite(v.layer.borderWidth) }
     if !CATransform3DIsIdentity(v.layer.transform) { node["transformed"] = true }
+    if v.layer.zPosition != 0 { node["z"] = finite(v.layer.zPosition) }
+    // Drawn content of its own (text, images, custom drawing), beyond a background color.
+    if v.layer.contents != nil || v is UIImageView && (v as? UIImageView)?.image != nil { node["contents"] = true }
     if let text = textMetrics(v, window: window) { node["textMetrics"] = text }
     if let input = TextInputs.info(v) { node["input"] = input }
     let style = Styles.rendered(v, effectiveOpacity: effectiveOpacity, window: window, origin: origin)

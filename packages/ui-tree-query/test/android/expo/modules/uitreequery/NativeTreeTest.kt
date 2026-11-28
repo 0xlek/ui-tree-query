@@ -68,6 +68,23 @@ class NativeTreeTest {
     return JSONObject(out)
   }
 
+  @Test
+  fun paintOrderFollowsChildrenAndElevation() {
+    onMain {
+      val r = root()
+      val a = View(context).child(r, 0, 0, 100, 100, id = 21)
+      View(context).child(r, 50, 0, 100, 100, id = 23).apply { alpha = 0.5f }
+      var s = snap(r)
+      val order = { tag: Int -> find(s, tag)!!.getInt("order") }
+      assertTrue(order(21) < order(23))
+      assertEquals(0.5, find(s, 23)!!.getDouble("effectiveAlpha"), 0.001)
+      a.elevation = 6f  // elevation draws a child above later siblings, as ViewGroup does
+      s = snap(r)
+      assertTrue(order(21) > order(23))
+      assertEquals(6.0, find(s, 21)!!.getDouble("z"), 0.01)
+    }
+  }
+
   @Test fun textFieldStateAndKeyboard() = onMain {
     val r = root()
     EditText(context).child(r, 10, 10, 200, 40, id = 5).apply { setText("hello"); hint = "Name" }

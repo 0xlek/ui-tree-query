@@ -8,7 +8,7 @@ PKG="$(cd "$HERE/../.." && pwd)"
 OUT="${OUT:-$PKG/build/cpp-test}"
 CXX="${CXX:-clang++}"
 SAN="-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer"
-SRC="$PKG/cpp/Json.cpp $PKG/cpp/Query.cpp $PKG/cpp/Styles.cpp $PKG/cpp/Fps.cpp $PKG/cpp/Trace.cpp $PKG/cpp/TraceAnalysis.cpp"
+SRC="$PKG/cpp/Json.cpp $PKG/cpp/Layers.cpp $PKG/cpp/Query.cpp $PKG/cpp/Styles.cpp $PKG/cpp/Fps.cpp $PKG/cpp/Trace.cpp $PKG/cpp/TraceAnalysis.cpp"
 mkdir -p "$OUT"
 
 echo "== unit tests"

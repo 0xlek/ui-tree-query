@@ -446,8 +446,87 @@ async function main() {
       check(`${platform}: trace calls are cheap on the JS and UI threads`, () => {
         assert.ok(bench, 'bench finished');
         console.log(`      ns/call ${JSON.stringify(bench)}`);
-        assert.ok(bench.jsNotRecording < 1000, `idle call ${bench.jsNotRecording} ns`);
-        assert.ok(bench.jsNumberByHandle < 2000 && bench.uiNumberByHandle < 2000, 'numeric log under 2 µs');
+        // Relative to an empty JS function call measured in the same run, so a loaded or slow device
+        // does not fail the check (with a 2 µs floor for fast ones).
+        const jsBound = Math.max(2000, 20 * bench.jsEmptyFunction);
+        const uiBound = Math.max(2000, 20 * (bench.uiEmptyFunction || bench.jsEmptyFunction));
+        assert.ok(bench.jsNotRecording < Math.max(1000, 5 * bench.jsEmptyFunction), `idle call ${bench.jsNotRecording} ns vs empty ${bench.jsEmptyFunction} ns`);
+        assert.ok(bench.jsNumberByHandle < jsBound, `JS numeric log ${bench.jsNumberByHandle} ns, bound ${jsBound} ns`);
+        assert.ok(bench.uiNumberByHandle < uiBound, `UI numeric log ${bench.uiNumberByHandle} ns, bound ${uiBound} ns (empty worklet ${bench.uiEmptyFunction} ns)`);
+      });
+
+      // Z-order and native touches (LayerFixtures): bring the fixture into view first.
+      const mainM = await run(platform, 'measure', { visibleOnly: false, match: { testID: 'main' } });
+      const mainJ = mainM.result.joined.find((j) => j.native && j.native.screenFrame);
+      const stageJ = (await run(platform, 'measure', { visibleOnly: false, match: { testID: 'z-stage' } })).result.joined[0];
+      const offset = (mainJ.native.contentOffset && mainJ.native.contentOffset.y) || 0;
+      await run(platform, 'scroll', { testID: 'main', y: Math.max(0, offset + stageJ.native.screenFrame.y - mainJ.native.screenFrame.y - 20) });
+      await sleep(600);
+      const coveredR = (await run(platform, 'covered', { min: 0 })).result;
+      const hiddenFit = (await run(platform, 'fits', { visibleOnly: false, match: { testID: 'z-hidden' } })).result.nodes[0];
+      const centerOf = async (id) => {
+        const j = (await run(platform, 'measure', { visibleOnly: false, match: { testID: id } })).result.joined.find((x) => x.native);
+        const r = j.native.screenVisibleRect;
+        return { x: r.x + r.w / 2, y: r.y + r.h / 2 };
+      };
+      check(`${platform}: covered finds a toast under a header, a hidden element and elevation beating zIndex`, () => {
+        const toast = coveredR.nodes.find((n) => n.testID === 'z-toast');
+        assert.ok(toast && toast.coverage.opaque >= 0.3, JSON.stringify(toast && toast.coverage));
+        assert.equal(toast.coverage.by[0].testID, 'z-header');
+        assert.equal(hiddenFit.status, 'covered');
+        const zc = coveredR.zConflicts.filter((z) => [z.drawnAbove.testID, z.declaredAbove.testID].includes('z-a'));
+        if (platform === 'android') assert.ok(zc.some((z) => z.drawnAbove.testID === 'z-b' && z.declaredAbove.testID === 'z-a'), JSON.stringify(coveredR.zConflicts));
+        else assert.equal(zc.length, 0, 'iOS ignores elevation: zIndex decides');
+      });
+      const scrimAt = await centerOf('z-scrim');
+      const scrimL = (await run(platform, 'layers', { at: scrimAt })).result;
+      const btnAt = await centerOf('press-card-button');
+      const btnL = (await run(platform, 'layers', { at: btnAt })).result;
+      const stealAt = await centerOf('steal-card-button');
+      const stealL = (await run(platform, 'layers', { at: stealAt })).result;
+      check(`${platform}: layers shows the stack and predicts the responder`, () => {
+        const top = scrimL.stack.find((v) => v.paints);
+        assert.equal(top.testID, 'z-scrim', 'the topmost view that draws something');
+        assert.equal(top.takesTouch, false, 'pointerEvents none');
+        assert.equal(btnL.touch.receiver.testID, 'press-card-button');
+        assert.equal(btnL.touch.receiver.decidedIn, 'bubble');
+        assert.ok(btnL.touch.competitors.some((c) => c.testID === 'press-card'));
+        assert.equal(stealL.touch.receiver.testID, 'steal-card-button');
+        assert.ok(stealL.touch.mayCapture.some((c) => c.testID === 'steal-card'), 'the capturing card is a possible taker');
+        assert.ok(!(btnL.touch.mayCapture || []).some((c) => /ScrollView/.test(c.type || '')), 'a ScrollView is not reported as capturing');
+      });
+      const counts = async () => (await run(platform, 'measure', { visibleOnly: false, match: { testID: 'press-counts' } })).result.joined[0].text;
+      const c0 = await counts();
+      const down = await run(platform, 'touch', { phase: 'down', ...btnAt });
+      await sleep(220);
+      const pressedBtn = (await run(platform, 'styles', { visibleOnly: false, match: { testID: 'press-card*' } })).result.nodes;
+      await run(platform, 'touch', { phase: 'up', ...btnAt });
+      await sleep(500);
+      const c1 = await counts();
+      await run(platform, 'touch', { phase: 'down', ...stealAt });
+      await sleep(150);
+      const stealHeld = (await run(platform, 'touchmap', { match: { testID: 'steal-card-button' } })).result.nodes[0];
+      await run(platform, 'touch', { phase: 'up', ...stealAt });
+      await sleep(500);
+      const c2 = await counts();
+      const cardAt = await centerOf('press-card');
+      await run(platform, 'touch', { phase: 'down', x: cardAt.x, y: cardAt.y - 20 });
+      await sleep(150);
+      await run(platform, 'touch', { phase: 'cancel', x: cardAt.x, y: cardAt.y - 20 });
+      await sleep(400);
+      const c3 = await counts();
+      check(`${platform}: native touches reach the right element, show pressed styles, and cancel fires nothing`, () => {
+        assert.equal(down.result.ok, true, JSON.stringify(down.result));
+        assert.equal(stealHeld.pressState, 'NOT_RESPONDER', 'the captured button never became the responder');
+        const btn = pressedBtn.find((n) => n.testID === 'press-card-button');
+        const card = pressedBtn.find((n) => n.testID === 'press-card');
+        assert.equal(btn.native.backgroundColor, '#2A44D0FF', 'the button shows its pressed style while held');
+        assert.ok(!(card.native.opacity < 0.99), 'the card is not pressed');
+        const n = (t) => (t.match(/\d+/g) || []).map(Number);
+        const d = (a, b) => n(b).map((v, i) => v - n(a)[i]).join(',');
+        assert.equal(d(c0, c1), '0,1,0,0', `the button got its press: ${c0} -> ${c1}`);
+        assert.equal(d(c1, c2), '0,0,1,0', `the capturing card took its button's press: ${c1} -> ${c2}`);
+        assert.equal(c3, c2, 'a cancelled touch fires no press');
       });
     }
     if (results.ios && results.android) {

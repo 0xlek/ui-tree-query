@@ -12,6 +12,7 @@ const { parseReference, referenceScreen, referenceParents, appFrames, compare, a
 const { compareStyles, deltaE, flatten: flattenStyle } = require('../src/styles');
 const { decodePng, pixelAt } = require('../src/png');
 const traceFmt = require('../src/trace');
+const layersFmt = require('../src/layers');
 const { version } = require('../package.json');
 
 const QUERY_COMMANDS = ['ping', 'tree', 'measure', 'fits', 'squeezed', 'testids', 'styles'];
@@ -61,6 +62,16 @@ Commands
               --styles compares the reference's "styles" (colors as ΔE, borders, radii, text, SVG)
               with what the app renders instead of frames (--color-tolerance 2.3)
   screenshot  Save what is on screen: uitq screenshot -o screen.jpg [--scale 2] [--quality 0.8] [--png]
+  layers      What is under a point, top first, and where a touch there goes:
+                uitq layers <testID> | --at x,y
+  covered     Elements that something is drawn over (headers, sheets, toasts, other screens), full-screen
+              overlays, and zIndex that does not win (e.g. Android elevation): uitq covered [--testID glob]
+              [--min 5] [--allow glob]; exits 1 when anything is hidden. A fully hidden element's status is "covered".
+  press       A native touch, like a finger: uitq press <testID> | --at x,y [--hold ms] [--drag x,y [--steps n]]
+              [--cancel]. Prints who takes the touch, the pressed styles while held, and what changed after.
+              --cancel ends with a cancelled touch (no onPress). Exits 1 when another element took the touch.
+  touches     Every element with touch handlers and who a touch at its middle reaches: conflicts such as a
+              card that takes its button's press. --verify presses each one natively and cancels.
   trace       Record values over time (animations, worklet styles, gestures, rendered views):
                 uitq trace start <tag> [--watch 'sheet,backdrop'] [--props frame,opacity,transform,backgroundColor,radius]
                                  [--max ms] [--capacity slots] [--keep first|last] [--no-interpolations]
@@ -162,6 +173,13 @@ async function main() {
       diffs: { type: 'boolean', default: false },
       styles: { type: 'boolean', default: false },
       'color-tolerance': { type: 'string', default: '2.3' },
+      at: { type: 'string' },
+      hold: { type: 'string' },
+      drag: { type: 'string' },
+      steps: { type: 'string' },
+      cancel: { type: 'boolean', default: false },
+      verify: { type: 'boolean', default: false },
+      min: { type: 'string' },
       watch: { type: 'string', multiple: true },
       props: { type: 'string' },
       max: { type: 'string' },
@@ -294,6 +312,146 @@ async function main() {
     return console.log(traceFmt.list(result, format.c));
   }
 
+  if (cmd === 'layers' || cmd === 'covered' || cmd === 'press' || cmd === 'touches') {
+    const waitMs = Number(o.wait) * 1000;
+    const ask = (c, params, dev = device) => query({ port, device: dev, cmd: c, params, waitMs });
+    const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
+    const point = (text, flag) => {
+      const m = /^\s*(-?\d*\.?\d+)\s*,\s*(-?\d*\.?\d+)\s*$/.exec(text || '');
+      if (!m) throw new Error(`${flag} must be x,y in pt/dp, e.g. ${flag} 200,400`);
+      return { x: Number(m[1]), y: Number(m[2]) };
+    };
+    // The middle of the visible part of the element with this exact test id.
+    const centerOf = async (id) => {
+      const m = await ask('measure', { visibleOnly: false, match: { testID: id } });
+      const j = ((m.result && m.result.joined) || []).find((x) => x.native && (x.native.screenVisibleRect || x.native.screenFrame));
+      if (!j) throw new Error(`No element with testID "${id}" and a native view`);
+      const r = j.native.screenVisibleRect && j.native.screenVisibleRect.w > 0 ? j.native.screenVisibleRect : j.native.screenFrame;
+      if (!(r.w > 0 && r.h > 0)) throw new Error(`"${id}" is ${j.status}: nothing of it is on screen`);
+      return { at: { x: r.x + r.w / 2, y: r.y + r.h / 2 }, node: j, device: m.device };
+    };
+
+    if (cmd === 'layers') {
+      const target = positionals[1] || o.testID;
+      const at = o.at ? point(o.at, '--at') : target ? (await centerOf(target)).at : null;
+      if (!at) throw new Error('Usage: uitq layers <testID> | --at x,y');
+      const res = await ask('layers', { at });
+      if (o.json) return console.log(JSON.stringify(res, null, 2));
+      if (res.result && res.result.error) throw new Error(res.result.error);
+      return console.log(layersFmt.layers(res, format.c));
+    }
+
+    if (cmd === 'covered') {
+      const params = { min: o.min !== undefined ? Number(o.min) / (Number(o.min) > 1 ? 100 : 1) : 0.01 };
+      if (!Number.isFinite(params.min)) throw new Error('--min must be a share (0.05) or a percentage (5)');
+      if (o.testID) params.match = { testID: o.testID };
+      if (o.all) params.all = true;
+      const res = await ask('covered', params);
+      let allowed = 0;
+      if (o.allow && res.result && Array.isArray(res.result.nodes)) ({ kept: res.result.nodes, allowed } = allowNodes(res.result.nodes, o.allow));
+      if (o.json) return console.log(JSON.stringify(allowed ? { ...res, allowed } : res, null, 2));
+      console.log(layersFmt.covered(res, format.c, { allowed }));
+      const r = res.result || {};
+      if ((r.nodes || []).some((n) => n.coverage && n.coverage.opaque > 0) || (r.zConflicts || []).length) process.exitCode = 1;
+      return;
+    }
+
+    // A native touch, like a finger: down, hold, optional drag, then up (or cancel, which fires no
+    // onPress). Styles are read before, while held, and after, and compared.
+    const pressOnce = async (id, { at, hold, drag, steps, cancel, quiet }) => {
+      const dev = device;
+      const layer = await ask('layers', { at }, dev);
+      const prediction = layer.result && layer.result.touch;
+      const all = await ask('measure', { visibleOnly: false }, layer.device);
+      const nodes = (all.result && all.result.joined) || [];
+      const targetNode = id ? nodes.find((n) => n.testID === id) : null;
+      const targetTag = targetNode && targetNode.tag;
+      const related = { self: new Set(targetTag !== undefined ? [targetTag] : []), ancestors: new Set((targetNode && targetNode.ancestors) || []), inside: new Set() };
+      for (const n of nodes) if (targetTag !== undefined && (n.ancestors || []).includes(targetTag)) related.inside.add(n.tag);
+      const before = await ask('styles', { visibleOnly: false }, layer.device);
+      const down = await ask('touch', { phase: 'down', x: at.x, y: at.y }, layer.device);
+      if (!down.result || down.result.ok !== true) throw new Error((down.result && down.result.error) || 'touch down failed');
+      const settle = Math.min(hold, 180);
+      await sleepMs(settle);
+      const during = await ask('styles', { visibleOnly: false }, layer.device);
+      const duringTouch = await ask('touchmap', {}, layer.device);
+      const pressing = ((duringTouch.result && duringTouch.result.nodes) || []).filter((n) => n.pressState).map((n) => ({ tag: n.tag, testID: n.testID, type: n.type, pressState: n.pressState }));
+      if (drag) {
+        for (let i = 1; i <= steps; i++) {
+          const x = at.x + ((drag.x - at.x) * i) / steps, y = at.y + ((drag.y - at.y) * i) / steps;
+          await ask('touch', { phase: 'move', x, y }, layer.device);
+          await sleepMs(16);
+        }
+      }
+      await sleepMs(Math.max(0, hold - settle));
+      const end = drag || at;
+      const up = await ask('touch', { phase: cancel ? 'cancel' : 'up', x: end.x, y: end.y }, layer.device);
+      await sleepMs(cancel ? 150 : 350);
+      const after = await ask('styles', { visibleOnly: false }, layer.device);
+      const held = layersFmt.styleChanges(before, during);
+      const released = layersFmt.styleChanges(before, after);
+      const v = layersFmt.verdict({ target: id || `${at.x},${at.y}`, prediction, held, related, pressing });
+      return { device: layer.device, at, prediction, down: down.result, up: up.result, held, released, verdict: v, quiet };
+    };
+
+    if (cmd === 'press') {
+      const id = positionals[1] || o.testID;
+      const center = id ? await centerOf(id) : null;
+      const at = o.at ? point(o.at, '--at') : center ? center.at : null;
+      if (!at) throw new Error('Usage: uitq press <testID> | --at x,y [--hold ms] [--drag x,y [--steps n]] [--cancel]');
+      const hold = o.hold !== undefined ? wholeNumber(o.hold, '--hold') : 80;
+      const drag = o.drag ? point(o.drag, '--drag') : null;
+      const steps = o.steps !== undefined ? Math.max(1, wholeNumber(o.steps, '--steps')) : 8;
+      const r = await pressOnce(id, { at, hold: Math.min(hold, 30000), drag, steps, cancel: o.cancel });
+      if (o.json) return console.log(JSON.stringify(r, null, 2));
+      const { c } = format;
+      const lines = [`${r.device} · ${o.cancel ? 'pressed and cancelled' : 'pressed'} ${c.cyan(id || '')} at ${Math.round(at.x * 10) / 10},${Math.round(at.y * 10) / 10} for ${r.up && r.up.heldMs} ms${drag ? `, dragged to ${drag.x},${drag.y}` : ''} · native touch on ${r.down.view || r.down.window}`];
+      lines.push(...layersFmt.touchLines(r.prediction, c));
+      if (r.verdict.responders.length) lines.push(`Responder while held: ${c.bold(r.verdict.responders.join(', '))}`);
+      lines.push(r.held.length ? 'While held (pressed state):' : c.dim('While held: no element changed its rendered style.'));
+      lines.push(...layersFmt.changeLines(r.held, c));
+      lines.push(r.released.length ? `After ${o.cancel ? 'cancel' : 'release'}:` : c.dim(`After ${o.cancel ? 'cancel' : 'release'}: no rendered style changed.`));
+      lines.push(...layersFmt.changeLines(r.released, c));
+      if (r.verdict.conflict) {
+        lines.push(c.red(`CONFLICT: ${r.verdict.conflict}`));
+        process.exitCode = 1;
+      }
+      return console.log(lines.join('\n'));
+    }
+
+    // touches: every element with touch handlers, the touch at its middle, and who gets it.
+    const map = await ask('touchmap', o.testID ? { match: { testID: o.testID } } : {});
+    const list = (map.result && map.result.nodes) || [];
+    const rows = [];
+    for (const n of list) {
+      const t = n.touch || {};
+      const receiver = t.receiver;
+      let problem = null;
+      if (!t.hit) problem = 'nothing takes a touch at its middle';
+      else if (!receiver) problem = `the touch lands on ${layersFmt.who(t.hit)}, which has no handlers`;
+      else if (receiver.tag !== n.tag && !(t.mayCapture || []).some((m) => m.tag === n.tag)) problem = `${layersFmt.who(receiver)} takes it (${receiver.decidedIn})`;
+      else if (t.mayCapture && t.mayCapture.some((m) => m.tag !== n.tag) && !o.verify) problem = `may be captured by ${t.mayCapture.filter((m) => m.tag !== n.tag).map(layersFmt.who).join(', ')}; run with --verify to press it`;
+      const row = { testID: n.testID, type: n.type, owner: n.owner, at: n.at, hit: t.hit, receiver, problem };
+      if (o.verify && n.testID) {
+        const r = await pressOnce(n.testID, { at: n.at, hold: 150, cancel: true });
+        row.verified = { reacted: r.verdict.reacted, responders: r.verdict.responders, conflict: r.verdict.conflict };
+        if (r.verdict.conflict) row.problem = r.verdict.conflict;
+      }
+      rows.push(row);
+    }
+    if (o.json) return console.log(JSON.stringify({ device: map.device, rows }, null, 2));
+    const { c } = format;
+    const bad = rows.filter((r) => r.problem);
+    console.log(`${map.device} · ${rows.length} touchable element${rows.length === 1 ? '' : 's'} · ${bad.length ? c.red(`${bad.length} conflict${bad.length === 1 ? '' : 's'}`) : c.green('no conflicts')}${o.verify ? ' · each pressed and cancelled natively' : ''}`);
+    for (const r of rows) {
+      const name = c.cyan(r.testID || r.type);
+      const verified = r.verified ? c.dim(` · responder while held: ${r.verified.responders.join(', ') || 'none seen'}`) : '';
+      console.log(r.problem ? `  ${c.red('✗')} ${name}${r.owner ? c.dim(` (${r.owner})`) : ''}: ${r.problem}${verified}` : `  ${c.green('✓')} ${name}${r.owner ? c.dim(` (${r.owner})`) : ''}${verified}`);
+    }
+    if (bad.length) process.exitCode = 1;
+    return;
+  }
+
   if (cmd === 'tap' || cmd === 'scroll') {
     const testID = positionals[1] || o.testID;
     if (!testID) throw new Error(`Usage: uitq ${cmd} <testID>`);
@@ -333,7 +491,29 @@ async function main() {
         };
       }
     }
-    return console.log(format.action(res, position));
+    let warning = '';
+    if (cmd === 'tap' && res.result && res.result.ok === true) {
+      // tap calls onPress directly; say so when a real finger at the element's middle goes elsewhere.
+      try {
+        const m = await query({ port, device: res.device, cmd: 'measure', params: { visibleOnly: false, match: { testID } }, waitMs: 5000 });
+        const j = ((m.result && m.result.joined) || []).find((x) => x.native && x.native.screenVisibleRect && x.native.screenVisibleRect.w > 0);
+        if (j) {
+          const r = j.native.screenVisibleRect;
+          const l = await query({ port, device: res.device, cmd: 'layers', params: { at: { x: r.x + r.w / 2, y: r.y + r.h / 2 } }, waitMs: 5000 });
+          const t = l.result && l.result.touch;
+          const rec = t && t.receiver;
+          // An element with its own handlers must get the touch itself; one without (a label inside a
+          // Pressable) is fine when an ancestor gets it, as tap does too.
+          const tm = await query({ port, device: res.device, cmd: 'touchmap', params: { match: { testID } }, waitMs: 5000 });
+          const ownHandlers = ((tm.result && tm.result.nodes) || []).some((n) => n.tag === j.tag);
+          const ok = rec && (rec.tag === j.tag || (!ownHandlers && (j.ancestors || []).includes(rec.tag)));
+          if (t && !ok) {
+            warning = format.c.yellow(`\nA real finger at its middle would reach ${rec ? `${layersFmt.who(rec)} (${rec.decidedIn})` : `${layersFmt.who(t.hit)}, which has no handlers`}, not this onPress. Use \`uitq press ${testID}\` to touch it like a user.`);
+          }
+        }
+      } catch {}
+    }
+    return console.log(format.action(res, position) + warning);
   }
 
   if (cmd === 'focus' || cmd === 'type' || cmd === 'blur') {

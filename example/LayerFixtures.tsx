@@ -1,0 +1,64 @@
+import { useState } from 'react';
+import { Pressable, StyleSheet, Text, View } from 'react-native';
+
+// Z-order and touch fixtures:
+// - z-toast is drawn before z-header and sits partly under it; z-hidden is entirely under it.
+// - z-a declares zIndex 2, z-b has elevation 6: Android draws z-b on top (elevation wins), iOS z-a.
+// - z-scrim is a translucent overlay that lets touches through (pointerEvents="none").
+// - press-card / press-card-button: nested Pressables; the button gets its own presses.
+// - steal-card captures every touch (onStartShouldSetResponderCapture), so its button never gets one.
+export function LayerFixtures() {
+  const [counts, setCounts] = useState({ card: 0, button: 0, steal: 0, stealButton: 0 });
+  const bump = (k: keyof typeof counts) => () => setCounts((c) => ({ ...c, [k]: c[k] + 1 }));
+  return (
+    <View style={styles.wrap}>
+      <View testID="z-stage" style={styles.stage}>
+        <View testID="z-toast" style={styles.toast}>
+          <Text style={styles.toastText}>Saved</Text>
+        </View>
+        <View testID="z-hidden" style={styles.hidden} />
+        <View testID="z-header" style={styles.header} />
+        <View testID="z-a" style={[styles.square, styles.zA]} />
+        <View testID="z-b" style={[styles.square, styles.zB]} />
+        <View testID="z-scrim" pointerEvents="none" style={styles.scrim} />
+      </View>
+      <Pressable testID="press-card" onPress={bump('card')} style={({ pressed }) => [styles.card, pressed && styles.cardPressed]}>
+        <Text>Card</Text>
+        <Pressable testID="press-card-button" onPress={bump('button')} style={({ pressed }) => [styles.button, pressed && styles.buttonPressed]}>
+          <Text style={styles.buttonText}>Button</Text>
+        </Pressable>
+      </Pressable>
+      <View
+        testID="steal-card"
+        style={styles.card}
+        onStartShouldSetResponderCapture={() => true}
+        onResponderGrant={() => {}}
+        onResponderRelease={bump('steal')}
+      >
+        <Text>Capturing card</Text>
+        <Pressable testID="steal-card-button" onPress={bump('stealButton')} style={({ pressed }) => [styles.button, pressed && styles.buttonPressed]}>
+          <Text style={styles.buttonText}>Button</Text>
+        </Pressable>
+      </View>
+      <Text testID="press-counts">{`card ${counts.card} button ${counts.button} steal ${counts.steal} steal-button ${counts.stealButton}`}</Text>
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  wrap: { padding: 20, gap: 12 },
+  stage: { height: 180, backgroundColor: '#F4F5F7' },
+  toast: { position: 'absolute', left: 20, right: 20, top: 30, height: 48, borderRadius: 12, backgroundColor: '#0E1726', justifyContent: 'center', paddingHorizontal: 16 },
+  toastText: { color: '#FFFFFF', fontWeight: '600' },
+  hidden: { position: 'absolute', left: 300, top: 8, width: 30, height: 30, backgroundColor: '#D93A3A' },
+  header: { position: 'absolute', left: 0, right: 0, top: 0, height: 60, backgroundColor: '#FFFFFF' },
+  square: { position: 'absolute', top: 100, width: 70, height: 60 },
+  zA: { left: 20, zIndex: 2, backgroundColor: '#D93A3A' },
+  zB: { left: 60, elevation: 6, backgroundColor: '#12A150' },
+  scrim: { position: 'absolute', left: 160, top: 90, width: 120, height: 80, backgroundColor: 'rgba(14,23,38,0.4)' },
+  card: { padding: 16, borderRadius: 16, backgroundColor: '#FFFFFF', gap: 10 },
+  cardPressed: { opacity: 0.6 },
+  button: { alignSelf: 'flex-start', paddingHorizontal: 16, paddingVertical: 10, borderRadius: 10, backgroundColor: '#3B5BFD' },
+  buttonPressed: { backgroundColor: '#2A44D0' },
+  buttonText: { color: '#FFFFFF', fontWeight: '600' },
+});

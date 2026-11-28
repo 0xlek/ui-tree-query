@@ -1,6 +1,8 @@
 #include "UiTreeQueryCore.h"
 #include "Glob.hpp"
 #include "Json.hpp"
+#include "Layers.hpp"
+namespace layers = uitq::layers;
 #include "Styles.hpp"
 
 #include <algorithm>
@@ -88,6 +90,11 @@ struct Rect {
   }
 };
 
+const Json *at(const Json &j, const char *a, const char *b) {
+  auto x = j.get(a);
+  return x ? x->get(b) : nullptr;
+}
+
 Json size(double w, double h) {
   Json j = Json::object();
   j.set("w", Json::number(round1(w)));
@@ -153,7 +160,7 @@ const Json *inputOf(const Json *n, int depth = 0) {
   return nullptr;
 }
 
-bool shownStatus(const std::string &s) { return s == "visible" || s == "clipped" || s == "keyboard"; }
+bool shownStatus(const std::string &s) { return s == "visible" || s == "clipped" || s == "keyboard" || s == "covered"; }
 
 // Rendered styles of a host's native view. iOS text inputs keep font and color on the UITextField /
 // UITextView inside the component view, so a TextInput host takes "text" from there.
@@ -550,6 +557,15 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
       }
     }
     if (auto s = str(props.get("nativeID"))) node.set("nativeID", Json::string(*s));
+    // The Pressability state of the component that renders this host (Pressable, Touchable*):
+    // RESPONDER_ACTIVE_PRESS_IN while it holds a touch, NOT_RESPONDER otherwise.
+    for (auto pj = asInt(f.get("parent")); pj && *pj >= 0 && *pj < (long long)i; pj = asInt(fibers[(size_t)*pj].get("parent"))) {
+      if (kindOf((size_t)*pj) == kHost) break;
+      if (auto ps = str(fibers[(size_t)*pj].get("pressState"))) {
+        node.set("pressState", Json::string(*ps));
+        break;
+      }
+    }
     node.set("style", std::move(style));
     node.set("props", std::move(props));
     if (auto it = texts.find((long)i); it != texts.end()) node.set("text", Json::string(it->second));
@@ -667,6 +683,327 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
     return out;
   };
 
+  // ---- z-order ---------------------------------------------------------------------------------
+  layers::Model lm = layers::build(native);
+  std::unordered_map<long long, size_t> hostByTag;
+  for (size_t i : hosts) {
+    if (auto t = asInt(fibers[i].get("tag"))) hostByTag.emplace(*t, i);
+  }
+  // The React host a native view belongs to: its own tag, or the nearest tagged ancestor's.
+  auto hostOfView = [&](size_t v) -> long {
+    for (long k = (long)v; k >= 0; k = lm.nodes[(size_t)k].parent) {
+      if (auto it = hostByTag.find(lm.nodes[(size_t)k].tag); lm.nodes[(size_t)k].tag >= 0 && it != hostByTag.end()) return (long)it->second;
+    }
+    return -1;
+  };
+  auto describeView = [&](size_t v) {
+    const layers::Painted &p = lm.nodes[v];
+    Json d = Json::object();
+    long h = hostOfView(v);
+    if (h >= 0) {
+      const Json &rn = reactNodes[(size_t)h];
+      if (auto id = rn.get("testID")) d.set("testID", *id);
+      if (auto t = rn.get("type")) d.set("type", *t);
+      if (auto t = rn.get("tag")) d.set("tag", *t);
+      if (auto t = rn.get("text"); t && t->isStr() && !t->s.empty()) d.set("text", Json::string(t->s.substr(0, 60)));
+    } else if (auto id = p.node->get("testID")) {
+      d.set("testID", *id);
+    }
+    d.set("view", Json::string(p.cls));
+    d.set("order", Json::number(p.order));
+    if (p.z != 0) d.set("z", Json::number(p.z));
+    if (p.vis) d.set("rect", Rect{p.vis->x, p.vis->y, p.vis->w, p.vis->h}.json());
+    d.set("alpha", Json::number(std::round(p.alpha * 100) / 100));
+    if (p.background > 0) d.set("background", Json::number(std::round(p.background * 100) / 100));
+    if (p.contents) d.set("contents", Json::boolean(true));
+    d.set("opaque", Json::boolean(p.opaque()));
+    return d;
+  };
+  auto coverageJson = [&](const layers::Coverage &c) {
+    Json j = Json::object();
+    j.set("opaque", Json::number(std::round(c.opaque * 1000) / 1000));
+    j.set("translucent", Json::number(std::round(c.translucent * 1000) / 1000));
+    Json by = Json::array();
+    for (size_t k = 0; k < c.by.size() && k < 6; k++) {
+      Json d = describeView(c.by[k].index);
+      d.set("share", Json::number(std::round(c.by[k].share * 1000) / 1000));
+      by.push(std::move(d));
+    }
+    j.set("by", std::move(by));
+    return j;
+  };
+  // Coverage of host h's view, not counting views of its own React children (Fabric may move them
+  // out of its native view, but they are still part of the element).
+  auto coverageOf = [&](size_t h, size_t view, int grid) {
+    return layers::coverage(lm, view, grid, [&](size_t j) {
+      for (long a = hostOfView(j); a >= 0; a = hostParent[(size_t)a]) {
+        if ((size_t)a == h) return true;
+      }
+      return false;
+    });
+  };
+  auto pointerEvents = [&](size_t h) -> std::string {
+    const Json &rn = reactNodes[h];
+    if (auto p = str(at(rn, "props", "pointerEvents"))) return *p;
+    if (auto p = str(at(rn, "style", "pointerEvents"))) return *p;
+    return "auto";
+  };
+  // Whether a touch can land on native view v, given the platform flag and React's pointerEvents
+  // (none: not it nor its children; box-none: its children only; box-only: it, not its children).
+  auto hittable = [&](size_t v) {
+    if (!lm.nodes[v].touch) return false;
+    long h = hostOfView(v);
+    if (h < 0) return true;
+    std::string own = pointerEvents((size_t)h);
+    if (own == "none" || own == "box-none") return false;
+    for (long a = hostParent[(size_t)h]; a >= 0; a = hostParent[(size_t)a]) {
+      if (kindOf((size_t)a) != kHost) continue;
+      std::string pe = pointerEvents((size_t)a);
+      if (pe == "none" || pe == "box-only") return false;
+    }
+    return true;
+  };
+  auto touchAt = [&](double x, double y) -> Json {
+    Json t = Json::object();
+    for (size_t v : layers::stackAt(lm, x, y)) {
+      if (!hittable(v)) continue;
+      t.set("hit", describeView(v));
+      // The responder React Native's negotiation would pick, from the handlers each element has:
+      // capture from the root down (onStartShouldSetResponderCapture), then bubble from the hit
+      // element up (onStartShouldSetResponder). Elements with other touch handlers along the way are
+      // listed as competitors: a press on the hit element may reach one of them instead.
+      std::vector<size_t> chain;  // hit element first, root last
+      for (long h = hostOfView(v); h >= 0; h = hostParent[(size_t)h]) {
+        if (kindOf((size_t)h) == kHost) chain.push_back((size_t)h);
+      }
+      auto has = [&](size_t h, const char *name) {
+        auto hs = fibers[h].get("handlers");
+        if (!hs || !hs->isArr()) return false;
+        for (auto &x : hs->a) if (x.isStr() && x.s == name) return true;
+        return false;
+      };
+      auto who = [&](size_t h) {
+        Json r = Json::object();
+        if (auto id = reactNodes[h].get("testID")) r.set("testID", *id);
+        if (auto ty = reactNodes[h].get("type")) r.set("type", *ty);
+        if (auto tg = reactNodes[h].get("tag")) r.set("tag", *tg);
+        if (auto o = reactNodes[h].get("owners"); o && o->isArr() && !o->a.empty()) r.set("owner", o->a.back());
+        if (auto hs = fibers[h].get("handlers")) r.set("handlers", *hs);
+        return r;
+      };
+      // Capture handlers answer at run time (a ScrollView captures only while it is scrolling), so
+      // they are listed as possible takers; scroll containers are left out.
+      Json mayCapture = Json::array();
+      for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+        auto ty = str(reactNodes[*it].get("type"));
+        if (has(*it, "onStartShouldSetResponderCapture") && !(ty && ty->find("ScrollView") != std::string::npos)) mayCapture.push(who(*it));
+      }
+      if (!mayCapture.a.empty()) t.set("mayCapture", std::move(mayCapture));
+      // A ScrollView answers onStartShouldSetResponder only while it is scrolling (or to dismiss the
+      // keyboard): it is the responder for a press only when nothing else on the way is.
+      auto isScroll = [&](size_t h) {
+        auto ty = str(reactNodes[h].get("type"));
+        return ty && ty->find("ScrollView") != std::string::npos;
+      };
+      long responder = -1;
+      std::string decided;
+      for (int pass = 0; pass < 2 && responder < 0; pass++) {
+        for (size_t k = 0; k < chain.size() && responder < 0; k++) {
+          if ((pass == 1 || !isScroll(chain[k])) && has(chain[k], "onStartShouldSetResponder")) { responder = (long)chain[k]; decided = "bubble"; }
+        }
+        for (size_t k = 0; k < chain.size() && responder < 0; k++) {
+          auto hs = fibers[chain[k]].get("handlers");
+          if ((pass == 1 || !isScroll(chain[k])) && hs && hs->isArr() && !hs->a.empty()) { responder = (long)chain[k]; decided = "handlers"; }
+        }
+      }
+      if (responder >= 0) {
+        Json r = who((size_t)responder);
+        r.set("decidedIn", Json::string(decided));
+        t.set("receiver", std::move(r));
+        Json comp = Json::array();
+        for (size_t h : chain) {
+          auto hs = fibers[h].get("handlers");
+          if ((long)h != responder && hs && hs->isArr() && !hs->a.empty()) comp.push(who(h));
+        }
+        if (!comp.a.empty()) t.set("competitors", std::move(comp));
+      }
+      break;
+    }
+    return t;
+  };
+
+  if (cmd == "layers") {
+    auto atJ = params.get("at");
+    double x = num(atJ ? atJ->get("x") : nullptr, NAN), y = num(atJ ? atJ->get("y") : nullptr, NAN);
+    if (!std::isfinite(x) || !std::isfinite(y)) {
+      out.set("error", Json::string("layers needs at: {x, y}"));
+      return out;
+    }
+    Json stack = Json::array();
+    for (size_t v : layers::stackAt(lm, x, y)) {
+      Json d = describeView(v);
+      d.set("paints", Json::boolean(lm.nodes[v].paints()));
+      d.set("takesTouch", Json::boolean(hittable(v)));
+      if (long h = hostOfView(v); h >= 0) {
+        std::string pe = pointerEvents((size_t)h);
+        if (pe != "auto") d.set("pointerEvents", Json::string(pe));
+      }
+      stack.push(std::move(d));
+    }
+    Json p = Json::object();
+    p.set("x", Json::number(x));
+    p.set("y", Json::number(y));
+    out.set("at", std::move(p));
+    out.set("stack", std::move(stack));
+    out.set("touch", touchAt(x, y));
+    if (screen) out.set("screen", size(screen->w, screen->h));
+    out.set("keyboard", keyboard ? keyboard->json() : Json());
+    return out;
+  }
+
+  // Every element with touch handlers that is on screen: the point a finger would press (the middle
+  // of its visible part) and the view that point hits after paint order and pointerEvents.
+  if (cmd == "touchmap") {
+    auto match = params.get("match");
+    Json list = Json::array();
+    for (size_t i : hosts) {
+      const Json &rn = reactNodes[i];
+      auto handlers = fibers[i].get("handlers");
+      if (!handlers || !handlers->isArr() || handlers->a.empty() || !matches(rn, match)) continue;
+      // Scroll containers handle gestures over their content; their middle is just content.
+      if (auto ty = str(rn.get("type")); ty && ty->find("ScrollView") != std::string::npos) continue;
+      auto t = asInt(rn.get("tag"));
+      auto it = t ? lm.byTag.find(*t) : lm.byTag.end();
+      if (it == lm.byTag.end() || !lm.nodes[it->second].vis) continue;
+      auto v = *lm.nodes[it->second].vis;
+      double cx = v.x + v.w / 2, cy = v.y + v.h / 2;
+      Json e = Json::object();
+      for (const char *k : {"testID", "type", "tag", "text", "pressState"}) {
+        if (auto x = rn.get(k)) e.set(k, *x);
+      }
+      if (auto o = rn.get("owners"); o && o->isArr() && !o->a.empty()) e.set("owner", o->a.back());
+      e.set("handlers", *handlers);
+      Json c = Json::object();
+      c.set("x", Json::number(std::round(cx * 10) / 10));
+      c.set("y", Json::number(std::round(cy * 10) / 10));
+      e.set("at", std::move(c));
+      e.set("touch", touchAt(cx, cy));
+      list.push(std::move(e));
+    }
+    out.set("nodes", std::move(list));
+    return out;
+  }
+
+  if (cmd == "covered") {
+    double minShare = num(params.get("min"), 0.01);
+    auto match = params.get("match");
+    Json list = Json::array();
+    for (size_t i : hosts) {
+      const Json &rn = reactNodes[i];
+      if (!matches(rn, match)) continue;
+      auto t = asInt(rn.get("tag"));
+      auto it = t ? lm.byTag.find(*t) : lm.byTag.end();
+      if (it == lm.byTag.end() || !lm.nodes[it->second].vis) continue;
+      if (!rn.get("testID") && !truthy(params.get("all"))) continue;
+      layers::Coverage c = coverageOf(i, it->second, 10);
+      if (c.opaque + c.translucent < minShare) continue;
+      Json e = Json::object();
+      for (const char *k : {"testID", "type", "tag", "text"}) {
+        if (auto v = rn.get(k)) e.set(k, *v);
+      }
+      e.set("status", Json::string(statusOf(nativeOf(rn.get("tag")), true, keyboard)));
+      auto v = lm.nodes[it->second].vis;
+      e.set("rect", Rect{v->x, v->y, v->w, v->h}.json());
+      e.set("coverage", coverageJson(c));
+      list.push(std::move(e));
+    }
+    out.set("nodes", std::move(list));
+
+    // Overlays: views that cover (nearly) the whole screen and are drawn over other content.
+    Json overlays = Json::array();
+    if (lm.screen) {
+      const int g = 20;
+      std::unordered_map<size_t, int> hides;
+      for (int gy = 0; gy < g; gy++) {
+        for (int gx = 0; gx < g; gx++) {
+          auto st = layers::stackAt(lm, lm.screen->x + (gx + 0.5) / g * lm.screen->w, lm.screen->y + (gy + 0.5) / g * lm.screen->h);
+          long top = -1;
+          for (size_t v : st) {
+            if (top < 0) {
+              if (lm.nodes[v].paints()) top = (long)v;
+              continue;
+            }
+            // Something that paints below the top view and is not one of its ancestors: hidden content.
+            if (lm.nodes[v].paints() && !lm.inside(v, (size_t)top)) {
+              hides[(size_t)top]++;
+              break;
+            }
+          }
+        }
+      }
+      double screenArea = lm.screen->area();
+      for (auto &[v, n] : hides) {
+        const layers::Painted &p = lm.nodes[v];
+        if (!p.vis || p.vis->area() < 0.9 * screenArea || n < g * g / 4) continue;
+        Json d = describeView(v);
+        d.set("coversScreen", Json::number(std::round(p.vis->area() / screenArea * 1000) / 1000));
+        d.set("drawnOverContent", Json::number(std::round(double(n) / (g * g) * 1000) / 1000));
+        // Does a touch in the middle of the screen land on the overlay (or something inside it)?
+        bool blocks = false;
+        for (size_t w : layers::stackAt(lm, lm.screen->w / 2, lm.screen->h / 2)) {
+          if (!hittable(w)) continue;
+          blocks = w == v || lm.inside(v, w);
+          break;
+        }
+        d.set("blocksTouches", Json::boolean(blocks));
+        overlays.push(std::move(d));
+      }
+    }
+    out.set("overlays", std::move(overlays));
+
+    // zIndex that does not decide the order: siblings that overlap but draw in another order than
+    // zIndex (then source order) says, e.g. Android elevation beating zIndex.
+    Json conflicts = Json::array();
+    for (auto &[parent, kids] : hostChildren) {
+      if (kids.size() < 2 || kids.size() > 200) continue;
+      bool anyZ = false;
+      for (size_t c : kids) anyZ = anyZ || at(reactNodes[c], "style", "zIndex") || [&] {
+        auto t = asInt(reactNodes[c].get("tag"));
+        auto it = t ? lm.byTag.find(*t) : lm.byTag.end();
+        return it != lm.byTag.end() && lm.nodes[it->second].z != 0;
+      }();
+      if (!anyZ) continue;
+      for (size_t a = 0; a < kids.size(); a++) {
+        for (size_t b = a + 1; b < kids.size(); b++) {
+          size_t A = kids[a], B = kids[b];
+          auto ta = asInt(reactNodes[A].get("tag")), tb = asInt(reactNodes[B].get("tag"));
+          auto ia = ta ? lm.byTag.find(*ta) : lm.byTag.end(), ib = tb ? lm.byTag.find(*tb) : lm.byTag.end();
+          if (ia == lm.byTag.end() || ib == lm.byTag.end()) continue;
+          const layers::Painted &pa = lm.nodes[ia->second], &pb = lm.nodes[ib->second];
+          if (!pa.vis || !pb.vis || !pa.vis->intersects(*pb.vis)) continue;
+          double za = num(at(reactNodes[A], "style", "zIndex"), 0), zb = num(at(reactNodes[B], "style", "zIndex"), 0);
+          bool bShouldBeAbove = zb > za || (zb == za);  // B comes later in source order
+          bool bIsAbove = pb.order > pa.order;
+          if (bShouldBeAbove == bIsAbove) continue;
+          size_t drawnAbove = bIsAbove ? B : A, declaredAbove = bIsAbove ? A : B;
+          Json cf = Json::object();
+          Json up = describeView(bIsAbove ? ib->second : ia->second), down = describeView(bIsAbove ? ia->second : ib->second);
+          up.set("zIndex", Json::number(num(at(reactNodes[drawnAbove], "style", "zIndex"), 0)));
+          down.set("zIndex", Json::number(num(at(reactNodes[declaredAbove], "style", "zIndex"), 0)));
+          cf.set("drawnAbove", std::move(up));
+          cf.set("declaredAbove", std::move(down));
+          cf.set("reason", Json::string(lm.nodes[bIsAbove ? ib->second : ia->second].z != lm.nodes[bIsAbove ? ia->second : ib->second].z
+                                            ? "native z (elevation / translationZ / zPosition) differs and wins over zIndex"
+                                            : "drawing order differs from zIndex"));
+          conflicts.push(std::move(cf));
+        }
+      }
+    }
+    out.set("zConflicts", std::move(conflicts));
+    if (screen) out.set("screen", size(screen->w, screen->h));
+    return out;
+  }
+
   Json joined = Json::array();
   std::unordered_set<size_t> shown;
   auto match = params.get("match");
@@ -675,6 +1012,12 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
     auto tagJ = rn.get("tag");
     const Json *nv = nativeOf(tagJ);
     std::string status = statusOf(nv, tagJ != nullptr, keyboard);
+    // On screen, but hidden behind opaque views drawn over it (a header, a sheet, another screen).
+    if (status == "visible" && cmd != "tree") {
+      if (auto t = asInt(tagJ); t) {
+        if (auto it = lm.byTag.find(*t); it != lm.byTag.end() && coverageOf(i, it->second, 6).opaque >= 0.99) status = "covered";
+      }
+    }
     if (shownStatus(status)) shown.insert(i);
     // Only a text input host takes the state of the field it wraps; containers never inherit it.
     auto hostType = str(rn.get("type"));
@@ -692,7 +1035,7 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
     if (cmd == "squeezed" && (verdict == "fits" || (verdict == "wraps" && !wraps))) continue;
 
     Json j = Json::object();
-    for (const char *k : {"tag", "type", "testID", "text"}) {
+    for (const char *k : {"tag", "type", "testID", "text", "pressState"}) {
       if (auto v = rn.get(k)) j.set(k, *v);
     }
     j.set("status", Json::string(status));
@@ -819,6 +1162,21 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
       }
     }
     if (g.frame && g.painted) j.set("contentRect", g.frame->unite(*g.painted).json());
+    if (cmd == "measure") {
+      // Ancestor host tags, nearest first: lets a client tell an element's parents from its children.
+      Json anc = Json::array();
+      for (long h = hostParent[i]; h >= 0 && anc.a.size() < 64; h = hostParent[(size_t)h]) {
+        if (auto t = reactNodes[(size_t)h].get("tag")) anc.push(*t);
+      }
+      if (!anc.a.empty()) j.set("ancestors", std::move(anc));
+    }
+    // What is drawn over this element (overlays, headers, siblings with a higher z).
+    if (auto t = asInt(rn.get("tag")); t && cmd == "measure") {
+      if (auto it = lm.byTag.find(*t); it != lm.byTag.end() && lm.nodes[it->second].vis) {
+        layers::Coverage c = coverageOf(i, it->second, 10);
+        if (c.opaque + c.translucent > 0) j.set("coveredBy", coverageJson(c));
+      }
+    }
     j.set("fit", std::move(fit));
     j.set("styles", std::move(styles));
     joined.push(std::move(j));

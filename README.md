@@ -60,6 +60,19 @@ uitq trace check open-sheet 'sheet.translateY: 600 -> 0 in 200..400ms' 'no-overs
   'fps sheet.translateY >= 55' 'lag sheet.translateY <= 2 frames' 'no-drops'
 ```
 
+## Layers and touches
+
+```sh
+uitq covered                       # what is drawn over what: hidden shares, overlays, zIndex that loses (e.g. to elevation)
+uitq layers <testID> | --at x,y    # everything under a point, top first, and who a touch there reaches
+uitq press <testID> [--hold ms] [--drag x,y] [--cancel]   # a real native touch; pressed styles while held, changes after
+uitq touches [--verify]            # every pressable: does a touch at its middle reach it, or does a parent take it?
+```
+
+- Paint order comes from the native view tree: window level, subview order and `zPosition` on iOS; Z (elevation, translationZ) and drawing order (`zIndex`) on Android. An element hidden entirely by opaque views drawn over it has the status `covered`.
+- `press` sends real touches: `MotionEvent`s on Android, and on iOS a `UITouch` / `UIEvent` through `UIApplication.sendEvent` (private UIKit API; the module is debug-only). React Native's responder system, Gesture Handler and native scrolling see them like a finger.
+- Conflicts are proven with Pressability's own state while the touch is held, for example a card with a capture handler that takes its button's press.
+
 ## Release
 
 Publishing runs in GitHub Actions (`.github/workflows/ci.yml`) after the tests pass.

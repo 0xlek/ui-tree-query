@@ -7,7 +7,7 @@ const { EventEmitter } = require('events');
 const { WebSocketServer } = require('ws');
 const { Registry, httpError } = require('./registry');
 
-const COMMANDS = new Set(['ping', 'tree', 'measure', 'fits', 'squeezed', 'testids', 'styles', 'screenshot', 'fps', 'trace', 'tap', 'scroll', 'focus', 'type', 'blur']);
+const COMMANDS = new Set(['ping', 'tree', 'measure', 'fits', 'squeezed', 'testids', 'styles', 'screenshot', 'fps', 'trace', 'covered', 'layers', 'touchmap', 'touch', 'tap', 'scroll', 'focus', 'type', 'blur']);
 const WEB_ROOT = path.join(__dirname, '..', 'web');
 const STATIC = { '/': 'index.html', '/app.js': 'app.js', '/geometry.js': 'geometry.js', '/style.css': 'style.css' };
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8' };
@@ -176,6 +176,22 @@ function validateTrace(params) {
   return out;
 }
 
+/** touch: {phase: down|move|up|cancel, x, y} in screen pt/dp: one native touch event. */
+function validateTouch(params) {
+  const out = {};
+  for (const [k, v] of Object.entries(params)) {
+    if (k === 'phase') {
+      if (!['down', 'move', 'up', 'cancel'].includes(v)) throw httpError(400, 'phase must be down, move, up or cancel');
+      out.phase = v;
+    } else if (k === 'x' || k === 'y') {
+      if (typeof v !== 'number' || !Number.isFinite(v)) throw httpError(400, `${k} must be a number`);
+      out[k] = v;
+    } else throw httpError(400, `Unknown touch field "${k}"`);
+  }
+  if (!out.phase || out.x === undefined || out.y === undefined) throw httpError(400, 'touch needs phase, x and y');
+  return out;
+}
+
 function validateParams(params, cmd) {
   if (params == null) params = {};
   if (typeof params !== 'object' || Array.isArray(params)) throw httpError(400, 'params must be a JSON object');
@@ -183,6 +199,7 @@ function validateParams(params, cmd) {
   if (cmd === 'fps') return validateFps(params);
   if (cmd === 'trace') return validateTrace(params);
   if (cmd === 'tap' || cmd === 'scroll') return validateAction(params, cmd);
+  if (cmd === 'touch') return validateTouch(params);
   if (cmd === 'focus' || cmd === 'type' || cmd === 'blur') return validateTextInput(params, cmd);
   const out = {};
   if (params.diffsOnly !== undefined) {
@@ -197,6 +214,20 @@ function validateParams(params, cmd) {
   if (params.visibleOnly !== undefined) {
     if (typeof params.visibleOnly !== 'boolean') throw httpError(400, 'visibleOnly must be true or false');
     out.visibleOnly = params.visibleOnly;
+  }
+  if (params.at !== undefined) {
+    const at = params.at;
+    if (!at || typeof at !== 'object' || !Number.isFinite(at.x) || !Number.isFinite(at.y)) throw httpError(400, 'at must be {x, y} in pt/dp');
+    out.at = { x: at.x, y: at.y };
+  }
+  if (cmd === 'layers' && !out.at) throw httpError(400, 'layers needs at: {x, y}');
+  if (params.min !== undefined) {
+    if (typeof params.min !== 'number' || !(params.min >= 0 && params.min <= 1)) throw httpError(400, 'min must be a share from 0 to 1');
+    out.min = params.min;
+  }
+  if (params.all !== undefined) {
+    if (typeof params.all !== 'boolean') throw httpError(400, 'all must be true or false');
+    out.all = params.all;
   }
   if (params.match !== undefined) {
     const m = params.match;

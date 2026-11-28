@@ -1,6 +1,7 @@
 package expo.modules.uitreequery
 
 import android.app.Activity
+import android.os.Build
 import android.graphics.RectF
 import android.graphics.drawable.ColorDrawable
 import android.text.Layout
@@ -36,10 +37,12 @@ object NativeTree {
   fun snapshot(roots: List<Pair<View, FloatArray>>, density: Float, screenWidthPx: Int, screenHeightPx: Int, visibleOnly: Boolean, keyboardPx: IntArray? = null): JSONObject {
     val d = if (density.isFinite() && density > 0f) density else 1f
     val windows = JSONArray()
+    // Paint order across windows (later windows draw on top) and views (parent before children).
+    val order = IntArray(1)
     for ((root, origin) in roots) {
       val inWindow = IntArray(2).also { root.getLocationInWindow(it) }
       val clip = RectF(inWindow[0].toFloat(), inWindow[1].toFloat(), (inWindow[0] + root.width).toFloat(), (inWindow[1] + root.height).toFloat())
-      walk(root, clip, floatArrayOf(finite(origin.getOrElse(0) { 0f }), finite(origin.getOrElse(1) { 0f })), 0f, 0f, d, visibleOnly, 0)?.let { windows.put(it) }
+      walk(root, clip, floatArrayOf(finite(origin.getOrElse(0) { 0f }), finite(origin.getOrElse(1) { 0f })), 0f, 0f, d, visibleOnly, 0, 1f, order)?.let { windows.put(it) }
     }
     val keyboard = keyboardPx?.takeIf { it.size == 4 }?.let {
       JSONObject().put("x", r1(it[0] / d)).put("y", r1(it[1] / d)).put("w", r1(it[2] / d)).put("h", r1(it[3] / d))
@@ -54,7 +57,7 @@ object NativeTree {
   private fun finite(v: Float) = if (v.isFinite()) v else 0f
 
   @Suppress("UNCHECKED_CAST")
-  private fun rootViews(activity: Activity): List<View> = try {
+  internal fun rootViews(activity: Activity): List<View> = try {
     val cls = Class.forName("android.view.WindowManagerGlobal")
     val inst = cls.getMethod("getInstance").invoke(null)
     val field = cls.getDeclaredField("mViews").apply { isAccessible = true }
@@ -94,11 +97,26 @@ object NativeTree {
     return if (overflow != null) overflow != "visible" else v.clipChildren
   }
 
-  private fun walk(v: View, clip: RectF?, origin: FloatArray, sx: Float, sy: Float, d: Float, visibleOnly: Boolean, depth: Int, opacity: Float = 1f): JSONObject? {
+  /**
+   * The order a ViewGroup draws its children in: by Z (elevation + translationZ) first, then by the
+   * group's drawing order (React Native implements zIndex through it), as ViewGroup.dispatchDraw does.
+   */
+  private fun drawingOrder(v: ViewGroup): List<View> {
+    val n = v.childCount
+    val byPosition = (0 until n).map { pos ->
+      val index = if (Build.VERSION.SDK_INT >= 29) (try { v.getChildDrawingOrder(pos) } catch (_: Throwable) { pos }).takeIf { it in 0 until n } ?: pos else pos
+      v.getChildAt(index)
+    }.filterNotNull()
+    return byPosition.withIndex().sortedWith(compareBy({ it.value.z }, { it.index })).map { it.value }
+  }
+
+  private fun walk(v: View, clip: RectF?, origin: FloatArray, sx: Float, sy: Float, d: Float, visibleOnly: Boolean, depth: Int, opacity: Float, order: IntArray): JSONObject? {
     val effectiveOpacity = opacity * (if (v.alpha.isFinite()) v.alpha else 1f)
     if (v.tag == FpsMeter.OVERLAY_TAG) return null
     val hidden = v.visibility != View.VISIBLE || !(v.alpha >= 0.01f)
     if (visibleOnly && hidden) return null
+    order[0]++
+    val myOrder = order[0]
 
     val measured = boundsInWindow(v)
     val frame = if (measured.left.isFinite() && measured.top.isFinite() && measured.right.isFinite() && measured.bottom.isFinite()) measured else RectF()
@@ -108,9 +126,8 @@ object NativeTree {
 
     val children = JSONArray()
     if (v is ViewGroup && !(visibleOnly && childClip == null) && depth < MAX_DEPTH) {
-      for (i in 0 until v.childCount) {
-        val child = v.getChildAt(i) ?: continue
-        walk(child, childClip, origin, sx + v.scrollX, sy + v.scrollY, d, visibleOnly, depth + 1, effectiveOpacity)?.let { children.put(it) }
+      for (child in drawingOrder(v)) {
+        walk(child, childClip, origin, sx + v.scrollX, sy + v.scrollY, d, visibleOnly, depth + 1, effectiveOpacity, order)?.let { children.put(it) }
       }
     }
     if (visibleOnly && !hasVisible && children.length() == 0) return null
@@ -141,6 +158,12 @@ object NativeTree {
     // #RRGGBBAA, the same order iOS reports (Android ints are AARRGGBB).
     (v.background as? ColorDrawable)?.let { node.put("backgroundColor", String.format("#%08X", (it.color shl 8) or (it.color ushr 24))) }
     if (!v.matrix.isIdentity) node.put("transformed", true)
+    node.put("order", myOrder)
+    node.put("effectiveAlpha", Math.round(effectiveOpacity * 1000) / 1000.0)
+    if (v.z != 0f) node.put("z", r1(v.z / d))
+    // Drawn content of its own beyond a background color: text, images, vector drawables.
+    if ((v is TextView && !v.text.isNullOrEmpty()) || (v is android.widget.ImageView && v.drawable != null) ||
+      v.javaClass.name.startsWith("com.horcrux.svg.") || textLayout(v) != null) node.put("contents", true)
     TextInputs.info(v)?.let { node.put("input", it) }
     (try { Styles.rendered(v, effectiveOpacity, d) } catch (_: Throwable) { null })?.takeIf { it.length() > 0 }?.let { node.put("style", it) }
     // Text fields scroll their text instead of wrapping or truncating it: no text metrics for them.

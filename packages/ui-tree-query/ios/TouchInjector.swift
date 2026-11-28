@@ -1,0 +1,184 @@
+import Darwin
+import UIKit
+
+/// Real touches: a UITouch and UIEvent sent through UIApplication.sendEvent, the way the system
+/// delivers a finger. Gesture recognizers (React Native's touch handler, Gesture Handler, scroll
+/// views) and UIKit controls see it like any other touch. One call per phase (down, move, up,
+/// cancel), so a caller can hold, drag and read the screen in between.
+///
+/// iOS has no public API to create touches, so this uses UIKit's private setters and an IOHIDEvent,
+/// the technique KIF and EarlGrey use. The module is debug-only. Every private method is looked up
+/// before it is called; when one is missing the command fails with a message instead of crashing.
+enum TouchInjector {
+  private static var touch: UITouch?
+  private static var downAt = Date()
+
+  static func inject(_ params: [String: Any]) -> [String: Any] {
+    guard let phase = params["phase"] as? String,
+          let x = (params["x"] as? NSNumber)?.doubleValue, let y = (params["y"] as? NSNumber)?.doubleValue, x.isFinite, y.isFinite
+    else { return ["ok": false, "error": "touch needs phase, x and y"] }
+    let screenPoint = CGPoint(x: x, y: y)
+    let uiPhase: UITouch.Phase
+    switch phase {
+    case "down": uiPhase = .began
+    case "move": uiPhase = .moved
+    case "up": uiPhase = .ended
+    case "cancel": uiPhase = .cancelled
+    default: return ["ok": false, "error": "phase must be down, move, up or cancel"]
+    }
+
+    if uiPhase == .began {
+      guard let window = windowAt(screenPoint) else { return ["ok": false, "error": "no window at \(x),\(y)"] }
+      let p = window.convert(screenPoint, from: window.screen.coordinateSpace)
+      let t = UITouch()
+      guard set(t, "setWindow:", window), set(t, "setView:", window.hitTest(p, with: nil) ?? window) else {
+        return unavailable("UITouch setWindow:/setView:")
+      }
+      touch = t
+      downAt = Date()
+      _ = callInt(t, "setTapCount:", 1)
+      if !callBool(t, "_setIsFirstTouchForView:", true) { _ = callBool(t, "setIsTap:", true) }
+    }
+    guard let t = touch, let window = t.window else { return ["ok": false, "error": "no touch in progress; send down first"] }
+    let p = window.convert(screenPoint, from: window.screen.coordinateSpace)
+    guard callPointBool(t, "_setLocationInWindow:resetPrevious:", p, uiPhase == .began) else { return unavailable("UITouch _setLocationInWindow:resetPrevious:") }
+    _ = callInt(t, "setPhase:", uiPhase.rawValue)
+    _ = callDouble(t, "setTimestamp:", ProcessInfo.processInfo.systemUptime)
+
+    let app = UIApplication.shared
+    let touchesEvent = NSSelectorFromString("_touchesEvent")
+    guard app.responds(to: touchesEvent), let event = app.perform(touchesEvent)?.takeUnretainedValue() as? UIEvent else {
+      return unavailable("UIApplication _touchesEvent")
+    }
+    guard call(event, "_clearTouches"), callObjectBool(event, "_addTouch:forDelayedDelivery:", t, false) else {
+      return unavailable("UIEvent _clearTouches/_addTouch:forDelayedDelivery:")
+    }
+    // Gesture recognizers ignore touches without a HID event behind them.
+    if let hid = hidEvent(location: p, phase: uiPhase) {
+      _ = callPointer(event, "_setHIDEvent:", hid)
+      _ = callPointer(t, "_setHidEvent:", hid)
+    }
+    app.sendEvent(event)
+    let held = Date().timeIntervalSince(downAt) * 1000
+    if uiPhase == .ended || uiPhase == .cancelled { touch = nil }
+    return [
+      "ok": true, "action": "touch", "phase": phase, "x": x, "y": y,
+      "view": String(describing: type(of: t.view ?? window)),
+      "window": String(describing: type(of: window)),
+      "heldMs": Int(held.rounded()),
+    ]
+  }
+
+  private static func unavailable(_ what: String) -> [String: Any] {
+    touch = nil
+    return ["ok": false, "error": "touch injection is unavailable on this iOS version (\(what) is missing)"]
+  }
+
+  /// The topmost visible window (keyboard windows included, as for a finger) that takes the point.
+  private static func windowAt(_ screenPoint: CGPoint) -> UIWindow? {
+    let windows = NativeTree.visibleScenes().flatMap { $0.windows }
+      .filter { !$0.isHidden && $0.alpha > 0.01 && $0.accessibilityIdentifier != FpsMeter.overlayIdentifier }
+      .sorted { $0.windowLevel > $1.windowLevel }
+    for w in windows {
+      let p = w.convert(screenPoint, from: w.screen.coordinateSpace)
+      if w.point(inside: p, with: nil), w.hitTest(p, with: nil) != nil { return w }
+    }
+    return windows.first
+  }
+
+  // MARK: private API calls, each checked first
+
+  private static func imp(_ obj: AnyObject, _ name: String) -> (Selector, IMP)? {
+    let sel = NSSelectorFromString(name)
+    guard obj.responds(to: sel), let m = class_getInstanceMethod(type(of: obj), sel) else { return nil }
+    return (sel, method_getImplementation(m))
+  }
+
+  private static func set(_ obj: AnyObject, _ name: String, _ arg: AnyObject) -> Bool {
+    guard let (sel, f) = imp(obj, name) else { return false }
+    unsafeBitCast(f, to: (@convention(c) (AnyObject, Selector, AnyObject) -> Void).self)(obj, sel, arg)
+    return true
+  }
+
+  private static func call(_ obj: AnyObject, _ name: String) -> Bool {
+    guard let (sel, f) = imp(obj, name) else { return false }
+    unsafeBitCast(f, to: (@convention(c) (AnyObject, Selector) -> Void).self)(obj, sel)
+    return true
+  }
+
+  private static func callInt(_ obj: AnyObject, _ name: String, _ v: Int) -> Bool {
+    guard let (sel, f) = imp(obj, name) else { return false }
+    unsafeBitCast(f, to: (@convention(c) (AnyObject, Selector, Int) -> Void).self)(obj, sel, v)
+    return true
+  }
+
+  private static func callBool(_ obj: AnyObject, _ name: String, _ v: Bool) -> Bool {
+    guard let (sel, f) = imp(obj, name) else { return false }
+    unsafeBitCast(f, to: (@convention(c) (AnyObject, Selector, Bool) -> Void).self)(obj, sel, v)
+    return true
+  }
+
+  private static func callDouble(_ obj: AnyObject, _ name: String, _ v: Double) -> Bool {
+    guard let (sel, f) = imp(obj, name) else { return false }
+    unsafeBitCast(f, to: (@convention(c) (AnyObject, Selector, Double) -> Void).self)(obj, sel, v)
+    return true
+  }
+
+  private static func callPointBool(_ obj: AnyObject, _ name: String, _ p: CGPoint, _ b: Bool) -> Bool {
+    guard let (sel, f) = imp(obj, name) else { return false }
+    unsafeBitCast(f, to: (@convention(c) (AnyObject, Selector, CGPoint, Bool) -> Void).self)(obj, sel, p, b)
+    return true
+  }
+
+  private static func callObjectBool(_ obj: AnyObject, _ name: String, _ o: AnyObject, _ b: Bool) -> Bool {
+    guard let (sel, f) = imp(obj, name) else { return false }
+    unsafeBitCast(f, to: (@convention(c) (AnyObject, Selector, AnyObject, Bool) -> Void).self)(obj, sel, o, b)
+    return true
+  }
+
+  private static func callPointer(_ obj: AnyObject, _ name: String, _ p: UnsafeMutableRawPointer) -> Bool {
+    guard let (sel, f) = imp(obj, name) else { return false }
+    unsafeBitCast(f, to: (@convention(c) (AnyObject, Selector, UnsafeMutableRawPointer) -> Void).self)(obj, sel, p)
+    return true
+  }
+
+  // MARK: IOHIDEvent (IOKit, looked up at run time)
+
+  private typealias CreateHand = @convention(c) (CFAllocator?, UInt64, UInt32, UInt32, UInt32, UInt32, UInt32,
+                                                  Double, Double, Double, Double, Double, UInt8, UInt8, UInt32) -> UnsafeMutableRawPointer?
+  private typealias CreateFinger = @convention(c) (CFAllocator?, UInt64, UInt32, UInt32, UInt32,
+                                                    Double, Double, Double, Double, Double, UInt8, UInt8, UInt32) -> UnsafeMutableRawPointer?
+  private typealias Append = @convention(c) (UnsafeMutableRawPointer, UnsafeMutableRawPointer, UInt32) -> Void
+  private typealias SetInteger = @convention(c) (UnsafeMutableRawPointer, UInt32, Int) -> Void
+
+  private static let iokit: UnsafeMutableRawPointer? = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_NOW)
+  private static func symbol<T>(_ name: String, _: T.Type) -> T? {
+    guard let h = iokit, let s = dlsym(h, name) else { return nil }
+    return unsafeBitCast(s, to: T.self)
+  }
+
+  /// A hand event with one finger at `location` (window points), as the digitizer would send.
+  private static func hidEvent(location: CGPoint, phase: UITouch.Phase) -> UnsafeMutableRawPointer? {
+    guard let hand = symbol("IOHIDEventCreateDigitizerEvent", CreateHand.self),
+          let finger = symbol("IOHIDEventCreateDigitizerFingerEvent", CreateFinger.self),
+          let append = symbol("IOHIDEventAppendEvent", Append.self),
+          let setInt = symbol("IOHIDEventSetIntegerValue", SetInteger.self) else { return nil }
+    let time = mach_absolute_time()
+    let displayIntegrated: UInt32 = 0xB0019  // kIOHIDEventFieldDigitizerIsDisplayIntegrated
+    let touchMask: UInt32 = 0x2, rangeMask: UInt32 = 0x1, positionMask: UInt32 = 0x4
+    let touching: UInt8 = phase == .ended || phase == .cancelled ? 0 : 1
+    let mask = phase == .moved ? positionMask : (rangeMask | touchMask)
+    guard let handEvent = hand(kCFAllocatorDefault, time, 3 /* hand */, 0, 0, touchMask, 0, 0, 0, 0, 0, 0, 0, 1, 0) else { return nil }
+    setInt(handEvent, displayIntegrated, 1)
+    if let f = finger(kCFAllocatorDefault, time, 1, 2, mask, Double(location.x), Double(location.y), 0, 0, 0, touching, touching, 0) {
+      setInt(f, displayIntegrated, 1)
+      append(handEvent, f, 0)
+      Unmanaged<AnyObject>.fromOpaque(f).release()
+    }
+    // Owned by the UIEvent / UITouch from here; kept alive until the next event replaces it.
+    lastHID.map { Unmanaged<AnyObject>.fromOpaque($0).release() }
+    lastHID = handEvent
+    return handEvent
+  }
+  private static var lastHID: UnsafeMutableRawPointer?
+}

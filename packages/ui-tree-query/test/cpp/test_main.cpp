@@ -392,6 +392,112 @@ TEST(query_fit_verdicts) {
   CHECK(!find(*sq.get("nodes"), "wrap") && !find(*sq.get("nodes"), "gone") && find(*sq.get("nodes"), "shrunk"));
 }
 
+TEST(layers_coverage_overlays_touch_and_z_conflicts) {
+  // Screen 400x800. Content (10, white) holds a toast (30) drawn before the header (20), a button
+  // (50), and two overlapping cards (60 with zIndex 2, 61 drawn later because of its native z).
+  // A translucent backdrop (40, 40 % ink) is drawn last over everything.
+  auto build = [](const std::string &backdropPE) {
+    std::string native = window(
+        nv(10, 0, 0, 400, 800, R"(,"order":2,"backgroundColor":"#FFFFFFFF")",
+           nv(30, 20, 50, 360, 60, R"(,"order":3,"backgroundColor":"#0E1726FF")") + "," +
+           nv(50, 100, 400, 200, 50, R"(,"order":4,"backgroundColor":"#3B5BFDFF")") + "," +
+           nv(60, 20, 600, 200, 100, R"(,"order":5,"backgroundColor":"#FF0000FF")") + "," +
+           nv(61, 120, 600, 200, 100, R"(,"order":6,"backgroundColor":"#00FF00FF","z":6)")) + "," +
+        nv(20, 0, 0, 400, 100, R"(,"order":7,"backgroundColor":"#F4F5F7FF")") + "," +
+        nv(40, 0, 0, 400, 800, R"(,"order":8,"backgroundColor":"#0E172666")"));
+    std::string r = react({
+        fiber(-1, 3, nullptr, 0, "null"),
+        fiber(0, 5, "RCTView", 10, R"({"testID":"content"})", arr4(0, 0, 400, 800)),
+        fiber(1, 5, "RCTView", 30, R"({"testID":"toast"})", arr4(20, 50, 360, 60)),
+        fiber(1, 5, "RCTView", 50, R"({"testID":"button"})", arr4(100, 400, 200, 50), R"(,"handlers":["onClick","onResponderGrant"])"),
+        fiber(1, 5, "RCTView", 60, R"({"testID":"card-a","style":{"zIndex":2}})", arr4(20, 600, 200, 100)),
+        fiber(1, 5, "RCTView", 61, R"({"testID":"card-b"})", arr4(120, 600, 200, 100)),
+        fiber(0, 5, "RCTView", 20, R"({"testID":"header"})", arr4(0, 0, 400, 100)),
+        fiber(0, 5, "RCTView", 40, std::string(R"({"testID":"backdrop","pointerEvents":")") + backdropPE + R"("})", arr4(0, 0, 400, 800)),
+    });
+    return std::make_pair(native, r);
+  };
+  auto [native, r] = build("auto");
+  Json c = query("covered", R"({"min":0})", native, r);
+  const Json *toast = find(*c.get("nodes"), "toast");
+  CHECK(toast != nullptr);
+  // The header hides the toast from y 50 to 100, 83 % of it; a 10 x 10 sample grid reads 0.8.
+  CHECK(num(at(toast, {"coverage", "opaque"})) >= 0.78 && num(at(toast, {"coverage", "opaque"})) <= 0.86);
+  // Named first: the header that hides it (opaque, 80 %); then the backdrop tinting all of it.
+  CHECK_EQ(str(at(&toast->get("coverage")->get("by")->a.at(0), {"testID"})), "header");
+  CHECK(at(&toast->get("coverage")->get("by")->a.at(0), {"opaque"})->b);
+  CHECK_EQ(num(at(&toast->get("coverage")->get("by")->a.at(0), {"share"})), 0.8);
+  CHECK_EQ(str(at(&toast->get("coverage")->get("by")->a.at(1), {"testID"})), "backdrop");
+  CHECK_EQ(num(at(&toast->get("coverage")->get("by")->a.at(1), {"share"})), 1);
+  const Json *button = find(*c.get("nodes"), "button");
+  CHECK(num(at(button, {"coverage", "opaque"})) == 0);
+  CHECK(num(at(button, {"coverage", "translucent"})) == 1);
+  // The backdrop is an overlay over the whole screen and takes the touches.
+  const Json &ov = c.get("overlays")->a.at(0);
+  CHECK_EQ(str(ov.get("testID")), "backdrop");
+  CHECK_EQ(num(ov.get("coversScreen")), 1);
+  CHECK(ov.get("blocksTouches")->b);
+  // card-a declares zIndex 2 but card-b (native z 6) is drawn over it.
+  const Json &cf = c.get("zConflicts")->a.at(0);
+  CHECK_EQ(str(at(&cf, {"drawnAbove", "testID"})), "card-b");
+  CHECK_EQ(str(at(&cf, {"declaredAbove", "testID"})), "card-a");
+
+  // At the button: the stack top-down, and the touch goes to the backdrop, not the button.
+  Json l = query("layers", R"({"at":{"x":200,"y":425}})", native, r);
+  CHECK_EQ(str(at(&l.get("stack")->a.at(0), {"testID"})), "backdrop");
+  CHECK_EQ(str(at(&l.get("stack")->a.at(1), {"testID"})), "button");
+  CHECK_EQ(str(at(&l, {"touch", "hit", "testID"})), "backdrop");
+  CHECK(at(&l, {"touch", "receiver"}) == nullptr);  // the backdrop has no handlers: the tap does nothing
+  // With pointerEvents="none" the backdrop lets touches through to the button.
+  auto [native2, r2] = build("none");
+  Json l2 = query("layers", R"({"at":{"x":200,"y":425}})", native2, r2);
+  CHECK_EQ(str(at(&l2, {"touch", "hit", "testID"})), "button");
+  CHECK_EQ(str(at(&l2, {"touch", "receiver", "testID"})), "button");
+  Json c2 = query("covered", R"({"min":0})", native2, r2);
+  CHECK(!c2.get("overlays")->a.at(0).get("blocksTouches")->b);
+  // measure reports what covers an element.
+  Json m = query("measure", R"({"visibleOnly":false,"match":{"testID":"toast"}})", native, r);
+  CHECK(num(at(&m.get("joined")->a.at(0), {"coveredBy", "opaque"})) >= 0.78);
+  CHECK_EQ(str(query("layers", "{}", native, r).get("error")), "layers needs at: {x, y}");
+}
+
+TEST(layers_nested_pressables_card_and_button) {
+  // A card (10) with a button (11) inside it; both have handlers.
+  auto run = [](const std::string &cardHandlers) {
+    std::string native = window(nv(10, 0, 100, 400, 200, R"(,"order":2,"backgroundColor":"#FFFFFFFF")", nv(11, 250, 220, 120, 44, R"(,"order":3,"backgroundColor":"#3B5BFDFF")")));
+    std::string r = react({fiber(-1, 3, nullptr, 0, "null"),
+                           fiber(0, 5, "RCTView", 10, R"({"testID":"card"})", arr4(0, 100, 400, 200), ",\"handlers\":" + cardHandlers),
+                           fiber(1, 5, "RCTView", 11, R"({"testID":"card-button"})", arr4(250, 220, 120, 44), R"(,"handlers":["onStartShouldSetResponder","onResponderGrant","onResponderRelease"])")});
+    return query("layers", R"({"at":{"x":310,"y":242}})", native, r);
+  };
+  // Plain nested Pressables: the button wins in the bubble phase; the card is a competitor.
+  Json a = run(R"(["onStartShouldSetResponder","onResponderGrant","onResponderRelease"])");
+  CHECK_EQ(str(at(&a, {"touch", "hit", "testID"})), "card-button");
+  CHECK_EQ(str(at(&a, {"touch", "receiver", "testID"})), "card-button");
+  CHECK_EQ(str(at(&a, {"touch", "receiver", "decidedIn"})), "bubble");
+  CHECK_EQ(str(at(&a.get("touch")->get("competitors")->a.at(0), {"testID"})), "card");
+  // The card has a capture handler: it may take the touch before the button is asked (whether it
+  // does is decided at run time, so the button stays the predicted receiver).
+  Json b = run(R"(["onStartShouldSetResponderCapture","onResponderGrant","onResponderRelease"])");
+  CHECK_EQ(str(at(&b, {"touch", "receiver", "testID"})), "card-button");
+  CHECK_EQ(str(at(&b.get("touch")->get("mayCapture")->a.at(0), {"testID"})), "card");
+}
+
+TEST(layers_fully_hidden_element_is_covered) {
+  // A badge (31) entirely under an opaque header (20) drawn after it; a label (32) beside it is free.
+  std::string native = window(nv(10, 0, 0, 400, 800, R"(,"order":2)", nv(31, 20, 20, 40, 20, R"(,"order":3,"backgroundColor":"#FF0000FF")") + "," +
+                                                                      nv(32, 20, 200, 40, 20, R"(,"order":4,"backgroundColor":"#FF0000FF")")) +
+                              "," + nv(20, 0, 0, 400, 100, R"(,"order":5,"backgroundColor":"#FFFFFFFF")"));
+  std::string r = react({fiber(-1, 3, nullptr, 0, "null"), fiber(0, 5, "RCTView", 10, R"({"testID":"c"})", arr4(0, 0, 400, 800)),
+                         fiber(1, 5, "RCTView", 31, R"({"testID":"badge"})", arr4(20, 20, 40, 20)),
+                         fiber(1, 5, "RCTView", 32, R"({"testID":"label"})", arr4(20, 200, 40, 20)),
+                         fiber(0, 5, "RCTView", 20, R"({"testID":"header"})", arr4(0, 0, 400, 100))});
+  Json f = query("fits", "{}", native, r);
+  CHECK_EQ(str(at(find(*f.get("nodes"), "badge"), {"status"})), "covered");
+  CHECK_EQ(str(at(find(*f.get("nodes"), "label"), {"status"})), "visible");
+  CHECK_EQ(str(at(find(*f.get("nodes"), "header"), {"status"})), "visible");
+}
+
 TEST(testids_fold_inner_native_views_with_the_same_id) {
   // iOS TextInput: React's wrapper (70) and RN's inner RCTUITextField both carry "field"; a native
   // library view (80) with its own id is still listed.

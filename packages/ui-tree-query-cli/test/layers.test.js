@@ -1,0 +1,68 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const L = require('../src/layers');
+const { validateParams } = require('../src/server');
+
+const plain = new Proxy({}, { get: () => (s) => String(s) });
+
+test('styleChanges reports rendered differences per element, ignoring tiny float noise', () => {
+  const before = { result: { nodes: [{ testID: 'btn', tag: 11, native: { opacity: 1, backgroundColor: '#3B5BFDFF' } }, { testID: 'card', tag: 10, native: { opacity: 1 } }] } };
+  const during = { result: { nodes: [{ testID: 'btn', tag: 11, native: { opacity: 1.001, backgroundColor: '#2A44D0FF' } }, { testID: 'card', tag: 10, native: { opacity: 1 } }] } };
+  const ch = L.styleChanges(before, during);
+  assert.equal(ch.length, 1);
+  assert.equal(ch[0].testID, 'btn');
+  assert.deepEqual(ch[0].diff.map((d) => d.prop), ['backgroundColor']);
+});
+
+test('verdict: the card reacting instead of its button is a conflict', () => {
+  const related = { self: new Set([11]), ancestors: new Set([10, 1]), inside: new Set([12]) };
+  const cardReacted = [{ id: 'card', testID: 'card', tag: 10, diff: [{ prop: 'opacity' }] }];
+  const v = L.verdict({ target: 'btn', prediction: { receiver: { tag: 11, testID: 'btn', decidedIn: 'bubble' } }, held: cardReacted, related });
+  assert.match(v.conflict, /card reacted to the press, btn did not/);
+  const ok = L.verdict({ target: 'btn', prediction: { receiver: { tag: 11, decidedIn: 'bubble' } }, held: [{ id: 'label', tag: 12, diff: [] }], related });
+  assert.equal(ok.conflict, null);
+  const stolen = L.verdict({ target: 'btn', prediction: { receiver: { tag: 10, testID: 'card', decidedIn: 'capture' } }, held: [], related });
+  assert.match(stolen.conflict, /card takes the touch \(capture\) instead of btn/);
+});
+
+test('layers and covered render stacks, overlays and z conflicts', () => {
+  const lay = L.layers({ device: 'ios-1', result: { at: { x: 10, y: 20 }, stack: [
+    { testID: 'backdrop', view: 'V', order: 9, rect: { x: 0, y: 0, w: 400, h: 800 }, alpha: 1, background: 0.4, opaque: false, paints: true, takesTouch: false, pointerEvents: 'none' },
+    { testID: 'btn', view: 'V', order: 4, rect: { x: 0, y: 0, w: 100, h: 40 }, alpha: 1, background: 1, opaque: true, paints: true, takesTouch: true }],
+    touch: { hit: { testID: 'btn' }, receiver: { testID: 'btn', decidedIn: 'bubble' }, competitors: [{ testID: 'card' }] } } }, plain);
+  assert.match(lay, /1\. backdrop .*translucent.*pointerEvents none.*no touches/);
+  assert.match(lay, /Touch: lands on btn, handled by btn \(bubble\)/);
+  assert.match(lay, /also listening on the way: card/);
+  const cov = L.covered({ device: 'ios-1', result: {
+    nodes: [{ testID: 'toast', type: 'RCTView', rect: { x: 20, y: 55, w: 350, h: 48 }, coverage: { opaque: 0.8, translucent: 0.2, by: [{ testID: 'header', view: 'V', order: 7, opaque: true, share: 0.8 }] } }],
+    overlays: [{ testID: 'backdrop', coversScreen: 1, drawnOverContent: 0.9, opaque: false, background: 0.4, blocksTouches: true }],
+    zConflicts: [{ drawnAbove: { testID: 'b', zIndex: 0, z: 6 }, declaredAbove: { testID: 'a', zIndex: 2 }, reason: 'native z wins' }] } }, plain);
+  assert.match(cov, /toast .*80% hidden, 20% tinted/);
+  assert.match(cov, /opaque header V #7 over 80% of it/);
+  assert.match(cov, /Overlay backdrop covers 100% of the screen.*takes the touches/);
+  assert.match(cov, /z-order b \(zIndex 0, native z 6\) is drawn over a \(zIndex 2\): native z wins/);
+  assert.match(L.covered({ device: 'x', result: { nodes: [] } }, plain), /Nothing is drawn over any element/);
+});
+
+test('validateParams: touch, layers and covered', () => {
+  assert.deepEqual(validateParams({ phase: 'down', x: 1, y: 2 }, 'touch'), { phase: 'down', x: 1, y: 2 });
+  assert.throws(() => validateParams({ phase: 'tap', x: 1, y: 2 }, 'touch'), /phase must be/);
+  assert.throws(() => validateParams({ phase: 'up' }, 'touch'), /needs phase, x and y/);
+  assert.throws(() => validateParams({ phase: 'up', x: 1, y: 2, z: 3 }, 'touch'), /Unknown touch field/);
+  assert.deepEqual(validateParams({ at: { x: 3, y: 4 } }, 'layers'), { at: { x: 3, y: 4 } });
+  assert.throws(() => validateParams({}, 'layers'), /layers needs at/);
+  assert.deepEqual(validateParams({ min: 0.05, all: true }, 'covered'), { min: 0.05, all: true });
+  assert.throws(() => validateParams({ min: 5 }, 'covered'), /min must be a share/);
+});
+
+test('verdict uses Pressability state while held: a captured button never becomes the responder', () => {
+  const related = { self: new Set([11]), ancestors: new Set([10]), inside: new Set() };
+  const prediction = { receiver: { tag: 11, testID: 'btn', decidedIn: 'bubble' }, mayCapture: [{ testID: 'card' }] };
+  const stolen = L.verdict({ target: 'btn', prediction, held: [], related, pressing: [{ tag: 11, testID: 'btn', pressState: 'NOT_RESPONDER' }] });
+  assert.match(stolen.conflict, /btn never became the responder while the touch was held \(NOT_RESPONDER\): card captured it/);
+  const fine = L.verdict({ target: 'btn', prediction, held: [{ id: 'card', tag: 10, diff: [] }], related, pressing: [{ tag: 11, testID: 'btn', pressState: 'RESPONDER_ACTIVE_PRESS_IN' }] });
+  assert.equal(fine.conflict, null);
+  assert.deepEqual(fine.responders, ['btn']);
+});

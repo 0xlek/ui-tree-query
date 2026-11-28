@@ -128,7 +128,7 @@ final class UiTreeQueryClient: NSObject {
     case "screenshot":
       let shot = Self.json(Screenshot.capture(Screenshot.Options(params))) ?? "null"
       send(t, raw: "{\"type\":\"response\",\"id\":\(id),\"ok\":true,\"platform\":\"ios\",\"result\":{\"screenshot\":\(shot)}}")
-    case "tree", "measure", "fits", "squeezed", "testids", "styles":
+    case "tree", "measure", "fits", "squeezed", "testids", "styles", "covered", "layers", "touchmap":
       // Same main-thread turn as the snapshot, so the pixels match the geometry. The screenshot goes
       // first: after the snapshot has read every view, drawHierarchy without a screen update draws black.
       let shot = params["screenshot"] != nil ? Self.json(Screenshot.capture(Screenshot.Options(params["screenshot"]))) : nil
@@ -146,6 +146,10 @@ final class UiTreeQueryClient: NSObject {
     case "focus", "type", "blur":
       params.removeValue(forKey: "cmd")
       let result = Self.json(TextInputs.command(cmd, params)) ?? "{\"ok\":false,\"error\":\"result not serializable\"}"
+      send(t, raw: "{\"type\":\"response\",\"id\":\(id),\"ok\":true,\"platform\":\"ios\",\"result\":\(result)}")
+    case "touch":
+      params.removeValue(forKey: "cmd")
+      let result = Self.json(TouchInjector.inject(params)) ?? "{\"ok\":false,\"error\":\"result not serializable\"}"
       send(t, raw: "{\"type\":\"response\",\"id\":\(id),\"ok\":true,\"platform\":\"ios\",\"result\":\(result)}")
     case "tap", "scroll":
       params["action"] = cmd

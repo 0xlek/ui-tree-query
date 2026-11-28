@@ -9,6 +9,7 @@ find_package(ReactAndroid REQUIRED CONFIG)
 
 add_library(uitreequery SHARED
   ../cpp/Json.cpp
+  ../cpp/Layers.cpp
   ../cpp/Query.cpp
   ../cpp/Styles.cpp
   ../cpp/Fps.cpp

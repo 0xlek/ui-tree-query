@@ -1,0 +1,139 @@
+'use strict';
+
+// Z-order and touch output: layers at a point, covered elements, touch conflicts, and the style
+// changes a press causes. Pure functions over the app's replies.
+
+const { flatten } = require('./styles');
+
+const fin = (v) => typeof v === 'number' && Number.isFinite(v);
+const pct = (v) => `${Math.round((v || 0) * 100)}%`;
+const r1 = (v) => (fin(v) ? Math.round(v * 10) / 10 : v);
+const rect = (r) => (r && fin(r.x) ? `${r1(r.x)},${r1(r.y)} ${r1(r.w)}×${r1(r.h)}` : '-');
+
+function who(d) {
+  if (!d) return '-';
+  const id = d.testID ? d.testID : d.type || d.view || '?';
+  const extra = [d.owner, d.testID && d.type].filter(Boolean);
+  return extra.length ? `${id} (${extra.join(', ')})` : id;
+}
+
+/** `uitq layers`: the stack at a point and where a touch goes. */
+function layers(res, c) {
+  const r = (res && res.result) || {};
+  const lines = [`${res.device} · stack at ${r1(r.at && r.at.x)},${r1(r.at && r.at.y)}, top first`];
+  for (const [i, v] of (r.stack || []).entries()) {
+    const paint = v.opaque ? c.bold('opaque') : v.paints ? 'translucent' : c.dim('draws nothing');
+    const bits = [paint, `alpha ${v.alpha}`];
+    if (v.background) bits.push(`background ${v.background}`);
+    if (v.contents) bits.push('content');
+    if (fin(v.z)) bits.push(`z ${v.z}`);
+    if (v.pointerEvents) bits.push(`pointerEvents ${v.pointerEvents}`);
+    bits.push(v.takesTouch ? c.green('takes touches') : c.dim('no touches'));
+    lines.push(`  ${String(i + 1).padStart(2)}. ${c.cyan(who(v))} ${c.dim(`${v.view} #${v.order}`)}  ${rect(v.rect)}  ${bits.join(' · ')}`);
+  }
+  lines.push(...touchLines(r.touch, c));
+  return lines.join('\n');
+}
+
+function touchLines(t, c) {
+  const out = [];
+  if (!t || !t.hit) return [c.yellow('A touch here reaches nothing that takes touches.')];
+  out.push(`Touch: lands on ${c.cyan(who(t.hit))}${t.receiver ? `, handled by ${c.bold(who(t.receiver))} (${t.receiver.decidedIn})` : c.yellow(', which has no touch handlers: a tap does nothing')}`);
+  if (t.mayCapture && t.mayCapture.length) out.push(c.yellow(`  may be captured first by ${t.mayCapture.map(who).join(', ')} (onStartShouldSetResponderCapture); press it to see`));
+  if (t.competitors && t.competitors.length) out.push(c.dim(`  also listening on the way: ${t.competitors.map(who).join(', ')}`));
+  return out;
+}
+
+/** `uitq covered`: elements drawn over, overlays, z conflicts. */
+function covered(res, c, { allowed = 0 } = {}) {
+  const r = (res && res.result) || {};
+  const lines = [];
+  const nodes = r.nodes || [];
+  if (!nodes.length) lines.push(c.green('Nothing is drawn over any element.'));
+  for (const n of nodes) {
+    const cv = n.coverage || {};
+    const hidden = cv.opaque >= 0.99 ? c.red('hidden') : cv.opaque > 0 ? c.yellow(`${pct(cv.opaque)} hidden`) : `${pct(cv.translucent)} tinted`;
+    lines.push(`${c.cyan(n.testID || n.type)} ${c.dim(n.type || '')} ${rect(n.rect)}  ${hidden}${cv.opaque > 0 && cv.translucent > 0 ? `, ${pct(cv.translucent)} tinted` : ''}`);
+    for (const b of cv.by || []) lines.push(`    ${b.opaque ? c.red('opaque') : 'translucent'} ${who(b)} ${c.dim(`${b.view} #${b.order}`)} over ${pct(b.share)} of it`);
+  }
+  for (const o of r.overlays || []) {
+    lines.push('', `${c.bold('Overlay')} ${c.cyan(who(o))} covers ${pct(o.coversScreen)} of the screen and is drawn over content on ${pct(o.drawnOverContent)} of it · ${o.opaque ? 'opaque' : `translucent (background ${o.background || 0})`} · ${o.blocksTouches ? c.yellow('takes the touches') : 'lets touches through'}`);
+  }
+  for (const z of r.zConflicts || []) {
+    lines.push('', `${c.yellow('z-order')} ${c.cyan(who(z.drawnAbove))} (zIndex ${z.drawnAbove.zIndex}${fin(z.drawnAbove.z) ? `, native z ${z.drawnAbove.z}` : ''}) is drawn over ${c.cyan(who(z.declaredAbove))} (zIndex ${z.declaredAbove.zIndex}): ${z.reason}`);
+  }
+  if (allowed) lines.push(c.dim(`${allowed} allowed by --allow`));
+  return `${res.device} · covered\n${lines.join('\n')}`;
+}
+
+/** Native style changes between two `styles` replies, per element (by test id, else tag). */
+function styleChanges(before, after) {
+  const key = (n) => n.testID || `#${n.tag}`;
+  const prev = new Map(((before && before.result && before.result.nodes) || []).map((n) => [key(n), flatten(n.native)]));
+  const changes = [];
+  for (const n of (after && after.result && after.result.nodes) || []) {
+    const was = prev.get(key(n));
+    if (!was) continue;
+    const now = flatten(n.native);
+    const diff = [];
+    for (const k of new Set([...Object.keys(was), ...Object.keys(now)])) {
+      const a = was[k], b = now[k];
+      if (k === 'drawnFrame' || k.startsWith('svg.drawnFrame') || k.startsWith('svg.geometry')) continue;
+      const stable = (v) => (typeof v === 'string' ? v.replace(/0x[0-9a-f]+/gi, '0x') : v);
+      const same = fin(a) && fin(b) ? Math.abs(a - b) < 0.005 : JSON.stringify(stable(a)) === JSON.stringify(stable(b));
+      if (!same) diff.push({ prop: k, from: a, to: b });
+    }
+    if (diff.length) changes.push({ id: key(n), testID: n.testID, tag: n.tag, type: n.type, diff });
+  }
+  return changes;
+}
+
+/**
+ * Who reacted to a press: the elements whose rendered style changed while it was held, relative to
+ * the element the press was aimed at (`targetTag`, with its ancestors and descendants by tag path).
+ */
+function verdict({ target, prediction, held, related, pressing = [] }) {
+  const reacted = held.map((ch) => ch.id);
+  const own = held.filter((ch) => related.self.has(ch.tag) || related.inside.has(ch.tag));
+  const ancestors = held.filter((ch) => related.ancestors.has(ch.tag));
+  const receiver = prediction && prediction.receiver;
+  // Pressability state while the touch is held: the decisive signal for Pressable / Touchable*.
+  // Only the target's own press state proves anything about the target (a plain View responder
+  // has none; its children's state says nothing about it).
+  const mine = pressing.filter((p) => related.self.has(p.tag));
+  const active = (p) => typeof p.pressState === 'string' && p.pressState.startsWith('RESPONDER_ACTIVE');
+  const responders = pressing.filter(active);
+  let conflict = null;
+  const capturesItself = ((prediction && prediction.mayCapture) || []).some((m) => related.self.has(m.tag));
+  if (!capturesItself && receiver && receiver.tag !== undefined && !related.self.has(receiver.tag) && !related.inside.has(receiver.tag)) {
+    conflict = `${who(receiver)} takes the touch (${receiver.decidedIn}) instead of ${target}`;
+  }
+  if (!own.length && ancestors.length) conflict = `${ancestors.map((a) => a.testID || a.type).join(', ')} reacted to the press, ${target} did not`;
+  if (mine.length && !mine.some(active)) {
+    const others = responders.filter((p) => !mine.includes(p));
+    const capture = ((prediction && prediction.mayCapture) || []).map(who);
+    const by = others.length ? `${others.map((o) => o.testID || o.type).join(', ')} became the responder`
+      : capture.length ? `${capture.join(', ')} captured it (onStartShouldSetResponderCapture)` : 'another element took it';
+    conflict = `${target} never became the responder while the touch was held (${mine.map((m) => m.pressState).join(', ')}): ${by}`;
+  }
+  if (mine.some(active)) conflict = null;
+  return { reacted, own: own.map((o) => o.id), ancestors: ancestors.map((a) => a.id), responders: responders.map((r) => r.testID || r.type), conflict };
+}
+
+function changeLines(changes, c, limit = 8) {
+  const out = [];
+  for (const ch of changes.slice(0, limit)) {
+    const parts = ch.diff.slice(0, 4).map((d) => `${d.prop} ${fmt(d.from)} → ${fmt(d.to)}`);
+    out.push(`    ${c.cyan(ch.testID || ch.type || ch.id)} ${parts.join(' · ')}${ch.diff.length > 4 ? c.dim(` (+${ch.diff.length - 4})`) : ''}`);
+  }
+  if (changes.length > limit) out.push(c.dim(`    … ${changes.length - limit} more`));
+  return out;
+}
+
+function fmt(v) {
+  if (v === undefined) return '-';
+  if (fin(v)) return String(r1(v));
+  return typeof v === 'string' ? v : JSON.stringify(v);
+}
+
+module.exports = { layers, covered, styleChanges, verdict, changeLines, touchLines, who, rect };

@@ -225,7 +225,9 @@ enum Styles {
   /// Visual effects: Liquid Glass (iOS 26+), blur and vibrancy.
   static func effect(_ v: UIView) -> [String: Any]? {
     guard let ev = v as? UIVisualEffectView, let e = ev.effect else { return nil }
-    var fx: [String: Any] = ["description": String(String(describing: e).prefix(300))]
+    // Object addresses (0x…) change on every read; keep the description stable.
+    let text = String(describing: e).replacingOccurrences(of: ": 0x[0-9a-fA-F]+", with: "", options: .regularExpression)
+    var fx: [String: Any] = ["description": String(text.prefix(300))]
     if #available(iOS 26.0, *), let g = e as? UIGlassEffect {
       fx["kind"] = "glass"
       fx["interactive"] = g.isInteractive

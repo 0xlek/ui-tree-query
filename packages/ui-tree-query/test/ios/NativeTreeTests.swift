@@ -201,6 +201,23 @@ final class NativeTreeTests: XCTestCase {
     XCTAssertEqual(find(snap, tag: 2)?["transformed"] as? Bool, true)
   }
 
+  func testPaintOrderFollowsSubviewsAndZPosition() {
+    let w = window()
+    let a = add(w, CGRect(x: 0, y: 0, width: 100, height: 100), tag: 21) { $0.backgroundColor = .red }
+    _ = add(a, CGRect(x: 10, y: 10, width: 20, height: 20), tag: 22)
+    let b = add(w, CGRect(x: 50, y: 0, width: 100, height: 100), tag: 23) { $0.alpha = 0.5 }
+    let snap = snapshot(w)
+    let order = { (t: Int) in self.find(snap, tag: t)?["order"] as? Int ?? -1 }
+    XCTAssertLessThan(order(21), order(22))  // a view draws before its subviews
+    XCTAssertLessThan(order(22), order(23))  // later siblings draw on top
+    XCTAssertEqual(find(snap, tag: 23)?["effectiveAlpha"] as? CGFloat, 0.5)
+    a.layer.zPosition = 1  // zPosition lifts a sibling above later ones
+    let lifted = snapshot(w)
+    XCTAssertGreaterThan(find(lifted, tag: 21)?["order"] as? Int ?? -1, find(lifted, tag: 23)?["order"] as? Int ?? -1)
+    XCTAssertEqual(find(lifted, tag: 21)?["z"] as? CGFloat, 1)
+    _ = b
+  }
+
   func testUIKitOwnIdentifiersAreNotTestIDs() {
     let w = window()
     _ = add(w, CGRect(x: 0, y: 0, width: 10, height: 10), tag: 11) { $0.accessibilityIdentifier = "com.apple.text.grabber.leading" }

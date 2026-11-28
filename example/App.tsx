@@ -5,6 +5,7 @@ import Svg, { Circle, Line, Rect } from 'react-native-svg';
 import { BlurView } from 'expo-blur';
 import { GlassView } from 'expo-glass-effect';
 import { AnimFixtures } from './AnimFixtures';
+import { LayerFixtures } from './LayerFixtures';
 
 export default function App() {
   const [presses, setPresses] = useState(0);
@@ -90,6 +91,7 @@ export default function App() {
           <View testID="rotated" style={styles.rotated} />
           <View testID="past-edge" style={styles.pastEdge} />
           <View testID="invisible" style={[styles.box, { opacity: 0 }]} />
+          <LayerFixtures />
           <AnimFixtures />
           <View testID="offscreen" style={styles.offscreen} />
         </ScrollView>
