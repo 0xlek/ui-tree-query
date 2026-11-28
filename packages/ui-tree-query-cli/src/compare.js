@@ -46,10 +46,56 @@ function appFrames(measureResult) {
  * Rows of {id, ref, app, delta, status: ok|off|missing}. `align` shifts the reference so that element's
  * origin matches the app (absorbs safe-area and header offsets); `check` limits the compared fields.
  */
-function compare(reference, frames, { tolerance = 1, align, check = 'xywh', ignore = [], anchor = 'left', refScreen, appScreen } = {}) {
+const inside = (a, b) => a.x >= b.x - 0.5 && a.y >= b.y - 0.5 && a.x + a.w <= b.x + b.w + 0.5 && a.y + a.h <= b.y + b.h + 0.5;
+
+/** Optional {parents:{id: parentId}} in the reference file: the design's real nesting. */
+function referenceParents(data) {
+  const p = data && typeof data === 'object' && data.parents && typeof data.parents === 'object' && !Array.isArray(data.parents) ? data.parents : null;
+  const out = new Map();
+  if (p) for (const [k, v] of Object.entries(p)) if (typeof v === 'string' && v) out.set(k, v);
+  return out;
+}
+
+/**
+ * The element `id` sits in: its nearest usable ancestor from the reference's parent links when the
+ * file has them, otherwise the smallest other reference rect that contains it.
+ */
+function containerOf(reference, id, usable = () => true, parents = new Map()) {
+  if (parents.size) {
+    const seen = new Set();
+    for (let p = parents.get(id); p && !seen.has(p); p = parents.get(p)) {
+      seen.add(p);
+      if (reference.has(p) && usable(p)) return { id: p, c: reference.get(p) };
+    }
+    return null;
+  }
+  const r = reference.get(id);
+  let best = null;
+  for (const [cid, c] of reference) {
+    if (cid === id || !usable(cid) || !inside(r, c) || (c.w === r.w && c.h === r.h && c.x === r.x && c.y === r.y)) continue;
+    if (!best || c.w * c.h <= best.c.w * best.c.h) best = { id: cid, c };
+  }
+  return best;
+}
+
+function compare(reference, frames, { tolerance = 1, align, check = 'xywh', ignore = [], ignoreWithin = [], anchor = 'left', refScreen, appScreen, parents = new Map() } = {}) {
   const skip = ignore.map(glob);
-  // anchor "any": x also passes when the element keeps its distance from the right edge or its centre
-  // offset, so a wider device does not flag right-aligned and centred elements.
+  // --ignore-within: everything whose reference rect lies inside a matching element (the element too).
+  const within = ignoreWithin.map(glob);
+  const roots = [...reference].filter(([id]) => within.some((re) => re.test(id)));
+  const under = (id, rid) => {
+    if (!parents.size) return inside(reference.get(id), reference.get(rid));
+    const seen = new Set();
+    for (let p = parents.get(id); p && !seen.has(p); p = parents.get(p)) {
+      if (p === rid) return true;
+      seen.add(p);
+    }
+    return false;
+  };
+  const skipped = (id) => skip.some((re) => re.test(id)) || roots.some(([rid]) => rid === id || under(id, rid));
+  // anchor "any": x also passes when the element keeps its distance from the screen's right edge or
+  // centre, or its left / right / centre / proportional position inside its smallest containing
+  // reference element, so a wider device does not flag right-aligned, centred or stretched layouts.
   const anyAnchor = anchor === 'any' && refScreen && appScreen;
   if (anchor === 'any' && !anyAnchor) throw new Error('--anchor any needs the screen size of the reference ({"screen":{"w":390,"h":844}} or --ref-width) and of the app');
   let dx = 0;
@@ -64,7 +110,7 @@ function compare(reference, frames, { tolerance = 1, align, check = 'xywh', igno
   const rows = [];
   let ignored = 0;
   for (const [id, r0] of reference) {
-    if (skip.some((re) => re.test(id))) {
+    if (skipped(id)) {
       ignored++;
       continue;
     }
@@ -80,9 +126,23 @@ function compare(reference, frames, { tolerance = 1, align, check = 'xywh', igno
       delta[k] = Math.round((a.rect[k] - ref[k]) * 10) / 10;
       let bad = Math.abs(a.rect[k] - ref[k]) > tolerance;
       if (bad && k === 'x' && anyAnchor) {
-        const right = (appScreen.w - a.rect.x - a.rect.w) - (refScreen.w - ref.x - ref.w);
-        const centre = (a.rect.x + a.rect.w / 2 - appScreen.w / 2) - (ref.x + ref.w / 2 - refScreen.w / 2);
-        bad = Math.abs(right) > tolerance && Math.abs(centre) > tolerance;
+        const e = a.rect;
+        const tries = [
+          (appScreen.w - e.x - e.w) - (refScreen.w - ref.x - ref.w),
+          (e.x + e.w / 2 - appScreen.w / 2) - (ref.x + ref.w / 2 - refScreen.w / 2),
+        ];
+        const box = containerOf(reference, id, (cid) => frames.has(cid), parents);
+        if (box) {
+          const ca = frames.get(box.id).rect;
+          const cr = { x: box.c.x + dx, w: box.c.w };
+          tries.push(
+            (e.x - ca.x) - (ref.x - cr.x),
+            (ca.x + ca.w - e.x - e.w) - (cr.x + cr.w - ref.x - ref.w),
+            (e.x + e.w / 2 - ca.x - ca.w / 2) - (ref.x + ref.w / 2 - cr.x - cr.w / 2),
+            cr.w > 0 ? e.x - (ca.x + (ref.x - cr.x) * (ca.w / cr.w)) : Infinity,
+          );
+        }
+        bad = tries.every((t) => !(Math.abs(t) <= tolerance));
       }
       if (check.includes(k) && bad) off = true;
     }
@@ -91,4 +151,24 @@ function compare(reference, frames, { tolerance = 1, align, check = 'xywh', igno
   return { rows, offset: { x: dx, y: dy }, tolerance, check, anchor, ignored };
 }
 
-module.exports = { parseReference, referenceScreen, appFrames, compare, glob };
+/**
+ * --allow for fits/squeezed: "glob" or "glob=verdict", matched against a node's testID or text.
+ * Returns { kept, allowed } so intended issues are counted rather than listed.
+ */
+function allowNodes(nodes, rules) {
+  const parsed = rules.map((r) => {
+    const i = r.lastIndexOf('=');
+    return i > 0 ? { re: glob(r.slice(0, i)), verdict: r.slice(i + 1) } : { re: glob(r), verdict: null };
+  });
+  const kept = [];
+  let allowed = 0;
+  for (const n of Array.isArray(nodes) ? nodes : []) {
+    const keys = [n && n.testID, n && n.text].filter((v) => typeof v === 'string');
+    const ok = parsed.some((p) => keys.some((k) => p.re.test(k)) && (!p.verdict || p.verdict === (n && n.verdict)));
+    if (ok) allowed++;
+    else kept.push(n);
+  }
+  return { kept, allowed };
+}
+
+module.exports = { parseReference, referenceScreen, referenceParents, appFrames, compare, glob, containerOf, allowNodes };

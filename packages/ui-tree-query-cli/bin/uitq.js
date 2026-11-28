@@ -8,7 +8,7 @@ const { spawn } = require('child_process');
 const { createServer } = require('../src/server');
 const { query, api } = require('../src/client');
 const format = require('../src/format');
-const { parseReference, referenceScreen, appFrames, compare } = require('../src/compare');
+const { parseReference, referenceScreen, referenceParents, appFrames, compare, allowNodes } = require('../src/compare');
 const { version } = require('../package.json');
 
 const QUERY_COMMANDS = ['ping', 'tree', 'measure', 'fits', 'squeezed', 'testids'];
@@ -28,16 +28,23 @@ Commands
   tree        React host tree with status and fit verdicts
   measure     React vs native rects, visibility and fit, per node
   fits        Fit verdict for every node
-  squeezed    Only nodes that do not fit (--wraps also lists text that wraps)
+  squeezed    Only nodes that do not fit (--wraps also lists text that wraps). --allow 'glob[=verdict]'
+              (repeatable, matches testID or text) counts intended issues instead of listing them;
+              with --allow, anything left makes the command exit 1
   testids     Every test id on screen (React and native), top to bottom; --plain prints one id per line
   tap         Press an element like a user would: uitq tap <testID> [--index n]
               (calls the onPress of the element or its nearest pressable ancestor)
   scroll      Scroll a ScrollView: uitq scroll <testID> [--to end|start] [--x n] [--y n] [--animated]
+              (onScroll fires on both platforms; Android fires no momentum-end events for it)
   compare     Compare frames with reference rectangles: uitq compare ref.json [--tolerance 1]
-              [--align <testID>] [--check xywh] [--ignore 'glob,glob'] [--anchor left|any] [--verbose];
+              [--align <testID>] [--check xywh] [--ignore 'glob,glob'] [--ignore-within 'glob']
+              [--anchor left|any] [--verbose]; --ignore-within also skips everything inside a match;
               exits 1 when anything is off or missing. ref.json maps testID to [x, y, w, h] (e.g. from
-              getBoundingClientRect in an HTML design), optionally with "screen": {"w": 390, "h": 844}.
-              --anchor any accepts x when the left edge, right edge or centre keeps its distance.
+              getBoundingClientRect in an HTML design), optionally with "screen": {"w": 390, "h": 844}
+              and "parents": {testID: parent testID} (the design's nesting, used by --ignore-within
+              and --anchor any; without it, containment is guessed from the rectangles).
+              --anchor any accepts x when the element keeps its left, right, centre or proportional
+              position on the screen or inside its smallest containing reference element.
   screenshot  Save what is on screen: uitq screenshot -o screen.jpg [--scale 2] [--quality 0.8] [--png]
   fps         FPS from hardware vsync timestamps:
                 uitq fps show | hide         on-screen counter (numbers only)
@@ -51,8 +58,9 @@ Options
   -p, --port <n>       Port for apps, web UI and API (default 8347)
       --host <addr>    serve: address to bind (default 127.0.0.1, use 0.0.0.0 for devices on your network)
       --open           serve: open the web UI in a browser
-  -d, --device <sel>   App to query: id or id prefix (ios-3fa9c1), bundle id, app name, label or
-                       platform. Repeat it (or use commas) to narrow: -d finance-sample -d ios.
+  -d, --device <sel>   App to query: id or id prefix (ios-3fa9c1), bundle id, app name, label,
+                       platform or device name. Repeat it (or use commas) to narrow:
+                       -d finance-sample -d ios -d "iPhone 17e".
                        Optional when exactly one app is connected
       --all            Include hidden and off-screen nodes
       --testID <id>    Only nodes with this testID
@@ -113,6 +121,8 @@ async function main() {
       check: { type: 'string', default: 'xywh' },
       verbose: { type: 'boolean', default: false },
       ignore: { type: 'string', multiple: true },
+      'ignore-within': { type: 'string', multiple: true },
+      allow: { type: 'string', multiple: true },
       anchor: { type: 'string', default: 'left' },
       'ref-width': { type: 'string' },
       help: { type: 'boolean', short: 'h', default: false },
@@ -246,9 +256,11 @@ async function main() {
       if (!/^\d*\.?\d+$/.test(o['ref-width'])) throw new Error('--ref-width must be a number');
       refScreen = { w: Number(o['ref-width']), h: refScreen ? refScreen.h : 0 };
     }
-    const ignore = (o.ignore || []).flatMap((s) => s.split(',')).map((s) => s.trim()).filter(Boolean);
+    const list = (v) => (v || []).flatMap((s) => s.split(',')).map((s) => s.trim()).filter(Boolean);
+    const ignore = list(o.ignore);
+    const ignoreWithin = list(o['ignore-within']);
     const report = compare(reference, appFrames(res.result), {
-      tolerance: Number(o.tolerance), align: o.align, check: o.check, ignore, anchor: o.anchor, refScreen, appScreen: res.result && res.result.screen,
+      tolerance: Number(o.tolerance), align: o.align, check: o.check, ignore, ignoreWithin, anchor: o.anchor, parents: referenceParents(data), refScreen, appScreen: res.result && res.result.screen,
     });
     if (o.json) console.log(JSON.stringify({ device: res.device, ...report }, null, 2));
     else console.log(format.compare(res, report, { all: o.verbose }));
@@ -268,9 +280,36 @@ async function main() {
   if (Object.keys(match).length) params.match = match;
 
   const res = await query({ port, device, cmd, params, waitMs: Number(o.wait) * 1000 });
-  if (o.json) return console.log(JSON.stringify(res, null, 2));
+  let allowed = 0;
+  if (o.allow && (cmd === 'fits' || cmd === 'squeezed') && res.result && Array.isArray(res.result.nodes)) {
+    ({ kept: res.result.nodes, allowed } = allowNodes(res.result.nodes, o.allow));
+    if (cmd === 'squeezed' && res.result.nodes.length) process.exitCode = 1;
+  }
+  if (o.json) return console.log(JSON.stringify(allowed ? { ...res, allowed } : res, null, 2));
   if (res.ok === false) throw new Error(res.error || 'The app returned an error');
   console.log(cmd === 'testids' ? format.testids(res, { plain: o.plain }) : format[cmd](res));
+  if (allowed) console.log(format.c.dim(`${allowed} allowed by --allow`));
+  if (params.match && cmd !== 'ping') {
+    const list = res.result && (res.result.joined || res.result.nodes || res.result.testIDs || res.result.react);
+    if (Array.isArray(list) && !list.length && !allowed) console.log(format.c.yellow(await emptyHint({ port, device: res.device, cmd, params })));
+  }
+}
+
+/** Why a filtered query came back empty: an unsupported pattern, or matches that are off screen. */
+async function emptyHint({ port, device, cmd, params }) {
+  const t = params.match.testID;
+  if (typeof t === 'string' && /[?[\]{}]/.test(t)) return `No matches. --testID supports only * as a wildcard, not ? [ ] { }.`;
+  if (params.visibleOnly === false) return 'No matches, including hidden and off-screen nodes.';
+  try {
+    const all = await query({ port, device, cmd: 'measure', params: { ...params, visibleOnly: false }, waitMs: 5000 });
+    const found = (all.result && all.result.joined) || [];
+    if (found.length) {
+      const by = {};
+      for (const j of found) by[j.status] = (by[j.status] || 0) + 1;
+      return `No visible matches; ${Object.entries(by).map(([s, n]) => `${n} ${s}`).join(', ')}. Add --all to include them.`;
+    }
+  } catch {}
+  return 'No matches, including hidden and off-screen nodes.';
 }
 
 function wholeNumber(v, flag) {

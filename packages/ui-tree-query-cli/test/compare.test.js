@@ -74,3 +74,55 @@ test('ignore globs and anchor "any" for wider screens', () => {
   assert.equal(referenceScreen({ screen: { w: -1, h: 2 } }), null);
   assert.ok(glob('txn-*').test('txn-10') && !glob('txn-*').test('xtxn-1') && glob('a.b').test('a.b') && !glob('a.b').test('axb'));
 });
+
+test('anchor "any" inside containers, --ignore-within, and --allow', () => {
+  const { containerOf, allowNodes } = require('../src/compare');
+  const ref = parseReference({ ids: {
+    screen: [0, 0, 390, 844],
+    card: [20, 100, 300, 188], expiry: [236.3, 245, 63.7, 32],
+    tile: [20, 333, 108.7, 92], toggle: [76.7, 349, 40, 24],
+    tabs: [0, 761, 390, 83], 'tab-1': [97.5, 762, 97.5, 48],
+    drift: [40, 400, 50, 20],
+  } });
+  const app = appFrames({ joined: [
+    ['screen', 0, 0, 426.7, 952], ['card', 20, 100, 300, 188], ['expiry', 242.3, 245, 57.7, 32],
+    ['tile', 20, 333, 121, 92], ['toggle', 89, 349, 40, 24], ['tabs', 0, 879, 426.7, 73], ['tab-1', 106.7, 880, 106.7, 48],
+    ['drift', 45, 400, 50, 20],
+  ].map(([testID, x, y, w, h]) => ({ testID, native: { screenFrame: { x, y, w, h } } })) });
+  assert.equal(containerOf(ref, 'expiry').id, 'card');
+  assert.equal(containerOf(ref, 'tab-1').id, 'tabs');
+  const opts = { refScreen: { w: 390, h: 844 }, appScreen: { w: 426.7, h: 952 }, check: 'x', anchor: 'any' };
+  const off = (r) => r.rows.filter((x) => x.status === 'off').map((x) => x.id);
+  assert.deepEqual(off(compare(ref, app, opts)), ['drift'], 'right-in-card, right-in-tile and proportional tabs pass; a real shift does not');
+  const within = compare(ref, app, { ...opts, check: 'xywh', ignoreWithin: ['tabs'] });
+  assert.equal(within.ignored, 2);
+  assert.ok(!within.rows.some((r) => r.id === 'tab-1'));
+
+  const nodes = [{ testID: 'limit-track', verdict: 'overflowing' }, { testID: 'card-0-holder', verdict: 'truncated' }, { text: 'Blue Bottle Coffee', verdict: 'truncated' }, { testID: 'x', verdict: 'squeezed' }];
+  const res = allowNodes(nodes, ['limit-track=overflowing', 'card-*', 'Blue Bottle*=truncated']);
+  assert.equal(res.allowed, 3);
+  assert.deepEqual(res.kept.map((n) => n.testID), ['x']);
+  assert.equal(allowNodes(nodes, ['limit-track=truncated']).allowed, 0, 'a verdict narrows the allowance');
+  assert.deepEqual(allowNodes('nope', ['*']), { kept: [], allowed: 0 });
+});
+
+test('parent links beat geometry for --ignore-within and containers', () => {
+  const { referenceParents, containerOf } = require('../src/compare');
+  // scroll content (row) overlaps the tab bar in the reference, but is not inside it.
+  const data = { ids: { tabs: [0, 761, 390, 83], tab: [0, 762, 97.5, 48], row: [20, 770, 350, 40], track: [36, 549, 318, 8], tick: [289.4, 546, 2, 14], card: [20, 483, 350, 158] },
+    parents: { tab: 'tabs', tick: 'track', track: 'card', bogus: 7 } };
+  const ref = parseReference(data);
+  const parents = referenceParents(data);
+  assert.equal(parents.size, 3);
+  const frames = appFrames({ joined: [['tabs', 0, 879, 426.7, 73], ['tab', 0, 880, 106.7, 48], ['row', 20, 770, 386.7, 40], ['track', 36, 554, 354.7, 8], ['tick', 318.7, 551, 2, 14], ['card', 20, 488, 386.7, 158]]
+    .map(([testID, x, y, w, h]) => ({ testID, native: { screenFrame: { x, y, w, h } } })) });
+  const geometric = compare(ref, frames, { ignoreWithin: ['tabs'] });
+  assert.ok(!geometric.rows.some((r) => r.id === 'row'), 'without parents, overlap is mistaken for nesting');
+  const nested = compare(ref, frames, { ignoreWithin: ['tabs'], parents });
+  assert.ok(nested.rows.some((r) => r.id === 'row') && !nested.rows.some((r) => r.id === 'tab'));
+  assert.equal(containerOf(ref, 'tick', () => true, parents).id, 'track');
+  const any = compare(ref, frames, { anchor: 'any', check: 'x', refScreen: { w: 390, h: 844 }, appScreen: { w: 426.7, h: 952 }, parents });
+  assert.equal(any.rows.find((r) => r.id === 'tick').status, 'ok', '80 % of the wider track');
+  const cyclic = referenceParents({ parents: { a: 'b', b: 'a' } });
+  assert.equal(containerOf(parseReference({ a: [0, 0, 1, 1], b: [0, 0, 2, 2] }), 'a', () => false, cyclic), null);
+});

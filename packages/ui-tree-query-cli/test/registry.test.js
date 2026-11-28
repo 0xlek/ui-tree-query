@@ -83,6 +83,11 @@ test('several selector terms must all match', () => {
   assert.equal(r.resolve('Other').bundleId, 'com.example.other');
   assert.throws(() => r.resolve('finance,Other'), (e) => e.status === 404);
   assert.throws(() => r.resolve(','), (e) => e.status === 400);
+  const seventeen = r.connect(hello({ deviceId: 'D17', label: 'finance', deviceName: 'iPhone 17e' }), socket()).record;
+  assert.throws(() => r.resolve('finance,ios'), (e) => e.status === 409);
+  assert.equal(r.resolve('finance,ios,iphone 17E').id, seventeen.id, 'device names match without case');
+  assert.throws(() => r.resolve('finance,iPhone 99'), (e) => e.status === 404 && !/zsh/.test(e.message));
+  assert.throws(() => r.resolve('finance -d ios'), (e) => /zsh/.test(e.message));
 });
 
 test('forget and prune only remove disconnected devices', () => {

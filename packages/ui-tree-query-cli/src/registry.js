@@ -131,7 +131,8 @@ class Registry {
   }
 
   /**
-   * Finds one device by id, id prefix, bundle id, app name, label, platform or "platform:bundleId".
+   * Finds one device by id, id prefix, bundle id, app name, label, platform, "platform:bundleId",
+   * device name ("iPhone 17e") or model.
    * Several comma-separated terms must all match ("finance-sample,ios").
    * Without a selector, picks the only connected device. Throws with a useful message otherwise.
    */
@@ -146,7 +147,9 @@ class Registry {
     const s = String(selector);
     const terms = s.split(',').map((t) => t.trim()).filter(Boolean);
     if (!terms.length) throw httpError(400, 'Empty device selector');
-    const hit = (r, t) => r.id.startsWith(t) || r.bundleId === t || r.appName === t || r.label === t || r.platform === t || `${r.platform}:${r.bundleId}` === t;
+    const lower = (v) => (typeof v === 'string' ? v.toLowerCase() : '');
+    const hit = (r, t) => r.id.startsWith(t) || r.bundleId === t || r.appName === t || r.label === t || r.platform === t ||
+      `${r.platform}:${r.bundleId}` === t || lower(r.deviceName) === lower(t) || lower(r.model) === lower(t);
     const exact = terms.length === 1 ? this.records.get(terms[0]) : undefined;
     const matches = exact ? [exact] : all.filter((r) => terms.every((t) => hit(r, t)));
     const live = matches.filter((r) => r.state === 'connected');
@@ -156,7 +159,8 @@ class Registry {
       const r = matches[0];
       throw httpError(409, `${r.id} (${r.appName || r.bundleId}) is disconnected, last seen ${r.lastSeenAt}`);
     }
-    const hint = /\s/.test(s) ? ` It contains spaces: was "${s}" meant to be several options? (zsh does not split "$VAR" into words.)` : '';
+    // Only flag-looking text gets the zsh hint; device names such as "iPhone 17e" contain spaces too.
+    const hint = /(^|\s)-{1,2}[a-z]/i.test(s) ? ` "${s}" looks like several options in one argument (zsh does not split "$VAR" into words).` : '';
     throw httpError(404, `No device matches all of: ${terms.map((t) => `"${t}"`).join(', ')}.${hint} Run: uitq devices`);
   }
 
