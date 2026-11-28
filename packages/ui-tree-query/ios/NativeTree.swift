@@ -1,0 +1,170 @@
+import UIKit
+
+enum NativeTree {
+  private static let attributedTextSelector = NSSelectorFromString("attributedText")
+  private static let drawingFrameKey = "drawingFrame"
+  private static let unbounded = CGFloat.greatestFiniteMagnitude
+  /// Native nesting beyond this is cut off. Each level adds two JSON levels, and JSONSerialization
+  /// refuses documents nested deeper than 512, which would otherwise drop the whole snapshot.
+  static let maxDepth = 240
+
+  static func snapshot(visibleOnly: Bool) -> [String: Any] {
+    var windows: [(UIWindow, CGPoint)] = []
+    var screen: UIScreen?
+    for scene in UIApplication.shared.connectedScenes {
+      guard let ws = scene as? UIWindowScene else { continue }
+      if screen == nil || ws.activationState == .foregroundActive { screen = ws.screen }
+      for w in ws.windows where w.accessibilityIdentifier != FpsMeter.overlayIdentifier {
+        windows.append((w, w.convert(CGPoint.zero, to: ws.screen.coordinateSpace)))
+      }
+    }
+    return snapshot(windows: windows, screenSize: screen.map { ($0.bounds.size, $0.scale) }, visibleOnly: visibleOnly)
+  }
+
+  /// Snapshot of the given windows, each with its origin in screen coordinates.
+  static func snapshot(windows: [(UIWindow, CGPoint)], screenSize: (CGSize, CGFloat)?, visibleOnly: Bool) -> [String: Any] {
+    var nodes: [[String: Any]] = []
+    for (w, origin) in windows where !(visibleOnly && (w.isHidden || w.alpha < 0.01)) {
+      if var node = walk(w, clip: w.bounds, window: w, origin: finite(origin), scroll: .zero, visibleOnly: visibleOnly) {
+        node["windowLevel"] = finite(w.windowLevel.rawValue)
+        node["isKey"] = w.isKeyWindow
+        nodes.append(node)
+      }
+    }
+    var result: [String: Any] = ["windows": nodes]
+    if let (size, scale) = screenSize {
+      result["screen"] = ["w": finite(size.width), "h": finite(size.height), "scale": finite(scale)]
+    }
+    return result
+  }
+
+  // JSON cannot carry NaN or infinity; a broken transform must not lose the whole snapshot.
+  static func finite(_ v: CGFloat) -> CGFloat { v.isFinite ? v : 0 }
+  static func finite(_ p: CGPoint) -> CGPoint { CGPoint(x: finite(p.x), y: finite(p.y)) }
+
+  private static func rect(_ r: CGRect) -> [String: Any] {
+    if r.isNull || r.isInfinite { return ["x": 0, "y": 0, "w": 0, "h": 0] }
+    return ["x": finite(r.origin.x), "y": finite(r.origin.y), "w": finite(r.size.width), "h": finite(r.size.height)]
+  }
+
+  private static func size(_ s: CGSize) -> [String: Any] {
+    ["w": finite(ceil(s.width * 10) / 10), "h": finite(ceil(s.height * 10) / 10)]
+  }
+
+  private static func walk(_ v: UIView, clip: CGRect, window: UIWindow, origin: CGPoint, scroll: CGPoint, visibleOnly: Bool, depth: Int = 0) -> [String: Any]? {
+    let hidden = v.isHidden || !(v.alpha >= 0.01)
+    if visibleOnly && hidden { return nil }
+
+    let converted = v.convert(v.bounds, to: window)
+    let frame = converted.origin.x.isFinite && converted.origin.y.isFinite && converted.width.isFinite && converted.height.isFinite ? converted : .zero
+    let visible = hidden ? CGRect.null : frame.intersection(clip)
+    let hasVisible = !visible.isNull && visible.width > 0 && visible.height > 0
+    let childClip = hidden ? .null : (v.clipsToBounds ? (hasVisible ? visible : .null) : clip)
+
+    let own = finite(v.bounds.origin)
+    let childScroll = finite(CGPoint(x: scroll.x + own.x, y: scroll.y + own.y))
+    var children: [[String: Any]] = []
+    if !(visibleOnly && childClip.isNull) && depth < maxDepth {
+      for sub in v.subviews {
+        if let c = walk(sub, clip: childClip, window: window, origin: origin, scroll: childScroll, visibleOnly: visibleOnly, depth: depth + 1) {
+          children.append(c)
+        }
+      }
+    }
+    if visibleOnly && !hasVisible && children.isEmpty { return nil }
+
+    var node: [String: Any] = [
+      "cls": String(describing: type(of: v)),
+      "frame": rect(frame),
+      "screenFrame": rect(frame.offsetBy(dx: origin.x, dy: origin.y)),
+      "hidden": v.isHidden,
+      "alpha": finite(v.alpha),
+      "clips": v.clipsToBounds,
+      "children": children,
+    ]
+    if v.tag > 0 { node["tag"] = v.tag }
+    if depth >= maxDepth && !v.subviews.isEmpty { node["childrenOmitted"] = v.subviews.count }
+    if hasVisible {
+      node["visibleRect"] = rect(visible)
+      node["screenVisibleRect"] = rect(visible.offsetBy(dx: origin.x, dy: origin.y))
+    }
+    if let s = v as? UIScrollView {
+      node["scroll"] = true
+      node["contentSize"] = ["w": finite(s.contentSize.width), "h": finite(s.contentSize.height)]
+    }
+    if scroll != .zero { node["scrollOffset"] = ["x": scroll.x, "y": scroll.y] }
+    if own != .zero { node["contentOffset"] = ["x": own.x, "y": own.y] }
+    if let id = v.accessibilityIdentifier, !id.isEmpty { node["testID"] = id }
+    if let label = v.accessibilityLabel, !label.isEmpty { node["label"] = label }
+    if let bg = v.backgroundColor { node["backgroundColor"] = hex(bg) }
+    if v.layer.cornerRadius > 0 { node["cornerRadius"] = finite(v.layer.cornerRadius) }
+    if v.layer.borderWidth > 0 { node["borderWidth"] = finite(v.layer.borderWidth) }
+    if !CATransform3DIsIdentity(v.layer.transform) { node["transformed"] = true }
+    if let text = textMetrics(v, window: window) { node["textMetrics"] = text }
+    return node
+  }
+
+  /// RN draws paragraph text into an RCTParagraphTextView subview whose `drawingFrame` is the
+  /// content frame after padding and RN's own frame adjustments.
+  private static func textContentFrame(_ v: UIView) -> CGRect {
+    let selector = NSSelectorFromString(drawingFrameKey)
+    for sub in v.subviews where sub.responds(to: selector) {
+      if let value = sub.value(forKey: drawingFrameKey) as? NSValue {
+        return sub.convert(value.cgRectValue, to: v)
+      }
+    }
+    return v.bounds
+  }
+
+  private static func textMetrics(_ v: UIView, window: UIWindow) -> [String: Any]? {
+    guard v.responds(to: attributedTextSelector),
+          let original = v.perform(attributedTextSelector)?.takeUnretainedValue() as? NSAttributedString,
+          original.length > 0 else { return nil }
+    let text = wrapping(original)
+    let measured = textContentFrame(v)
+    let content = measured.width.isFinite && measured.height.isFinite && measured.width >= 0 && measured.height >= 0 ? measured : v.bounds
+    let padW = max(0, v.bounds.width - content.width)
+    let padH = max(0, v.bounds.height - content.height)
+    let options: NSStringDrawingOptions = [.usesLineFragmentOrigin, .usesFontLeading]
+    let natural = text.boundingRect(with: CGSize(width: unbounded, height: unbounded), options: options, context: nil).size
+    let wrapped = text.boundingRect(with: CGSize(width: content.width, height: unbounded), options: options, context: nil).size
+    let lineHeight = text.boundingRect(with: CGSize(width: unbounded, height: unbounded), options: [], context: nil).height
+    let lines = lineHeight > 0 ? max(count(wrapped.height / lineHeight, .toNearestOrAwayFromZero), 1) : 1
+    let fitting = lineHeight > 0 ? max(count((content.height + 1) / lineHeight, .down), 1) : lines
+    return [
+      "text": text.string,
+      "natural": size(CGSize(width: natural.width + padW, height: natural.height + padH)),
+      "wrapped": size(CGSize(width: wrapped.width + padW, height: wrapped.height + padH)),
+      "textFrame": rect(v.convert(content, to: window)),
+      "lines": lines,
+      "renderedLines": min(lines, fitting),
+      "truncated": wrapped.height > content.height + 1,
+    ]
+  }
+
+  /// Truncating line-break modes make boundingRect report a single line; measure the full text instead.
+  private static func wrapping(_ text: NSAttributedString) -> NSAttributedString {
+    let copy = NSMutableAttributedString(attributedString: text)
+    copy.enumerateAttribute(.paragraphStyle, in: NSRange(location: 0, length: copy.length)) { value, range, _ in
+      guard let style = value as? NSParagraphStyle, style.lineBreakMode != .byWordWrapping && style.lineBreakMode != .byCharWrapping else { return }
+      let mutable = (style.mutableCopy() as? NSMutableParagraphStyle) ?? NSMutableParagraphStyle()
+      mutable.lineBreakMode = .byWordWrapping
+      copy.addAttribute(.paragraphStyle, value: mutable, range: range)
+    }
+    return copy
+  }
+
+  /// Int(_:) traps on NaN, infinity and out-of-range values; layout math can produce all three.
+  static func count(_ v: CGFloat, _ rule: FloatingPointRoundingRule) -> Int {
+    guard v.isFinite else { return 0 }
+    return Int(min(max(v.rounded(rule), 0), 1_000_000))
+  }
+
+  private static func hex(_ c: UIColor) -> String {
+    var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+    c.getRed(&r, green: &g, blue: &b, alpha: &a)
+    // Extended-range colors can fall outside 0...1; clamp before converting to bytes.
+    let byte = { (v: CGFloat) in v.isFinite ? Int(min(max(v, 0), 1) * 255) : 0 }
+    return String(format: "#%02X%02X%02X%02X", byte(r), byte(g), byte(b), byte(a))
+  }
+}

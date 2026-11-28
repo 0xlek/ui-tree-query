@@ -1,0 +1,47 @@
+{
+  "name": "@0xlek/ui-tree-query",
+  "version": "0.1.0",
+  "description": "Expo native module that answers UI tree, layout and fit queries from a ui-tree-query server",
+  "keywords": [
+    "react-native",
+    "expo",
+    "layout",
+    "inspector",
+    "ui-tree-query"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/0xlek/ui-tree-query.git",
+    "directory": "packages/ui-tree-query"
+  },
+  "bugs": {
+    "url": "https://github.com/0xlek/ui-tree-query/issues"
+  },
+  "author": "0xlek <s.gamidinov@gmail.com> (https://github.com/0xlek)",
+  "license": "MIT",
+  "homepage": "https://github.com/0xlek/ui-tree-query#readme",
+  "dependencies": {},
+  "peerDependencies": {
+    "expo": "*",
+    "react": "*",
+    "react-native": "*"
+  },
+  "files": [
+    "android/build.gradle",
+    "android/CMakeLists.txt",
+    "android/src",
+    "ios",
+    "cpp",
+    "js",
+    "UiTreeQuery.podspec",
+    "app.plugin.js",
+    "expo-module.config.json"
+  ],
+  "scripts": {
+    "test": "node --test test/js/ && test/cpp/run.sh",
+    "fuzz": "FUZZ=1 node --test test/js/ && test/cpp/run.sh fuzz"
+  },
+  "publishConfig": {
+    "registry": "https://npm.pkg.github.com"
+  }
+}

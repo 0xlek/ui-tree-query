@@ -1,0 +1,226 @@
+package expo.modules.uitreequery
+
+import android.app.Activity
+import android.app.Application
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
+import expo.modules.kotlin.AppContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import org.json.JSONObject
+import java.lang.ref.WeakReference
+import java.util.UUID
+import java.util.concurrent.TimeUnit
+
+object UiTreeQueryClient {
+  private const val META_URL = "expo.modules.uitreequery.URL"
+  private const val META_LABEL = "expo.modules.uitreequery.LABEL"
+  private const val DEFAULT_URL = "ws://10.0.2.2:8347"
+  private const val JS_TIMEOUT_MS = 3000L
+
+  private val main = Handler(Looper.getMainLooper())
+  private val http by lazy { OkHttpClient.Builder().readTimeout(0, TimeUnit.MILLISECONDS).build() }
+  private var app: Application? = null
+  private var ws: WebSocket? = null
+  private var activity = WeakReference<Activity>(null)
+  private var appContext = WeakReference<AppContext>(null)
+  private var walkerSource: String? = null
+  private val sessionId = UUID.randomUUID().toString()
+
+  fun attach(ctx: AppContext) { appContext = WeakReference(ctx) }
+
+  fun detach(ctx: AppContext) { if (appContext.get() === ctx) appContext = WeakReference(null) }
+
+  fun start(application: Application) {
+    if (app != null) return
+    app = application
+    application.registerActivityLifecycleCallbacks(object : Application.ActivityLifecycleCallbacks {
+      override fun onActivityResumed(a: Activity) { activity = WeakReference(a) }
+      override fun onActivityCreated(a: Activity, b: Bundle?) {}
+      override fun onActivityStarted(a: Activity) {}
+      override fun onActivityPaused(a: Activity) {}
+      override fun onActivityStopped(a: Activity) {}
+      override fun onActivitySaveInstanceState(a: Activity, b: Bundle) {}
+      override fun onActivityDestroyed(a: Activity) {}
+    })
+    walkerSource = try {
+      application.assets.open("ui-tree-query-walker.js").bufferedReader().use { it.readText() }
+    } catch (_: Throwable) { null }
+    FpsMeter.activityProvider = { currentActivity() }
+    connect()
+  }
+
+  private fun metaData(key: String, a: Application? = app): String? {
+    a ?: return null
+    return try {
+      val info = if (Build.VERSION.SDK_INT >= 33) {
+        a.packageManager.getApplicationInfo(a.packageName, PackageManager.ApplicationInfoFlags.of(PackageManager.GET_META_DATA.toLong()))
+      } else {
+        @Suppress("DEPRECATION")
+        a.packageManager.getApplicationInfo(a.packageName, PackageManager.GET_META_DATA)
+      }
+      info.metaData?.getString(key)
+    } catch (_: Throwable) {
+      null
+    }
+  }
+
+  private fun url(): String = metaData(META_URL) ?: DEFAULT_URL
+
+  /** Everything the server needs to register this app install on this device uniquely and describe it. */
+  fun helloMessage(a: Application? = app): JSONObject {
+    val hello = JSONObject()
+      .put("type", "hello")
+      .put("protocol", 2)
+      .put("platform", "android")
+      .put("os", "Android ${Build.VERSION.RELEASE}")
+      .put("model", "${Build.MANUFACTURER} ${Build.MODEL}")
+      .put("emulator", isEmulator())
+      .put("sessionId", sessionId)
+      .put("units", "dp")
+    if (a == null) return hello
+    val pm = a.packageManager
+    val pkg = try {
+      if (Build.VERSION.SDK_INT >= 33) pm.getPackageInfo(a.packageName, PackageManager.PackageInfoFlags.of(0))
+      else @Suppress("DEPRECATION") pm.getPackageInfo(a.packageName, 0)
+    } catch (_: Throwable) {
+      null
+    }
+    val versionCode = when {
+      pkg == null -> ""
+      Build.VERSION.SDK_INT >= 28 -> pkg.longVersionCode.toString()
+      else -> @Suppress("DEPRECATION") pkg.versionCode.toString()
+    }
+    hello
+      .put("bundleId", a.packageName)
+      .put("appName", a.applicationInfo.loadLabel(pm).toString())
+      .put("appVersion", pkg?.versionName ?: "")
+      .put("buildNumber", versionCode)
+      .put("deviceId", Settings.Secure.getString(a.contentResolver, Settings.Secure.ANDROID_ID) ?: "")
+      .put("deviceName", Settings.Global.getString(a.contentResolver, Settings.Global.DEVICE_NAME) ?: "${Build.MANUFACTURER} ${Build.MODEL}")
+    metaData(META_LABEL, a)?.takeIf { it.isNotEmpty() }?.let { hello.put("label", it) }
+    return hello
+  }
+
+  private fun isEmulator(): Boolean =
+    Build.FINGERPRINT.startsWith("generic") || Build.FINGERPRINT.contains("emulator") ||
+      Build.HARDWARE == "ranchu" || Build.HARDWARE == "goldfish" || Build.PRODUCT.contains("sdk")
+
+  private fun connect() {
+    val req = Request.Builder().url(url()).build()
+    ws = http.newWebSocket(req, object : WebSocketListener() {
+      override fun onOpen(webSocket: WebSocket, response: Response) {
+        webSocket.send(helloMessage().toString())
+      }
+
+      override fun onMessage(webSocket: WebSocket, text: String) {
+        main.post { handle(webSocket, text) }
+      }
+
+      override fun onClosed(webSocket: WebSocket, code: Int, reason: String) = retry(webSocket)
+
+      override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) = retry(webSocket)
+    })
+  }
+
+  private fun retry(socket: WebSocket) {
+    main.post {
+      if (ws !== socket) return@post
+      ws = null
+      main.postDelayed({ connect() }, 2000)
+    }
+  }
+
+  private fun handle(socket: WebSocket, text: String) {
+    val req = try { JSONObject(text) } catch (_: Throwable) { return }
+    val id = JSONObject.wrap(req.opt("id"))?.let { if (it is String) JSONObject.quote(it) else it.toString() } ?: "null"
+    val cmd = req.optString("cmd")
+    val params = req.optJSONObject("params") ?: JSONObject()
+    params.put("cmd", cmd)
+
+    when (cmd) {
+      "ping" -> socket.send("{\"type\":\"response\",\"id\":$id,\"ok\":true,\"pong\":true}")
+      "fps" -> socket.send("{\"type\":\"response\",\"id\":$id,\"ok\":true,\"platform\":\"android\",\"result\":${FpsMeter.command(params)}}")
+      "screenshot" -> Screenshot.capture(currentActivity(), Screenshot.Options(params)) { shot ->
+        socket.send("{\"type\":\"response\",\"id\":$id,\"ok\":true,\"platform\":\"android\",\"result\":{\"screenshot\":$shot}}")
+      }
+      "tree", "measure", "fits", "squeezed", "testids" -> {
+        val a = currentActivity()
+        val nativeJson = NativeTree.snapshot(a, params.optBoolean("visibleOnly", true)).toString()
+        val shotOptions = params.optJSONObject("screenshot") ?: if (params.optBoolean("screenshot", false)) JSONObject() else null
+        params.remove("screenshot")
+        val paramsJson = params.toString()
+        // Screenshot and React walk run in parallel; the reply waits for both (main thread only).
+        var body: String? = null
+        var shot: JSONObject? = null
+        var shotPending = shotOptions != null
+        val reply = {
+          val b = body
+          if (b != null && !shotPending) {
+            val result = shot?.let { withField(b, "screenshot", it.toString()) } ?: b
+            socket.send("{\"type\":\"response\",\"id\":$id,\"ok\":true,\"platform\":\"android\",\"result\":$result}")
+          }
+        }
+        if (shotOptions != null) {
+          Screenshot.capture(a, Screenshot.Options(shotOptions)) { s ->
+            shot = s
+            shotPending = false
+            reply()
+          }
+        }
+        runWalker { react, error ->
+          body = (UiTreeQueryCore.build(cmd, paramsJson, nativeJson, react, error) ?: "{}").trimEnd()
+          reply()
+        }
+      }
+      else -> socket.send("{\"type\":\"response\",\"id\":$id,\"ok\":false,\"error\":\"unknown cmd\"}")
+    }
+  }
+
+  private fun currentActivity(): Activity? = activity.get() ?: appContext.get()?.currentActivity
+
+  /** Adds `"key":value` to a serialized JSON object without re-parsing it. */
+  internal fun withField(objectJson: String, key: String, valueJson: String): String {
+    val trimmed = objectJson.trim()
+    if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return objectJson
+    val inner = trimmed.substring(1, trimmed.length - 1).trim()
+    return "{" + inner + (if (inner.isEmpty()) "" else ",") + JSONObject.quote(key) + ":" + valueJson + "}"
+  }
+
+  private fun runWalker(done: (String?, String?) -> Unit) {
+    val src = walkerSource ?: return done(null, "ui-tree-query-walker.js missing from assets")
+    val runtime = appContext.get()?.runtime ?: return done(null, "JS runtime not available")
+
+    var finished = false
+    val finish = { r: String?, e: String? ->
+      main.post {
+        if (!finished) {
+          finished = true
+          done(r, e)
+        }
+      }
+    }
+    main.postDelayed({ finish(null, "JS thread did not respond in ${JS_TIMEOUT_MS / 1000}s") }, JS_TIMEOUT_MS)
+
+    val script = "($src)()"
+    try {
+      runtime.schedule {
+        try {
+          val v = runtime.eval(script)
+          if (v.isString()) finish(v.getString(), null) else finish(null, "walker returned non-string")
+        } catch (t: Throwable) {
+          finish(null, t.message ?: t.toString())
+        }
+      }
+    } catch (t: Throwable) {
+      finish(null, t.message ?: t.toString())
+    }
+  }
+}

@@ -1,0 +1,37 @@
+require 'json'
+
+package = JSON.parse(File.read(File.join(__dir__, 'package.json')))
+
+Pod::Spec.new do |s|
+  s.name           = 'UiTreeQuery'
+  s.version        = package['version']
+  s.summary        = package['description']
+  s.description    = package['description']
+  s.license        = package['license']
+  s.author         = package['author']
+  s.homepage       = package['homepage']
+  s.platforms      = {
+    :ios => '16.4'
+  }
+  s.swift_version  = '5.9'
+  s.source         = { git: 'https://github.com/0xlek/ui-tree-query' }
+  s.static_framework = true
+
+  s.dependency 'ExpoModulesCore'
+
+  # Swift/Objective-C compatibility
+  s.pod_target_xcconfig = {
+    'DEFINES_MODULE' => 'YES',
+    'CLANG_CXX_LANGUAGE_STANDARD' => 'c++20',
+  }
+
+  s.source_files = "ios/**/*.swift", "cpp/**/*.{h,hpp,cpp}"
+  s.public_header_files = "cpp/UiTreeQueryCore.h"
+  s.resource_bundles = { 'UiTreeQuery' => ['js/ui-tree-query-walker.js'] }
+
+  s.test_spec 'Tests' do |test_spec|
+    test_spec.source_files = 'test/ios/**/*.swift'
+    # The bundle links the module's C++ core and React's C++ codegen; neither pulls in libc++ on its own.
+    test_spec.libraries = 'c++'
+  end
+end

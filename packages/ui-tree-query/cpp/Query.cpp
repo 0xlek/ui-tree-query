@@ -1,0 +1,648 @@
+#include "UiTreeQueryCore.h"
+#include "Json.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <initializer_list>
+#include <optional>
+#include <unordered_map>
+#include <unordered_set>
+
+using uitq::Json;
+
+namespace {
+
+constexpr int kRoot = 3;
+constexpr int kHost = 5;
+constexpr int kText = 6;
+constexpr double kEps = 0.5;
+constexpr int kMaxTreeDepth = 400;
+
+double num(const Json *j, double def = 0) { return j && j->isNum() ? j->n : def; }
+
+// Integers arrive as JSON doubles from untrusted producers; only whole, finite values within
+// the exactly-representable range are accepted, so the cast below can never overflow.
+std::optional<long long> asInt(const Json *j) {
+  if (!j || !j->isNum() || !std::isfinite(j->n) || std::floor(j->n) != j->n) return std::nullopt;
+  if (std::fabs(j->n) > 9007199254740992.0) return std::nullopt;
+  return static_cast<long long>(j->n);
+}
+
+const std::string *str(const Json *j) { return j && j->isStr() ? &j->s : nullptr; }
+
+bool truthy(const Json *j) { return j && j->t == Json::T::Bool && j->b; }
+
+double round1(double v) { return std::round(v * 10) / 10; }
+
+bool isTextHost(const std::string *type) {
+  if (!type || type->find("TextInput") != std::string::npos) return false;
+  return *type == "RCTText" || *type == "RCTVirtualText" ||
+         (type->size() >= 4 && type->compare(type->size() - 4, 4, "Text") == 0);
+}
+
+struct Rect {
+  double x = 0, y = 0, w = 0, h = 0;
+
+  double right() const { return x + w; }
+  double bottom() const { return y + h; }
+  double area() const { return w * h; }
+
+  static std::optional<Rect> from(const Json *j) {
+    if (!j) return std::nullopt;
+    if (j->isObj()) return Rect{num(j->get("x")), num(j->get("y")), num(j->get("w")), num(j->get("h"))};
+    if (j->isArr() && j->a.size() == 4) return Rect{num(&j->a[0]), num(&j->a[1]), num(&j->a[2]), num(&j->a[3])};
+    return std::nullopt;
+  }
+
+  Rect offset(double dx, double dy) const { return {x + dx, y + dy, w, h}; }
+
+  Rect unite(const Rect &o) const {
+    double l = std::min(x, o.x), t = std::min(y, o.y);
+    return {l, t, std::max(right(), o.right()) - l, std::max(bottom(), o.bottom()) - t};
+  }
+
+  Json json() const {
+    Json j = Json::object();
+    j.set("x", Json::number(round1(x)));
+    j.set("y", Json::number(round1(y)));
+    j.set("w", Json::number(round1(w)));
+    j.set("h", Json::number(round1(h)));
+    return j;
+  }
+};
+
+Json size(double w, double h) {
+  Json j = Json::object();
+  j.set("w", Json::number(round1(w)));
+  j.set("h", Json::number(round1(h)));
+  return j;
+}
+
+void flattenStyle(const Json *s, Json &out) {
+  if (!s) return;
+  if (s->isArr()) {
+    for (auto &x : s->a) flattenStyle(&x, out);
+  } else if (s->isObj()) {
+    for (auto &kv : s->o) out.set(kv.first, kv.second);
+  }
+}
+
+bool isHidden(const Json &n) { return truthy(n.get("hidden")) || num(n.get("alpha"), 1) < 0.01; }
+
+struct NativeIndex {
+  std::unordered_map<long long, const Json *> byTag;
+  std::vector<const Json *> withTestID;  // native views carrying a test id, in tree order
+
+  void index(const Json &node) {
+    if (auto t = asInt(node.get("tag"))) byTag[*t] = &node;
+    if (auto id = str(node.get("testID")); id && !id->empty()) withTestID.push_back(&node);
+    if (auto kids = node.get("children"); kids && kids->isArr()) {
+      for (auto &c : kids->a) index(c);
+    }
+  }
+};
+
+std::string statusOf(const Json *n, bool hasTag) {
+  if (!n) return hasTag ? "flattened" : "not-mounted";
+  if (isHidden(*n)) return "hidden";
+  auto vis = Rect::from(n->get("visibleRect"));
+  if (!vis) return "offscreen";
+  auto frame = Rect::from(n->get("frame"));
+  return frame && vis->area() + kEps < frame->area() ? "clipped" : "visible";
+}
+
+// Test ids match exactly and case-sensitively; `*` matches any run of characters (e.g. "row-*").
+bool globMatch(const std::string &pattern, const std::string &s) {
+  size_t p = 0, i = 0, star = std::string::npos, mark = 0;
+  while (i < s.size()) {
+    if (p < pattern.size() && pattern[p] == '*') {
+      star = p++;
+      mark = i;
+    } else if (p < pattern.size() && pattern[p] == s[i]) {
+      p++;
+      i++;
+    } else if (star != std::string::npos) {
+      p = star + 1;
+      i = ++mark;
+    } else {
+      return false;
+    }
+  }
+  while (p < pattern.size() && pattern[p] == '*') p++;
+  return p == pattern.size();
+}
+
+bool matches(const Json &rn, const Json *m) {
+  if (!m || !m->isObj()) return true;
+  if (auto t = m->get("tag"); t && t->isNum() && num(rn.get("tag"), -1) != t->n) return false;
+  if (auto want = str(m->get("testID"))) {
+    auto have = str(rn.get("testID"));
+    if (!have || !globMatch(*want, *have)) return false;
+  }
+  if (auto want = str(m->get("type"))) {
+    auto have = str(rn.get("type"));
+    if (!have || *have != *want) return false;
+  }
+  if (auto want = str(m->get("owner"))) {
+    bool found = false;
+    if (auto owners = rn.get("owners"); owners && owners->isArr()) {
+      for (auto &o : owners->a) found = found || (o.isStr() && o.s == *want);
+    }
+    if (!found) return false;
+  }
+  if (auto want = str(m->get("text"))) {
+    auto have = str(rn.get("text"));
+    if (!have || have->find(*want) == std::string::npos) return false;
+  }
+  return true;
+}
+
+// Ordered from most to least severe; the verdict is the most severe issue found.
+const char *const kSeverity[] = {"truncated", "squeezed", "exceeds-screen", "clipping-content", "overflowing", "wraps"};
+
+int severity(const std::string &kind) {
+  int i = 0;
+  for (const char *k : kSeverity) {
+    if (kind == k) return i;
+    i++;
+  }
+  return 99;
+}
+
+Json issue(const char *kind, std::initializer_list<std::pair<const char *, Json>> fields) {
+  Json j = Json::object();
+  j.set("kind", Json::string(kind));
+  for (auto &f : fields) j.set(f.first, f.second);
+  return j;
+}
+
+Json analyzeFit(const Json *nv, const Json &style, const Json &props, const std::optional<Rect> &reactBox, const std::optional<Rect> &frame,
+                bool clips, bool scroll, const std::optional<Rect> &painted, const std::optional<Rect> &screen) {
+  Json issues = Json::array();
+  Json fit = Json::object();
+  std::optional<Rect> assigned = reactBox ? reactBox : frame;
+  if (assigned) fit.set("assigned", size(assigned->w, assigned->h));
+
+  if (assigned) {
+    for (auto axis : {std::pair<const char *, double>{"width", assigned->w}, {"height", assigned->h}}) {
+      auto declared = style.get(axis.first);
+      if (declared && declared->isNum() && axis.second + kEps < declared->n) {
+        issues.push(issue("squeezed", {{"axis", Json::string(axis.first)},
+                                       {"declared", Json::number(declared->n)},
+                                       {"assigned", Json::number(round1(axis.second))}}));
+      }
+    }
+  }
+
+  if (frame && painted && !scroll) {
+    const Rect &c = *painted;
+    double l = std::max(0.0, frame->x - c.x), t = std::max(0.0, frame->y - c.y);
+    double r = std::max(0.0, c.right() - frame->right()), b = std::max(0.0, c.bottom() - frame->bottom());
+    if (l > kEps || t > kEps || r > kEps || b > kEps) {
+      Json by = Json::object();
+      by.set("left", Json::number(round1(l)));
+      by.set("top", Json::number(round1(t)));
+      by.set("right", Json::number(round1(r)));
+      by.set("bottom", Json::number(round1(b)));
+      issues.push(issue(clips ? "clipping-content" : "overflowing", {{"by", std::move(by)}}));
+    }
+  }
+
+  if (nv && frame) {
+    if (auto tm = nv->get("textMetrics"); tm && tm->isObj()) {
+      auto natural = Rect::from(tm->get("natural"));
+      auto wrapped = Rect::from(tm->get("wrapped"));
+      if (natural) fit.set("natural", size(natural->w, natural->h));
+      if (wrapped) fit.set("wrapped", size(wrapped->w, wrapped->h));
+      for (const char *k : {"lines", "renderedLines", "textFrame"}) {
+        if (auto v = tm->get(k)) fit.set(k, *v);
+      }
+      if (truthy(tm->get("truncated"))) {
+        bool ellipsized;
+        const char *source;
+        if (auto e = tm->get("ellipsized"); e && e->t == Json::T::Bool) {
+          ellipsized = e->b;
+          source = "native-layout";
+        } else {
+          // RN iOS draws an ellipsis only when numberOfLines > 0 and ellipsizeMode is not "clip"; otherwise it clips.
+          auto mode = str(props.get("ellipsizeMode"));
+          ellipsized = num(props.get("numberOfLines")) > 0 && !(mode && *mode == "clip");
+          source = "rn-rule";
+        }
+        auto mode = str(props.get("ellipsizeMode"));
+        issues.push(issue("truncated", {{"needsHeight", Json::number(wrapped ? round1(wrapped->h) : 0)},
+                                        {"hasHeight", Json::number(round1(frame->h))},
+                                        {"ellipsized", Json::boolean(ellipsized)},
+                                        {"ellipsizeMode", ellipsized ? Json::string(mode ? *mode : "tail") : Json()},
+                                        {"ellipsisSource", Json::string(source)}}));
+      } else if (natural && natural->w > frame->w + kEps) {
+        issues.push(issue("wraps", {{"naturalWidth", Json::number(round1(natural->w))},
+                                    {"hasWidth", Json::number(round1(frame->w))}}));
+      }
+    }
+
+    auto sf = Rect::from(nv->get("screenFrame"));
+    if (sf && screen && !isHidden(*nv) && sf->area() > 0) {
+      bool outside = sf->x < screen->x - kEps || sf->y < screen->y - kEps || sf->right() > screen->right() + kEps ||
+                     sf->bottom() > screen->bottom() + kEps;
+      bool fullyOff = sf->right() <= screen->x || sf->x >= screen->right() || sf->bottom() <= screen->y ||
+                      sf->y >= screen->bottom();
+      if (outside && !fullyOff) issues.push(issue("exceeds-screen", {{"screenFrame", sf->json()}}));
+    }
+  }
+
+  std::string verdict = "fits";
+  for (auto &i : issues.a) {
+    auto k = str(i.get("kind"));
+    if (k && severity(*k) < severity(verdict)) verdict = *k;
+  }
+  fit.set("verdict", Json::string(verdict));
+  fit.set("issues", std::move(issues));
+  return fit;
+}
+
+using NativeLookup = std::function<const Json *(const Json *)>;
+
+/// Every test id on screen: React hosts (with the native view they map to) plus native views that
+/// carry a test id but have no React host. Sorted top-to-bottom, left-to-right; repeats are counted.
+Json testIDs(const std::vector<size_t> &hosts, std::unordered_map<size_t, Json> &reactNodes, const NativeIndex &idx,
+             const NativeLookup &nativeOf, bool visibleOnly, const Json *match) {
+  struct Entry {
+    Json json;
+    std::string id;
+    std::optional<Rect> frame;
+  };
+  std::vector<Entry> entries;
+  std::unordered_set<const Json *> claimed;
+  auto add = [&](Json e, const std::string &id, const std::string &status, std::optional<Rect> frame) {
+    if (visibleOnly && status != "visible" && status != "clipped") return;
+    if (!matches(e, match)) return;
+    entries.push_back({std::move(e), id, frame});
+  };
+
+  for (size_t i : hosts) {
+    const Json &rn = reactNodes[i];
+    const Json *nv = nativeOf(rn.get("tag"));
+    if (nv) claimed.insert(nv);
+    auto id = str(rn.get("testID"));
+    if (!id) continue;
+    std::string status = statusOf(nv, rn.get("tag") != nullptr);
+    Json e = Json::object();
+    e.set("testID", Json::string(*id));
+    auto source = str(rn.get("testIDSource"));
+    e.set("source", Json::string(source ? *source : "react"));
+    for (const char *k : {"type", "tag", "text", "owners"}) {
+      if (auto v = rn.get(k)) e.set(k, *v);
+    }
+    e.set("status", Json::string(status));
+    auto frame = nv ? Rect::from(nv->get("screenFrame")) : Rect::from(rn.get("screenLayout"));
+    if (frame) e.set("screenFrame", frame->json());
+    if (nv && nv->get("screenVisibleRect")) e.set("screenVisibleRect", *nv->get("screenVisibleRect"));
+    add(std::move(e), *id, status, frame);
+  }
+
+  for (const Json *nv : idx.withTestID) {
+    if (claimed.count(nv)) continue;
+    auto id = str(nv->get("testID"));
+    std::string status = statusOf(nv, true);
+    Json e = Json::object();
+    e.set("testID", Json::string(*id));
+    e.set("source", Json::string("native-only"));
+    if (auto cls = nv->get("cls")) e.set("type", *cls);
+    if (auto tag = nv->get("tag")) e.set("tag", *tag);
+    if (auto label = str(nv->get("label"))) e.set("text", Json::string(*label));
+    e.set("status", Json::string(status));
+    auto frame = Rect::from(nv->get("screenFrame"));
+    if (frame) e.set("screenFrame", frame->json());
+    if (auto v = nv->get("screenVisibleRect")) e.set("screenVisibleRect", *v);
+    add(std::move(e), *id, status, frame);
+  }
+
+  std::stable_sort(entries.begin(), entries.end(), [](const Entry &a, const Entry &b) {
+    if (a.frame.has_value() != b.frame.has_value()) return a.frame.has_value();
+    if (!a.frame) return false;
+    if (std::fabs(a.frame->y - b.frame->y) > kEps) return a.frame->y < b.frame->y;
+    return a.frame->x < b.frame->x;
+  });
+  std::unordered_map<std::string, int> counts;
+  for (auto &e : entries) counts[e.id]++;
+  Json out = Json::array();
+  for (auto &e : entries) {
+    e.json.set("count", Json::number(counts[e.id]));
+    out.push(std::move(e.json));
+  }
+  return out;
+}
+
+Json build(const std::string &cmd, const Json &params, Json native, const Json &raw, const std::string &error) {
+  Json out = Json::object();
+  auto visibleOnlyJ = params.get("visibleOnly");
+  bool visibleOnly = !(visibleOnlyJ && visibleOnlyJ->t == Json::T::Bool && !visibleOnlyJ->b);
+  bool fitCmd = cmd == "fits" || cmd == "squeezed";
+
+  if (auto e = str(raw.get("error"))) out.set("reactError", Json::string(*e));
+  if (!error.empty()) out.set("error", Json::string(error));
+
+  static const Json empty = Json::array();
+  auto nodesJ = raw.get("nodes");
+  const std::vector<Json> &fibers = nodesJ && nodesJ->isArr() ? nodesJ->a : empty.a;
+  size_t n = fibers.size();
+
+  NativeIndex idx;
+  if (auto windows = native.get("windows"); windows && windows->isArr()) {
+    for (auto &w : windows->a) idx.index(w);
+  }
+  std::optional<Rect> screen;
+  if (auto s = native.get("screen"); s && s->isObj()) screen = Rect{0, 0, num(s->get("w")), num(s->get("h"))};
+
+  auto nativeOf = [&](const Json *tag) -> const Json * {
+    auto t = asInt(tag);
+    if (!t) return nullptr;
+    auto it = idx.byTag.find(*t);
+    return it == idx.byTag.end() ? nullptr : it->second;
+  };
+
+  std::vector<long> hostParent(n, -1);
+  std::vector<size_t> rootOf(n, 0);
+  std::vector<std::vector<std::string>> owners(n);
+  std::unordered_map<long, std::string> texts;
+  std::unordered_map<long, std::vector<size_t>> hostChildren;
+  std::vector<size_t> hosts;
+
+  auto kindOf = [&](size_t i) {
+    auto k = asInt(fibers[i].get("kind"));
+    return k && *k >= 0 && *k < 1000 ? int(*k) : -1;
+  };
+
+  for (size_t i = 0; i < n; i++) {
+    auto parentJ = asInt(fibers[i].get("parent"));
+    long p = parentJ && *parentJ >= 0 && *parentJ < (long long)i ? long(*parentJ) : -1;
+    rootOf[i] = i;
+    if (p >= 0) {
+      rootOf[i] = rootOf[p];
+      if (kindOf(p) == kHost) {
+        hostParent[i] = p;
+      } else {
+        hostParent[i] = hostParent[p];
+        owners[i] = owners[p];
+        if (kindOf(p) != kRoot) {
+          if (auto name = str(fibers[p].get("type"))) owners[i].push_back(*name);
+        }
+      }
+    }
+    int kind = kindOf(i);
+    if (kind == kHost) {
+      hosts.push_back(i);
+      hostChildren[hostParent[i]].push_back(i);
+    } else if (kind == kText) {
+      if (auto t = str(fibers[i].get("text"))) {
+        for (long h = hostParent[i]; h >= 0 && isTextHost(str(fibers[h].get("type"))); h = hostParent[h]) texts[h] += *t;
+      }
+    }
+  }
+
+  // React layout is relative to its surface root view; that view's native frame places it in window and screen space.
+  struct RootPlacement {
+    double wx = 0, wy = 0, sx = 0, sy = 0;
+  };
+  std::unordered_map<size_t, RootPlacement> placement;
+  auto placementOf = [&](size_t root) -> RootPlacement {
+    if (auto it = placement.find(root); it != placement.end()) return it->second;
+    RootPlacement p;
+    if (auto nv = nativeOf(fibers[root].get("rootTag"))) {
+      auto f = Rect::from(nv->get("frame"));
+      auto s = Rect::from(nv->get("screenFrame"));
+      if (f) { p.wx = f->x; p.wy = f->y; }
+      if (s) { p.sx = s->x; p.sy = s->y; }
+    }
+    placement[root] = p;
+    return p;
+  };
+
+  std::unordered_map<size_t, Json> reactNodes;
+  for (size_t i : hosts) {
+    const Json &f = fibers[i];
+    Json node = Json::object();
+    node.set("type", f.get("type") ? *f.get("type") : Json());
+    Json ownerList = Json::array();
+    size_t from = owners[i].size() > 6 ? owners[i].size() - 6 : 0;
+    for (size_t k = from; k < owners[i].size(); k++) ownerList.push(Json::string(owners[i][k]));
+    node.set("owners", std::move(ownerList));
+    if (auto t = f.get("tag"); t && t->isNum()) node.set("tag", *t);
+
+    Json props = Json::object();
+    Json style = Json::object();
+    if (auto p = f.get("props"); p && p->isObj()) {
+      for (auto &kv : p->o) {
+        if (kv.first == "style") flattenStyle(&kv.second, style);
+        else props.set(kv.first, kv.second);
+      }
+    }
+    // React's testID wins; a native test id (accessibilityIdentifier / react_test_id) fills in when React has none.
+    if (auto s = str(props.get("testID")); s && !s->empty()) {
+      node.set("testID", Json::string(*s));
+      node.set("testIDSource", Json::string("react"));
+    } else if (auto nv = nativeOf(f.get("tag"))) {
+      if (auto ns = str(nv->get("testID")); ns && !ns->empty()) {
+        node.set("testID", Json::string(*ns));
+        node.set("testIDSource", Json::string("native"));
+      }
+    }
+    if (auto s = str(props.get("nativeID"))) node.set("nativeID", Json::string(*s));
+    node.set("style", std::move(style));
+    node.set("props", std::move(props));
+    if (auto it = texts.find((long)i); it != texts.end()) node.set("text", Json::string(it->second));
+
+    RootPlacement rp = placementOf(rootOf[i]);
+    if (auto r = Rect::from(f.get("rect"))) {
+      Rect w = r->offset(rp.wx, rp.wy);
+      node.set("layout", w.json());
+      node.set("screenLayout", r->offset(rp.sx, rp.sy).json());
+    }
+    if (auto b = Rect::from(f.get("box"))) {
+      double sx = 0, sy = 0;
+      if (auto nv = nativeOf(f.get("tag"))) {
+        auto so = Rect::from(nv->get("scrollOffset"));
+        if (so) { sx = so->x; sy = so->y; }
+      } else {
+        for (long h = hostParent[i]; h >= 0; h = hostParent[h]) {
+          if (auto anv = nativeOf(fibers[h].get("tag"))) {
+            auto so = Rect::from(anv->get("scrollOffset"));
+            auto co = Rect::from(anv->get("contentOffset"));
+            sx = (so ? so->x : 0) + (co ? co->x : 0);
+            sy = (so ? so->y : 0) + (co ? co->y : 0);
+            break;
+          }
+        }
+      }
+      node.set("box", b->offset(rp.wx - sx, rp.wy - sy).json());
+    }
+    reactNodes.emplace(i, std::move(node));
+  }
+
+  struct HostGeom {
+    std::optional<Rect> frame;
+    bool hidden = false, clips = false, scroll = false;
+    std::optional<Rect> painted;
+  };
+  std::unordered_map<size_t, HostGeom> geom;
+  for (size_t i : hosts) {
+    const Json &rn = reactNodes[i];
+    const Json *nv = nativeOf(rn.get("tag"));
+    const Json *style = rn.get("style");
+    HostGeom g;
+    g.frame = nv ? Rect::from(nv->get("frame")) : Rect::from(rn.get("layout"));
+    auto overflow = str(style->get("overflow"));
+    auto display = str(style->get("display"));
+    g.hidden = (nv && isHidden(*nv)) || (display && *display == "none") || num(style->get("opacity"), 1) < 0.01;
+    g.clips = (nv && truthy(nv->get("clips"))) || (overflow && *overflow != "visible");
+    auto type = str(rn.get("type"));
+    g.scroll = (nv && truthy(nv->get("scroll"))) || (type && type->find("ScrollView") != std::string::npos);
+    geom[i] = g;
+  }
+  for (auto it = hosts.rbegin(); it != hosts.rend(); ++it) {
+    HostGeom &g = geom[*it];
+    for (size_t c : hostChildren[(long)*it]) {
+      const HostGeom &cg = geom[c];
+      if (cg.hidden || !cg.frame) continue;
+      Rect extent = *cg.frame;
+      if (cg.painted && !cg.clips) extent = extent.unite(*cg.painted);
+      g.painted = g.painted ? g.painted->unite(extent) : extent;
+    }
+  }
+
+  Json joined = Json::array();
+  std::unordered_set<size_t> shown;
+  auto match = params.get("match");
+  for (size_t i : hosts) {
+    const Json &rn = reactNodes[i];
+    auto tagJ = rn.get("tag");
+    const Json *nv = nativeOf(tagJ);
+    std::string status = statusOf(nv, tagJ != nullptr);
+    if (status == "visible" || status == "clipped") shown.insert(i);
+    if (visibleOnly && !shown.count(i)) continue;
+    if (!matches(rn, match)) continue;
+
+    auto layout = Rect::from(rn.get("layout"));
+    auto box = Rect::from(rn.get("box"));
+    const HostGeom &g = geom[i];
+    Json fit = analyzeFit(nv, *rn.get("style"), *rn.get("props"), box ? box : layout, g.frame, g.clips, g.scroll, g.painted, screen);
+    std::string verdict = *str(fit.get("verdict"));
+    if (cmd == "squeezed" && (verdict == "fits" || verdict == "wraps")) continue;
+
+    Json j = Json::object();
+    for (const char *k : {"tag", "type", "testID", "text"}) {
+      if (auto v = rn.get(k)) j.set(k, *v);
+    }
+    j.set("status", Json::string(status));
+
+    if (fitCmd) {
+      j.set("verdict", Json::string(verdict));
+      for (auto &kv : fit.o) {
+        if (kv.first != "verdict") j.set(kv.first, kv.second);
+      }
+      if (nv && nv->get("screenFrame")) j.set("screenFrame", *nv->get("screenFrame"));
+      joined.push(std::move(j));
+      continue;
+    }
+
+    j.set("owners", *rn.get("owners"));
+    if (auto s = rn.get("style"); s && !s->o.empty()) j.set("style", *s);
+
+    Json react = Json::object();
+    for (const char *k : {"layout", "box", "screenLayout"}) {
+      if (auto v = rn.get(k)) react.set(k, *v);
+    }
+    j.set("react", std::move(react));
+
+    if (nv) {
+      Json nat = Json::object();
+      for (const char *k : {"cls", "frame", "screenFrame", "visibleRect", "screenVisibleRect", "clips", "scroll"}) {
+        if (auto v = nv->get(k)) nat.set(k, *v);
+      }
+      j.set("native", std::move(nat));
+
+      auto frame = Rect::from(nv->get("frame"));
+      if (layout && frame) {
+        Json delta = Json::object();
+        bool mismatch = false;
+        for (auto [k, d] : {std::pair<const char *, double>{"x", frame->x - layout->x},
+                            {"y", frame->y - layout->y},
+                            {"w", frame->w - layout->w},
+                            {"h", frame->h - layout->h}}) {
+          delta.set(k, Json::number(round1(d)));
+          mismatch = mismatch || std::fabs(round1(d)) > kEps;
+        }
+        j.set("delta", std::move(delta));
+        j.set("mismatch", Json::boolean(mismatch));
+      }
+    }
+    if (g.frame && g.painted) j.set("contentRect", g.frame->unite(*g.painted).json());
+    j.set("fit", std::move(fit));
+    joined.push(std::move(j));
+  }
+
+  if (cmd == "tree") {
+    // Output nesting is capped so the reply stays parseable (and the stack bounded) for pathological trees.
+    std::function<bool(size_t, Json &, int)> tree = [&](size_t i, Json &into, int depth) {
+      Json kids = Json::array();
+      auto &children = hostChildren[(long)i];
+      if (depth < kMaxTreeDepth) {
+        for (size_t c : children) tree(c, kids, depth + 1);
+      }
+      if (visibleOnly && !shown.count(i) && kids.a.empty()) return false;
+      Json node = reactNodes[i];
+      if (depth >= kMaxTreeDepth && !children.empty()) node.set("childrenOmitted", Json::number(double(children.size())));
+      node.set("children", std::move(kids));
+      into.push(std::move(node));
+      return true;
+    };
+    Json react = Json::array();
+    for (size_t c : hostChildren[-1]) tree(c, react, 0);
+    out.set("react", std::move(react));
+    out.set("native", std::move(native));
+  }
+  if (screen) out.set("screen", size(screen->w, screen->h));
+
+  // Test ids used by more than one mounted React host make selectors ambiguous; report them.
+  std::unordered_map<std::string, int> testIDCount;
+  for (size_t i : hosts) {
+    if (auto id = str(reactNodes[i].get("testID"))) testIDCount[*id]++;
+  }
+  Json duplicates = Json::array();
+  for (size_t i : hosts) {
+    auto id = str(reactNodes[i].get("testID"));
+    if (id && testIDCount[*id] > 1) {
+      bool seen = false;
+      for (auto &d : duplicates.a) seen = seen || d.s == *id;
+      if (!seen) duplicates.push(Json::string(*id));
+    }
+  }
+  if (!duplicates.a.empty()) out.set("duplicateTestIDs", duplicates);
+
+  if (cmd == "testids") {
+    out.set("testIDs", testIDs(hosts, reactNodes, idx, nativeOf, visibleOnly, params.get("match")));
+    return out;
+  }
+  out.set(fitCmd ? "nodes" : "joined", std::move(joined));
+  return out;
+}
+
+} // namespace
+
+extern "C" char *UiTreeQueryBuild(const char *cmd, const char *params, const char *native, const char *react, const char *error) {
+  std::string result = build(cmd ? cmd : "",
+                             Json::parse(params ? params : "{}"),
+                             Json::parse(native ? native : "null"),
+                             Json::parse(react ? react : "null"),
+                             error ? error : "")
+                           .dump();
+  char *buf = static_cast<char *>(std::malloc(result.size() + 1));
+  if (buf) std::memcpy(buf, result.c_str(), result.size() + 1);
+  return buf;
+}
+
+extern "C" void UiTreeQueryFree(char *result) { std::free(result); }

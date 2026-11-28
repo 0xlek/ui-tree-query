@@ -1,0 +1,186 @@
+import ExpoModulesCore
+import UIKit
+
+final class UiTreeQueryClient: NSObject {
+  static let shared = UiTreeQueryClient()
+
+  weak var appContext: AppContext?
+  private var task: URLSessionWebSocketTask?
+  private var started = false
+  private let session = URLSession(configuration: .default)
+  private let jsTimeout: TimeInterval = 3
+
+  private lazy var walkerSource: String? = {
+    let bundle = Bundle(for: UiTreeQueryClient.self)
+    let res = bundle.url(forResource: "UiTreeQuery", withExtension: "bundle").flatMap(Bundle.init(url:)) ?? bundle
+    return res.url(forResource: "ui-tree-query-walker", withExtension: "js").flatMap { try? String(contentsOf: $0, encoding: .utf8) }
+  }()
+
+  private let sessionId = UUID().uuidString
+
+  private var url: URL {
+    if let s = Bundle.main.object(forInfoDictionaryKey: "UiTreeQueryURL") as? String, let u = URL(string: s) {
+      return u
+    }
+    return URL(string: "ws://localhost:8347")!
+  }
+
+  /// Everything the server needs to register this app install on this device uniquely and describe it.
+  func helloMessage() -> [String: Any] {
+    let info = Bundle.main.infoDictionary ?? [:]
+    let env = ProcessInfo.processInfo.environment
+    let device = UIDevice.current
+    let simulatorId = env["SIMULATOR_UDID"]
+    var hello: [String: Any] = [
+      "type": "hello",
+      "protocol": 2,
+      "platform": "ios",
+      "bundleId": Bundle.main.bundleIdentifier ?? "",
+      "appName": (info["CFBundleDisplayName"] as? String) ?? (info["CFBundleName"] as? String) ?? "",
+      "appVersion": (info["CFBundleShortVersionString"] as? String) ?? "",
+      "buildNumber": (info["CFBundleVersion"] as? String) ?? "",
+      "deviceId": simulatorId ?? device.identifierForVendor?.uuidString ?? "",
+      "deviceName": env["SIMULATOR_DEVICE_NAME"] ?? device.name,
+      "model": env["SIMULATOR_MODEL_IDENTIFIER"] ?? Self.modelIdentifier(),
+      "os": "iOS \(device.systemVersion)",
+      "emulator": simulatorId != nil,
+      "sessionId": sessionId,
+      "units": "pt",
+    ]
+    if let label = Bundle.main.object(forInfoDictionaryKey: "UiTreeQueryLabel") as? String, !label.isEmpty {
+      hello["label"] = label
+    }
+    return hello
+  }
+
+  private static func modelIdentifier() -> String {
+    var info = utsname()
+    uname(&info)
+    return withUnsafeBytes(of: &info.machine) { raw in
+      String(decoding: raw.prefix(while: { $0 != 0 }), as: UTF8.self)
+    }
+  }
+
+  func start() {
+    DispatchQueue.main.async {
+      guard !self.started else { return }
+      self.started = true
+      self.connect()
+    }
+  }
+
+  private func connect() {
+    let t = session.webSocketTask(with: url)
+    task = t
+    t.resume()
+    send(t, object: helloMessage())
+    receive(t)
+  }
+
+  private func receive(_ t: URLSessionWebSocketTask) {
+    t.receive { [weak self] result in
+      DispatchQueue.main.async {
+        guard let self, t === self.task else { return }
+        switch result {
+        case .success(.string(let s)):
+          self.handle(s)
+          self.receive(t)
+        case .success(.data(let d)):
+          if let s = String(data: d, encoding: .utf8) { self.handle(s) }
+          self.receive(t)
+        case .success:
+          self.receive(t)
+        case .failure:
+          self.task = nil
+          t.cancel()
+          DispatchQueue.main.asyncAfter(deadline: .now() + 2) { self.connect() }
+        }
+      }
+    }
+  }
+
+  private func handle(_ text: String) {
+    guard let t = task,
+          let data = text.data(using: .utf8),
+          let req = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return }
+    let id = Self.json(req["id"] ?? NSNull()) ?? "null"
+    let cmd = req["cmd"] as? String ?? ""
+    var params = req["params"] as? [String: Any] ?? [:]
+    params["cmd"] = cmd
+
+    switch cmd {
+    case "ping":
+      send(t, raw: "{\"type\":\"response\",\"id\":\(id),\"ok\":true,\"pong\":true}")
+    case "fps":
+      send(t, raw: "{\"type\":\"response\",\"id\":\(id),\"ok\":true,\"platform\":\"ios\",\"result\":\(FpsMeter.shared.command(params))}")
+    case "screenshot":
+      let shot = Self.json(Screenshot.capture(Screenshot.Options(params))) ?? "null"
+      send(t, raw: "{\"type\":\"response\",\"id\":\(id),\"ok\":true,\"platform\":\"ios\",\"result\":{\"screenshot\":\(shot)}}")
+    case "tree", "measure", "fits", "squeezed", "testids":
+      // Same main-thread turn as the snapshot, so the pixels match the geometry. The screenshot goes
+      // first: after the snapshot has read every view, drawHierarchy without a screen update draws black.
+      let shot = params["screenshot"] != nil ? Self.json(Screenshot.capture(Screenshot.Options(params["screenshot"]))) : nil
+      let native = NativeTree.snapshot(visibleOnly: params["visibleOnly"] as? Bool ?? true)
+      params.removeValue(forKey: "screenshot")
+      let paramsJson = Self.json(params) ?? "{}"
+      let nativeJson = Self.json(native) ?? "null"
+      runWalker { [weak self] react, error in
+        guard let out = UiTreeQueryBuild(cmd, paramsJson, nativeJson, react ?? "null", error ?? "") else { return }
+        let body = String(cString: out)
+        UiTreeQueryFree(out)
+        let result = shot.map { Self.withField(body, "screenshot", $0) } ?? body
+        self?.send(t, raw: "{\"type\":\"response\",\"id\":\(id),\"ok\":true,\"platform\":\"ios\",\"result\":\(result)}")
+      }
+    default:
+      send(t, raw: "{\"type\":\"response\",\"id\":\(id),\"ok\":false,\"error\":\"unknown cmd\"}")
+    }
+  }
+
+  private func runWalker(done: @escaping (String?, String?) -> Void) {
+    guard let src = walkerSource else { return done(nil, "ui-tree-query-walker.js missing from bundle") }
+    guard let runtime = try? appContext?.runtime else { return done(nil, "JS runtime not available") }
+
+    var finished = false
+    let finish: (String?, String?) -> Void = { text, e in
+      DispatchQueue.main.async {
+        guard !finished else { return }
+        finished = true
+        done(text, e)
+      }
+    }
+    DispatchQueue.main.asyncAfter(deadline: .now() + jsTimeout) {
+      finish(nil, "JS thread did not respond in \(Int(self.jsTimeout))s")
+    }
+
+    let script = "(\(src))()"
+    runtime.schedule {
+      do {
+        let v = try runtime.eval(label: "ui-tree-query", script)
+        if v.isString() { finish(v.getString(), nil) } else { finish(nil, "walker returned non-string") }
+      } catch {
+        finish(nil, "\(error)")
+      }
+    }
+  }
+
+  private func send(_ t: URLSessionWebSocketTask, object: [String: Any]) {
+    if let s = Self.json(object) { send(t, raw: s) }
+  }
+
+  private func send(_ t: URLSessionWebSocketTask, raw: String) {
+    t.send(.string(raw)) { _ in }
+  }
+
+  /// Adds `"key":value` to a serialized JSON object without re-parsing it.
+  static func withField(_ objectJson: String, _ key: String, _ valueJson: String) -> String {
+    let trimmed = objectJson.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard trimmed.hasPrefix("{"), trimmed.hasSuffix("}"), let quoted = json(key) else { return objectJson }
+    let inner = trimmed.dropFirst().dropLast().trimmingCharacters(in: .whitespacesAndNewlines)
+    return "{" + inner + (inner.isEmpty ? "" : ",") + quoted + ":" + valueJson + "}"
+  }
+
+  private static func json(_ v: Any) -> String? {
+    guard let d = try? JSONSerialization.data(withJSONObject: v, options: .fragmentsAllowed) else { return nil }
+    return String(data: d, encoding: .utf8)
+  }
+}

@@ -1,0 +1,184 @@
+package expo.modules.uitreequery
+
+import android.app.Activity
+import android.graphics.RectF
+import android.graphics.drawable.ColorDrawable
+import android.text.Layout
+import android.text.StaticLayout
+import android.view.View
+import android.view.ViewGroup
+import android.widget.HorizontalScrollView
+import android.widget.ScrollView
+import android.widget.TextView
+import com.facebook.react.uimanager.ReactOverflowView
+import org.json.JSONArray
+import org.json.JSONObject
+import kotlin.math.ceil
+import kotlin.math.max
+
+object NativeTree {
+  /** Native nesting beyond this is cut off so the JSON stays inside the core's parse depth. */
+  const val MAX_DEPTH = 240
+
+  fun snapshot(activity: Activity?, visibleOnly: Boolean): JSONObject {
+    activity ?: return JSONObject().put("windows", JSONArray())
+    val dm = activity.resources.displayMetrics
+    val roots = rootViews(activity).map { root ->
+      val onScreen = IntArray(2).also { root.getLocationOnScreen(it) }
+      val inWindow = IntArray(2).also { root.getLocationInWindow(it) }
+      root to floatArrayOf((onScreen[0] - inWindow[0]).toFloat(), (onScreen[1] - inWindow[1]).toFloat())
+    }
+    return snapshot(roots, dm.density, dm.widthPixels, dm.heightPixels, visibleOnly)
+  }
+
+  /** Snapshot of the given root views, each with its window's offset on screen in pixels. */
+  fun snapshot(roots: List<Pair<View, FloatArray>>, density: Float, screenWidthPx: Int, screenHeightPx: Int, visibleOnly: Boolean): JSONObject {
+    val d = if (density.isFinite() && density > 0f) density else 1f
+    val windows = JSONArray()
+    for ((root, origin) in roots) {
+      val inWindow = IntArray(2).also { root.getLocationInWindow(it) }
+      val clip = RectF(inWindow[0].toFloat(), inWindow[1].toFloat(), (inWindow[0] + root.width).toFloat(), (inWindow[1] + root.height).toFloat())
+      walk(root, clip, floatArrayOf(finite(origin.getOrElse(0) { 0f }), finite(origin.getOrElse(1) { 0f })), 0f, 0f, d, visibleOnly, 0)?.let { windows.put(it) }
+    }
+    return JSONObject()
+      .put("windows", windows)
+      .put("screen", JSONObject().put("w", r1(screenWidthPx / d)).put("h", r1(screenHeightPx / d)).put("scale", r1(d)))
+  }
+
+  // JSONObject.put throws on NaN and infinity; a broken transform must not lose the whole snapshot.
+  private fun finite(v: Float) = if (v.isFinite()) v else 0f
+
+  @Suppress("UNCHECKED_CAST")
+  private fun rootViews(activity: Activity): List<View> = try {
+    val cls = Class.forName("android.view.WindowManagerGlobal")
+    val inst = cls.getMethod("getInstance").invoke(null)
+    val field = cls.getDeclaredField("mViews").apply { isAccessible = true }
+    (field.get(inst) as List<View>).filter { it.isAttachedToWindow }.ifEmpty { listOf(activity.window.decorView) }
+  } catch (_: Throwable) {
+    listOf(activity.window.decorView)
+  }
+
+  private fun r1(v: Float): Double = if (v.isFinite()) Math.round(v.toDouble() * 10) / 10.0 else 0.0
+
+  private fun rect(r: RectF, d: Float, dx: Float = 0f, dy: Float = 0f) = JSONObject()
+    .put("x", r1((r.left + dx) / d)).put("y", r1((r.top + dy) / d))
+    .put("w", r1(r.width() / d)).put("h", r1(r.height() / d))
+
+  private fun size(w: Float, h: Float, d: Float) = JSONObject()
+    .put("w", r1(ceil(w / d * 10) / 10f)).put("h", r1(ceil(h / d * 10) / 10f))
+
+  private fun boundsInWindow(v: View): RectF {
+    val r = RectF(0f, 0f, v.width.toFloat(), v.height.toFloat())
+    var cur = v
+    while (true) {
+      if (!cur.matrix.isIdentity) cur.matrix.mapRect(r)
+      val parent = cur.parent as? View
+      if (parent == null) {
+        val loc = IntArray(2).also { cur.getLocationInWindow(it) }
+        r.offset(loc[0].toFloat(), loc[1].toFloat())
+        return r
+      }
+      r.offset((cur.left - parent.scrollX).toFloat(), (cur.top - parent.scrollY).toFloat())
+      cur = parent
+    }
+  }
+
+  private fun clipsChildren(v: View): Boolean {
+    if (v !is ViewGroup) return false
+    val overflow = (v as? ReactOverflowView)?.overflow
+    return if (overflow != null) overflow != "visible" else v.clipChildren
+  }
+
+  private fun walk(v: View, clip: RectF?, origin: FloatArray, sx: Float, sy: Float, d: Float, visibleOnly: Boolean, depth: Int): JSONObject? {
+    if (v.tag == FpsMeter.OVERLAY_TAG) return null
+    val hidden = v.visibility != View.VISIBLE || !(v.alpha >= 0.01f)
+    if (visibleOnly && hidden) return null
+
+    val measured = boundsInWindow(v)
+    val frame = if (measured.left.isFinite() && measured.top.isFinite() && measured.right.isFinite() && measured.bottom.isFinite()) measured else RectF()
+    val vis = RectF(frame)
+    val hasVisible = !hidden && clip != null && vis.intersect(clip) && vis.width() > 0 && vis.height() > 0
+    val childClip = if (hidden) null else if (clipsChildren(v)) (if (hasVisible) vis else null) else clip
+
+    val children = JSONArray()
+    if (v is ViewGroup && !(visibleOnly && childClip == null) && depth < MAX_DEPTH) {
+      for (i in 0 until v.childCount) {
+        val child = v.getChildAt(i) ?: continue
+        walk(child, childClip, origin, sx + v.scrollX, sy + v.scrollY, d, visibleOnly, depth + 1)?.let { children.put(it) }
+      }
+    }
+    if (visibleOnly && !hasVisible && children.length() == 0) return null
+
+    val node = JSONObject()
+      .put("cls", v.javaClass.simpleName)
+      .put("frame", rect(frame, d))
+      .put("screenFrame", rect(frame, d, origin[0], origin[1]))
+      .put("hidden", v.visibility != View.VISIBLE)
+      .put("alpha", r1(v.alpha))
+      .put("clips", clipsChildren(v))
+      .put("children", children)
+    if (v.id in 1..0xFFFFFF) node.put("tag", v.id)
+    if (depth >= MAX_DEPTH && v is ViewGroup && v.childCount > 0) node.put("childrenOmitted", v.childCount)
+    if (hasVisible) {
+      node.put("visibleRect", rect(vis, d))
+      node.put("screenVisibleRect", rect(vis, d, origin[0], origin[1]))
+    }
+    if (v is ScrollView || v is HorizontalScrollView) {
+      val content = (v as ViewGroup).getChildAt(0)
+      node.put("scroll", true)
+      node.put("contentSize", JSONObject().put("w", r1((content?.width ?: v.width) / d)).put("h", r1((content?.height ?: v.height) / d)))
+    }
+    if (sx != 0f || sy != 0f) node.put("scrollOffset", JSONObject().put("x", r1(sx / d)).put("y", r1(sy / d)))
+    if (v.scrollX != 0 || v.scrollY != 0) node.put("contentOffset", JSONObject().put("x", r1(v.scrollX / d)).put("y", r1(v.scrollY / d)))
+    (v.getTag(com.facebook.react.R.id.react_test_id) as? String)?.let { node.put("testID", it) }
+    v.contentDescription?.takeIf { it.isNotEmpty() }?.let { node.put("label", it.toString()) }
+    // #RRGGBBAA, the same order iOS reports (Android ints are AARRGGBB).
+    (v.background as? ColorDrawable)?.let { node.put("backgroundColor", String.format("#%08X", (it.color shl 8) or (it.color ushr 24))) }
+    if (!v.matrix.isIdentity) node.put("transformed", true)
+    (try { textMetrics(v, d) } catch (_: Throwable) { null })?.let {
+      val content = RectF(frame.left + v.paddingLeft, frame.top + v.paddingTop, frame.right - v.paddingRight, frame.bottom - v.paddingBottom)
+      node.put("textMetrics", it.put("textFrame", rect(content, d)))
+    }
+    return node
+  }
+
+  private fun textLayout(v: View): Layout? {
+    if (v is TextView) return v.layout
+    return try {
+      val prepared = v.javaClass.getDeclaredField("preparedLayout").apply { isAccessible = true }.get(v) ?: return null
+      prepared.javaClass.getDeclaredField("layout").apply { isAccessible = true }.get(prepared) as? Layout
+    } catch (_: Throwable) {
+      null
+    }
+  }
+
+  private fun build(layout: Layout, text: CharSequence, width: Int): StaticLayout =
+    StaticLayout.Builder.obtain(text, 0, text.length, layout.paint, max(width, 1))
+      .setAlignment(layout.alignment)
+      .setLineSpacing(layout.spacingAdd, layout.spacingMultiplier)
+      .setIncludePad(false)
+      .build()
+
+  private fun textMetrics(v: View, d: Float): JSONObject? {
+    val layout = textLayout(v) ?: return null
+    val text = (v as? TextView)?.text ?: layout.text ?: return null
+    if (text.isEmpty()) return null
+    val padH = v.paddingLeft + v.paddingRight
+    val padV = v.paddingTop + v.paddingBottom
+
+    val naturalWidth = Layout.getDesiredWidth(text, layout.paint)
+    val natural = build(layout, text, ceil(naturalWidth).toInt() + 1)
+    val full = build(layout, text, v.width - padH)
+    val wrappedWidth = (0 until full.lineCount).maxOfOrNull { full.getLineWidth(it) } ?: 0f
+    val ellipsized = (0 until layout.lineCount).any { layout.getEllipsisCount(it) > 0 }
+
+    return JSONObject()
+      .put("text", text.toString())
+      .put("natural", size(naturalWidth + padH, (natural.height + padV).toFloat(), d))
+      .put("wrapped", size(wrappedWidth + padH, (full.height + padV).toFloat(), d))
+      .put("lines", full.lineCount)
+      .put("renderedLines", layout.lineCount)
+      .put("ellipsized", ellipsized)
+      .put("truncated", ellipsized || full.lineCount > layout.lineCount || full.height + padV > v.height + 1)
+  }
+}

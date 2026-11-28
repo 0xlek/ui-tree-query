@@ -1,0 +1,161 @@
+#!/usr/bin/env node
+'use strict';
+// End-to-end check against the example app running on real simulators/emulators: every layer
+// (native snapshot, JS walker, C++ core, server) together. Uses a running `uitq serve` on PORT,
+// or starts a server itself and waits for the apps to reconnect.
+// Usage: node scripts/test-e2e.js [ios] [android]     (default: both)
+
+const assert = require('assert/strict');
+const path = require('path');
+const { query, api, NoServer } = require(path.join(__dirname, '../packages/ui-tree-query-cli/src/client'));
+const { createServer } = require(path.join(__dirname, '../packages/ui-tree-query-cli/src/server'));
+
+const PORT = Number(process.env.PORT || 8347);
+const platforms = process.argv.slice(2).length ? process.argv.slice(2) : ['ios', 'android'];
+
+// Verdicts that do not depend on screen size.
+const EXPECTED = {
+  title: 'fits', 'box-a': 'fits', 'box-b': 'fits', 'box-c': 'fits', 'clipped-child': 'fits',
+  clipper: 'clipping-content', squeezed: 'truncated', 'shrunk-a': 'squeezed', 'shrunk-b': 'squeezed',
+  'overflow-parent': 'overflowing', 'overflow-child': 'fits', wrapping: 'wraps', 'truncated-2': 'truncated',
+  'padded-fits': 'wraps', 'padded-cut': 'truncated', 'clip-mode': 'truncated', 'height-cut': 'truncated',
+};
+const STATUS = { 'clipped-child': 'clipped', invisible: 'hidden', offscreen: 'offscreen', title: 'visible', 'box-a': 'visible' };
+const ELLIPSIS = { squeezed: true, 'truncated-2': true, 'padded-cut': true, 'clip-mode': false, 'height-cut': false };
+
+let failures = 0;
+function check(name, fn) {
+  try {
+    fn();
+    console.log(`ok    ${name}`);
+  } catch (e) {
+    failures++;
+    console.log(`FAIL  ${name}\n      ${String(e.message).split('\n').join('\n      ')}`);
+  }
+}
+
+async function main() {
+  let server = null;
+  try {
+    await api({ port: PORT, path: '/api/devices' });
+  } catch (e) {
+    if (!(e instanceof NoServer)) throw e;
+    server = createServer({ port: PORT });
+    await server.listen();
+    for (const p of platforms) await server.waitForDevice(p, 20000);
+  }
+  const run = (device, cmd, params) => query({ port: PORT, device, cmd, params, waitMs: 20000 });
+  const results = {};
+  try {
+    for (const platform of platforms) {
+      const fits = await run(platform, 'fits', { visibleOnly: false });
+      const measure = await run(platform, 'measure', { visibleOnly: false });
+      const tree = await run(platform, 'tree', {});
+      results[platform] = { fits, measure };
+      const byId = Object.fromEntries(fits.result.nodes.filter((n) => n.testID).map((n) => [n.testID, n]));
+      const measured = Object.fromEntries(measure.result.joined.filter((n) => n.testID).map((n) => [n.testID, n]));
+      const screen = fits.result.screen;
+
+      check(`${platform}: registered with full identity (${fits.device})`, () => {
+        assert.match(fits.device, new RegExp(`^${platform}-[0-9a-f]{6}$`));
+        assert.equal(fits.app, 'ui-tree-query-example');
+      });
+      check(`${platform}: React data present`, () => {
+        assert.equal(measure.result.reactError, undefined);
+        assert.equal(measure.result.error, undefined);
+      });
+      check(`${platform}: platform-independent verdicts`, () => {
+        const wrong = Object.entries(EXPECTED).filter(([id, v]) => byId[id]?.verdict !== v).map(([id, v]) => `${id}: expected ${v}, got ${byId[id]?.verdict}`);
+        assert.deepEqual(wrong, []);
+      });
+      check(`${platform}: screen-dependent verdicts match the measured screen`, () => {
+        for (const id of ['past-edge', 'rotated']) {
+          const f = byId[id].screenFrame;
+          // exceeds-screen means partly off screen; a view entirely off screen is status "offscreen".
+          const outside = f.x < -0.5 || f.y < -0.5 || f.x + f.w > screen.w + 0.5 || f.y + f.h > screen.h + 0.5;
+          const fullyOff = f.x + f.w <= 0 || f.x >= screen.w || f.y + f.h <= 0 || f.y >= screen.h;
+          assert.equal(byId[id].verdict, outside && !fullyOff ? 'exceeds-screen' : 'fits', `${id} at ${JSON.stringify(f)} on ${screen.w}x${screen.h}`);
+          if (fullyOff) assert.equal(byId[id].status, 'offscreen', id);
+        }
+      });
+      check(`${platform}: statuses`, () => {
+        for (const [id, s] of Object.entries(STATUS)) assert.equal(measured[id].status, s, id);
+      });
+      check(`${platform}: ellipsis detection`, () => {
+        for (const [id, e] of Object.entries(ELLIPSIS)) {
+          const issue = byId[id].issues.find((i) => i.kind === 'truncated');
+          assert.equal(issue.ellipsized, e, id);
+        }
+      });
+      check(`${platform}: React layout matches native frames for every mounted node`, () => {
+        const mounted = measure.result.joined.filter((j) => j.native);
+        assert.ok(mounted.length > 20);
+        const off = mounted.filter((j) => j.mismatch).map((j) => `${j.testID || j.type}#${j.tag} delta ${JSON.stringify(j.delta)}`);
+        assert.deepEqual(off, []);
+        assert.ok(measure.result.joined.every((j) => j.react && j.react.layout), 'every node has a React layout');
+      });
+      check(`${platform}: text only on text nodes`, () => {
+        const withText = measure.result.joined.filter((j) => j.text);
+        assert.ok(withText.length >= 8);
+        assert.ok(withText.every((j) => /^RCT(Virtual)?Text$/.test(j.type)), withText.map((j) => j.type).join(','));
+      });
+      check(`${platform}: box equals layout except where transformed`, () => {
+        const differs = measure.result.joined.filter((j) => j.testID && j.react.box && Math.abs(j.react.box.y - j.react.layout.y) > 0.5).map((j) => j.testID);
+        assert.deepEqual(differs, ['rotated']);
+      });
+      check(`${platform}: tree returns both hierarchies`, () => {
+        assert.ok(tree.result.react.length > 0 && tree.result.native.windows.length > 0);
+      });
+
+      const ids = await run(platform, 'testids', { visibleOnly: false });
+      check(`${platform}: testids lists every fixture test id once, in screen order`, () => {
+        const list = ids.result.testIDs.map((e) => e.testID);
+        for (const id of [...Object.keys(EXPECTED), ...Object.keys(STATUS), 'past-edge', 'rotated']) assert.ok(list.includes(id), id);
+        assert.equal(ids.result.duplicateTestIDs, undefined);
+        const ys = ids.result.testIDs.filter((e) => e.screenFrame).map((e) => e.screenFrame.y);
+        assert.deepEqual(ys, [...ys].sort((a, b) => a - b));
+      });
+
+      const shotTree = await run(platform, 'tree', { visibleOnly: false, screenshot: { scale: 1 } });
+      check(`${platform}: screenshot taken with the tree matches the screen exactly`, () => {
+        const shot = shotTree.result.screenshot;
+        const s = shotTree.result.native.screen;
+        assert.equal(shot.error, undefined);
+        assert.equal(shot.w, s.w);
+        assert.equal(shot.h, s.h);
+        assert.equal(shot.pixelWidth, Math.round(s.w));
+        const bytes = Buffer.from(shot.image, 'base64');
+        assert.ok(bytes.length > 5000, 'a real image, not a blank frame');
+        assert.equal(bytes[0], 0xff, 'JPEG');
+      });
+
+      await run(platform, 'fps', { action: 'start', interval: 250 });
+      await new Promise((r) => setTimeout(r, 1500));
+      const fps = await run(platform, 'fps', { action: 'stop' });
+      const status = await run(platform, 'fps', { action: 'status' });
+      check(`${platform}: fps recording counts hardware vsync frames`, () => {
+        const rec = fps.result.recording;
+        assert.equal(rec.status, 'stopped');
+        assert.ok(rec.frames > 10, `${rec.frames} frames`);
+        assert.ok(rec.avgFps <= status.result.refreshRate + 1, `${rec.avgFps} fps on a ${status.result.refreshRate} Hz display`);
+        assert.ok(rec.samples.length >= 3);
+        assert.ok(rec.expiresAt - rec.stoppedAt === 30 * 60 * 1000);
+      });
+    }
+    if (results.ios && results.android) {
+      check('ios and android agree on every platform-independent verdict', () => {
+        const verdicts = (p) => Object.fromEntries(results[p].fits.result.nodes.filter((n) => EXPECTED[n.testID]).map((n) => [n.testID, n.verdict]));
+        assert.deepEqual(verdicts('ios'), verdicts('android'));
+      });
+    }
+  } finally {
+    if (server) await server.close();
+  }
+  console.log(failures ? `\n${failures} check(s) failed` : '\nall end-to-end checks passed');
+  process.exit(failures ? 1 : 0);
+}
+
+main().catch((e) => {
+  console.error(e.message);
+  process.exit(1);
+});

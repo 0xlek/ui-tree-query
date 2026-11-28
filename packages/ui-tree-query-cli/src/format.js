@@ -1,0 +1,241 @@
+'use strict';
+
+// Formatters receive whatever the app or server sent. Every accessor below tolerates missing
+// fields and wrong types, so a malformed response prints as "-" instead of crashing the CLI.
+
+const useColor = process.stdout.isTTY && !process.env.NO_COLOR;
+const paint = (code) => (s) => (useColor ? `\x1b[${code}m${s}\x1b[0m` : String(s));
+const c = { dim: paint(2), bold: paint(1), red: paint(31), green: paint(32), yellow: paint(33), blue: paint(34), magenta: paint(35), cyan: paint(36), gray: paint(90) };
+
+const obj = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : {});
+const arr = (v) => (Array.isArray(v) ? v : []);
+const str = (v) => (typeof v === 'string' ? v : typeof v === 'number' && Number.isFinite(v) ? String(v) : '');
+const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+// Terminal control characters from app data must never reach the terminal.
+const clean = (s) => str(s).replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ');
+
+const VERDICT_COLOR = {
+  truncated: c.red, squeezed: c.magenta, 'exceeds-screen': c.magenta, 'clipping-content': c.yellow,
+  overflowing: c.yellow, wraps: c.blue, fits: c.green,
+};
+const visibleLen = (s) => String(s).replace(/\x1b\[[0-9;]*m/g, '').length;
+const pad = (s, n) => String(s) + ' '.repeat(Math.max(0, n - visibleLen(s)));
+
+function rect(r) {
+  const o = obj(r);
+  const [x, y, w, h] = [num(o.x), num(o.y), num(o.w), num(o.h)];
+  return x === null || y === null || w === null || h === null ? '-' : `${x},${y} ${w}×${h}`;
+}
+
+function size(r) {
+  const o = obj(r);
+  return num(o.w) === null || num(o.h) === null ? '-' : `${o.w}×${o.h}`;
+}
+
+function verdictOf(e) {
+  return clean(obj(e.fit).verdict || e.verdict);
+}
+
+function verdict(e) {
+  const v = verdictOf(e);
+  if (e.status === 'hidden' || e.status === 'offscreen') return c.gray(v || clean(e.status));
+  // Own-property lookup: a verdict such as "valueOf" must not reach Object.prototype.
+  return (Object.hasOwn(VERDICT_COLOR, v) ? VERDICT_COLOR[v] : c.gray)(v || '-');
+}
+
+function label(e) {
+  const t = clean(e.text);
+  return clean(e.testID) || (t ? `"${t.length > 28 ? t.slice(0, 27) + '…' : t}"` : '') || clean(e.type) || '?';
+}
+
+function issueText(i) {
+  const o = obj(i);
+  switch (o.kind) {
+    case 'truncated': return `needs h ${str(o.needsHeight) || '?'}, has ${str(o.hasHeight) || '?'}, ellipsis ${o.ellipsized === true ? clean(o.ellipsizeMode) || 'yes' : 'none'}`;
+    case 'squeezed': return `${clean(o.axis) || '?'} ${str(o.declared) || '?'} → ${str(o.assigned) || '?'}`;
+    case 'overflowing': case 'clipping-content': return Object.entries(obj(o.by)).filter(([, v]) => num(v) > 0).map(([k, v]) => `${clean(k)} +${v}`).join(' ') || clean(o.kind);
+    case 'exceeds-screen': return `at ${rect(o.screenFrame)}`;
+    case 'wraps': return `natural w ${str(o.naturalWidth) || '?'} in ${str(o.hasWidth) || '?'}`;
+    default: return clean(o.kind) || '?';
+  }
+}
+
+function issues(e) {
+  return arr(obj(e.fit).issues || e.issues).map(issueText).join('; ');
+}
+
+function table(rows, headers) {
+  const widths = headers.map((h, k) => Math.max(visibleLen(h), ...rows.map((r) => visibleLen(r[k]))));
+  const line = (cells) => cells.map((v, k) => (k === cells.length - 1 ? v : pad(v, widths[k]))).join('  ');
+  return [c.dim(line(headers)), ...rows.map(line)].join('\n');
+}
+
+function ago(iso) {
+  const t = Date.parse(str(iso));
+  if (Number.isNaN(t)) return '-';
+  const s = Math.max(0, Math.round((Date.now() - t) / 1000));
+  if (s < 60) return `${s}s ago`;
+  if (s < 3600) return `${Math.round(s / 60)}m ago`;
+  if (s < 86400) return `${Math.round(s / 3600)}h ago`;
+  return `${Math.round(s / 86400)}d ago`;
+}
+
+function devices(list) {
+  const items = arr(list).map(obj);
+  if (!items.length) return c.dim('No apps have connected to this server yet.');
+  return table(items.map((d) => [
+    c.cyan(clean(d.id) || '?'),
+    clean(d.appName) || '-',
+    clean(d.bundleId) || '-',
+    [clean(d.appVersion), d.buildNumber ? `(${clean(d.buildNumber)})` : ''].filter(Boolean).join(' ') || '-',
+    clean(d.platform) || '-',
+    clean(d.os) || '-',
+    [clean(d.deviceName), d.emulator === true ? c.dim('sim') : ''].filter(Boolean).join(' ') || '-',
+    d.state === 'connected' ? c.green('connected') : c.gray(clean(d.state) || 'unknown'),
+    d.state === 'connected' ? '-' : ago(d.lastSeenAt),
+    clean(d.label),
+  ]), ['ID', 'APP', 'BUNDLE ID', 'VERSION', 'PLATFORM', 'OS', 'DEVICE', 'STATE', 'LAST SEEN', 'LABEL']);
+}
+
+function header(res) {
+  const r = obj(res);
+  return c.dim(`${clean(r.device) || '?'} · ${clean(r.app) || ''} · ${num(r.ms) === null ? '?' : r.ms} ms`);
+}
+
+function errors(res) {
+  const result = obj(obj(res).result);
+  const list = [result.reactError, result.error].map(clean).filter(Boolean);
+  return list.length ? '\n' + c.red(list.join('\n')) : '';
+}
+
+function fits(res) {
+  const nodes = arr(obj(obj(res).result).nodes).map(obj);
+  const body = nodes.length
+    ? table(nodes.map((n) => [label(n), c.dim(clean(n.type)), clean(n.status), verdict(n), size(n.assigned), issues(n)]), ['ELEMENT', 'TYPE', 'STATUS', 'VERDICT', 'SIZE', 'DETAIL'])
+    : c.green('Nothing to report: every node fits.');
+  return `${header(res)}\n${body}${errors(res)}`;
+}
+
+function measure(res) {
+  const joined = arr(obj(obj(res).result).joined).map(obj);
+  const blocks = joined.map((j) => {
+    const react = obj(j.react);
+    const native = obj(j.native);
+    const fit = obj(j.fit);
+    const delta = obj(j.delta);
+    const rows = [
+      ['status', `${clean(j.status) || '-'}${j.mismatch === true ? c.red('  mismatch') : ''}`],
+      ['verdict', `${verdict(j)}${issues(j) ? '  ' + issues(j) : ''}`],
+      ['react', `layout ${rect(react.layout)}   box ${rect(react.box)}   screen ${rect(react.screenLayout)}`],
+      ['native', j.native ? `${clean(native.cls) || '?'}  frame ${rect(native.frame)}   screen ${rect(native.screenFrame)}` : 'no native view'],
+      ['visible', rect(native.screenVisibleRect)],
+      ['delta', j.delta ? `${str(delta.x) || 0},${str(delta.y) || 0} ${str(delta.w) || 0}×${str(delta.h) || 0}` : '-'],
+    ];
+    if (j.contentRect) rows.push(['content', rect(j.contentRect)]);
+    if (fit.natural) rows.push(['text', `natural ${size(fit.natural)}   wrapped ${size(fit.wrapped)}   lines ${str(fit.lines) || '?'}/${str(fit.renderedLines) || '?'}`]);
+    return `${c.bold(label(j))} ${c.dim(`${clean(j.type)} #${str(j.tag) || '?'}`)}\n` + rows.map(([k, v]) => `  ${c.dim(pad(k, 8))} ${v}`).join('\n');
+  });
+  return `${header(res)}\n${blocks.join('\n\n') || c.dim('No matching nodes.')}${errors(res)}`;
+}
+
+function tree(res) {
+  const result = obj(obj(res).result);
+  const byTag = new Map(arr(result.joined).map(obj).map((j) => [j.tag, j]));
+  const out = [];
+  const seen = new Set();
+  (function walk(list, depth) {
+    if (depth > 200) return;
+    for (const raw of arr(list)) {
+      if (seen.has(raw)) continue;
+      if (raw && typeof raw === 'object') seen.add(raw);
+      const n = obj(raw);
+      const j = byTag.get(n.tag);
+      const t = clean(n.text);
+      const name = n.testID ? c.cyan(clean(n.testID)) : t ? c.dim(`"${t.length > 30 ? t.slice(0, 29) + '…' : t}"`) : '';
+      const state = j ? `${j.status === 'visible' ? '' : c.gray(clean(j.status)) + ' '}${verdict(j)}` : '';
+      out.push(`${'  '.repeat(depth)}${clean(n.type) || '?'} ${name} ${state} ${c.dim(rect(n.screenLayout))}`.replace(/ +/g, ' '));
+      walk(n.children, depth + 1);
+    }
+  })(result.react, 0);
+  return `${header(res)}\n${out.join('\n') || c.dim('Empty tree.')}${errors(res)}`;
+}
+
+function testids(res, { plain = false } = {}) {
+  const result = obj(obj(res).result);
+  const list = arr(result.testIDs).map(obj);
+  if (plain) return list.map((e) => clean(e.testID)).filter(Boolean).join('\n');
+  const dups = arr(result.duplicateTestIDs).map(clean).filter(Boolean);
+  const body = list.length
+    ? table(list.map((e) => [
+      c.cyan(clean(e.testID)),
+      clean(e.source),
+      c.dim(clean(e.type)),
+      e.status === 'visible' ? clean(e.status) : c.gray(clean(e.status)),
+      rect(e.screenFrame),
+      num(e.count) > 1 ? c.yellow(`×${e.count}`) : '',
+    ]), ['TEST ID', 'SOURCE', 'TYPE', 'STATUS', 'SCREEN FRAME', 'REPEATS'])
+    : c.dim('No test ids on screen.');
+  const warn = dups.length ? `\n${c.yellow(`Duplicate test ids (ambiguous selectors): ${dups.join(', ')}`)}` : '';
+  return `${header(res)} · ${list.length} test id${list.length === 1 ? '' : 's'}\n${body}${warn}${errors(res)}`;
+}
+
+// Date methods throw on timestamps outside JavaScript's range (±8.64e15 ms); app data can be anything.
+function isoTime(t) {
+  const d = new Date(num(t) ?? NaN);
+  return Number.isNaN(d.getTime()) ? '' : d.toISOString();
+}
+
+function localTime(t) {
+  const d = new Date(num(t) ?? NaN);
+  return Number.isNaN(d.getTime()) ? '?' : d.toLocaleTimeString();
+}
+
+function fpsRecordingSummary(r) {
+  const parts = [
+    `${c.cyan(clean(r.id) || '?')} ${clean(r.status)}${r.stopReason && r.stopReason !== 'stopped' ? ` (${clean(r.stopReason)})` : ''}`,
+    `${num(r.durationMs) === null ? '?' : (r.durationMs / 1000).toFixed(1)}s`,
+    `avg ${str(r.avgFps) || '-'}`,
+    `min ${str(r.minFps) || '-'}`,
+    `max ${str(r.maxFps) || '-'}`,
+    `1% low ${str(r.low1Fps) || '-'}`,
+    `${str(r.frames) || 0} frames`,
+    `${str(r.dropped) || 0} dropped`,
+  ];
+  if (num(r.expiresAt) !== null) parts.push(c.dim(`kept until ${localTime(r.expiresAt)}`));
+  return parts.join(' · ');
+}
+
+function fps(res, { csv = false } = {}) {
+  const result = obj(obj(res).result);
+  if (result.error) return c.red(clean(result.error));
+  const rec = result.recording ? obj(result.recording) : null;
+  if (rec && csv) {
+    const rows = arr(rec.samples).map(obj).filter((s) => num(s.t) !== null);
+    return ['time_iso,elapsed_s,fps,frames,dropped', ...rows.map((s) =>
+      `${isoTime(s.t)},${((s.t - (num(rec.startedAt) ?? s.t)) / 1000).toFixed(3)},${num(s.fps) ?? ''},${num(s.frames) ?? ''},${num(s.dropped) ?? ''}`)].join('\n');
+  }
+  if (rec) {
+    const samples = arr(rec.samples).map(obj).filter((s) => num(s.t) !== null);
+    const start = num(rec.startedAt) || 0;
+    const head = `${header(res)}\n${fpsRecordingSummary(rec)}`;
+    if (!samples.length) return head;
+    const lines = samples.slice(-60).map((s) => {
+      const value = num(s.fps) || 0;
+      const bar = '█'.repeat(Math.max(0, Math.min(60, Math.round(value / 2))));
+      const dropped = num(s.dropped) ? c.yellow(`${s.dropped} dropped`) : '';
+      return `  ${c.dim(`+${((s.t - start) / 1000).toFixed(1)}s`.padStart(9))}  ${String(value).padStart(6)} fps  ${c.dim(bar)} ${dropped}`.trimEnd();
+    });
+    const note = samples.length > 60 ? `\n  ${c.dim(`… ${samples.length - 60} earlier samples (use --json or --csv for all)`)}` : '';
+    return `${head}${note}\n${lines.join('\n')}`;
+  }
+  const recs = arr(result.recordings).map(obj);
+  const status = `${c.bold(`${num(result.fps) ?? 0} fps`)} · ${num(result.refreshRate) ?? '?'} Hz display · overlay ${result.overlay === true ? 'on' : 'off'}`;
+  return `${header(res)}\n${status}${recs.length ? '\n' + recs.map((r) => '  ' + fpsRecordingSummary(r)).join('\n') : ''}`;
+}
+
+function ping(res) {
+  const r = obj(res);
+  return r.ok === false ? c.red(clean(r.error) || 'The app returned an error') : `${c.green('pong')}  ${c.cyan(clean(r.device))}  ${clean(r.app)}  ${num(r.ms) === null ? '?' : r.ms} ms`;
+}
+
+module.exports = { c, devices, fits, squeezed: fits, measure, tree, ping, testids, fps, issueText, rect, clean };

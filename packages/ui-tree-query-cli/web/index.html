@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>UI Tree Query</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header class="bar">
+  <div class="brand"><span class="logo" aria-hidden="true"></span><b>UI Tree Query</b><span id="conn" class="conn" title="Server connection">connecting…</span></div>
+  <div id="devices" class="devices" role="group" aria-label="Devices"></div>
+</header>
+<main>
+  <section class="controls" aria-label="Query">
+    <div class="cmds" role="group" aria-label="Results">
+      <button type="button" data-cmd="measure" aria-pressed="true">Inspect</button>
+      <button type="button" data-cmd="fits" aria-pressed="false">Fits</button>
+      <button type="button" data-cmd="squeezed" aria-pressed="false">Squeezed</button>
+      <button type="button" data-cmd="testids" aria-pressed="false">Test IDs</button>
+      <button type="button" data-cmd="tree" aria-pressed="false">Tree</button>
+      <button type="button" data-cmd="fps" aria-pressed="false">FPS</button>
+    </div>
+    <label class="check"><input type="checkbox" id="all"> Include hidden and off-screen</label>
+    <div class="filters">
+      <input id="f-testID" placeholder="testID, e.g. row-*" aria-label="Filter by testID" autocomplete="off">
+      <input id="f-type" placeholder="type, e.g. RCTText" aria-label="Filter by host type" autocomplete="off">
+      <input id="f-owner" placeholder="component" aria-label="Filter by component" autocomplete="off">
+      <input id="f-text" placeholder="text contains" aria-label="Filter by text" autocomplete="off">
+    </div>
+    <label class="check">Auto refresh
+      <select id="auto" aria-label="Auto refresh interval">
+        <option value="0">off</option><option value="1000">1 s</option><option value="2000">2 s</option><option value="5000">5 s</option>
+      </select>
+    </label>
+    <button type="button" id="run" class="run">Run</button>
+    <span id="status" class="status" role="status"></span>
+  </section>
+
+  <section class="stage">
+    <div class="screens-wrap">
+      <div class="view-bar" aria-label="Screen view">
+        <label class="check">Zoom
+          <select id="zoom" aria-label="Zoom">
+            <option value="fit">Fit</option><option value="1">1:1 (true size)</option><option value="2">2:1</option>
+          </select>
+        </label>
+        <label class="check"><input type="checkbox" id="reveal" checked> Show content outside the screen</label>
+        <span class="layers" role="group" aria-label="Layers">
+          <label><input type="checkbox" data-layer="shot" checked> Screenshot</label>
+          <label><input type="checkbox" data-layer="native" checked> Native frames</label>
+          <label><input type="checkbox" data-layer="react"> React layout</label>
+          <label><input type="checkbox" data-layer="visible"> Visible area</label>
+          <label><input type="checkbox" data-layer="scroll" checked> Scroll</label>
+          <label><input type="checkbox" data-layer="labels" checked> Test IDs</label>
+        </span>
+      </div>
+      <div id="legend" class="legend"></div>
+      <div id="screens" class="screens"></div>
+    </div>
+    <aside class="detail" aria-label="Selected node">
+      <div id="detail" class="detail-body"><p class="hint">Run a query, then click an element on a screen or a row below.</p></div>
+    </aside>
+  </section>
+
+  <section class="results">
+    <div class="tabs" role="tablist">
+      <button type="button" role="tab" data-tab="table" aria-selected="true">Results</button>
+      <button type="button" role="tab" data-tab="json" aria-selected="false">Raw JSON</button>
+    </div>
+    <div id="table" class="panel"></div>
+    <pre id="json" class="panel json" hidden></pre>
+  </section>
+</main>
+<script src="/geometry.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,303 @@
+'use strict';
+
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const { EventEmitter } = require('events');
+const { WebSocketServer } = require('ws');
+const { Registry, httpError } = require('./registry');
+
+const COMMANDS = new Set(['ping', 'tree', 'measure', 'fits', 'squeezed', 'testids', 'screenshot', 'fps']);
+const WEB_ROOT = path.join(__dirname, '..', 'web');
+const STATIC = { '/': 'index.html', '/app.js': 'app.js', '/geometry.js': 'geometry.js', '/style.css': 'style.css' };
+const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8' };
+const MAX_BODY = 1 << 20;
+const MAX_DRAIN = 16 << 20;
+const MAX_MESSAGE = 64 << 20;
+
+/** Parses an app message; returns null for anything that is not a JSON object. */
+function parseMessage(data) {
+  let msg;
+  try {
+    msg = JSON.parse(typeof data === 'string' ? data : data.toString('utf8'));
+  } catch {
+    return null;
+  }
+  return msg && typeof msg === 'object' && !Array.isArray(msg) ? msg : null;
+}
+
+/** Screenshot options: scale 0.1-4 (1 = one pixel per pt/dp), quality 0.1-1 (JPEG), format jpeg|png. */
+function validateScreenshot(o, where) {
+  if (o === true) return {};
+  if (!o || typeof o !== 'object' || Array.isArray(o)) throw httpError(400, `${where} must be true or an object`);
+  const out = {};
+  for (const [k, v] of Object.entries(o)) {
+    if (k === 'scale' || k === 'quality') {
+      const [min, max] = k === 'scale' ? [0.1, 4] : [0.1, 1];
+      if (typeof v !== 'number' || !Number.isFinite(v) || v < min || v > max) throw httpError(400, `${where}.${k} must be a number from ${min} to ${max}`);
+      out[k] = v;
+    } else if (k === 'format') {
+      if (v !== 'jpeg' && v !== 'png') throw httpError(400, `${where}.format must be "jpeg" or "png"`);
+      out.format = v;
+    } else {
+      throw httpError(400, `Unknown ${where} field "${k}"`);
+    }
+  }
+  return out;
+}
+
+const FPS_ACTIONS = ['show', 'hide', 'start', 'stop', 'read', 'list', 'status'];
+
+/** fps: {action, id? (recording id), interval? (sample interval in ms, 50-10000)}. */
+function validateFps(params) {
+  const out = {};
+  for (const [k, v] of Object.entries(params)) {
+    if (k === 'action') {
+      if (!FPS_ACTIONS.includes(v)) throw httpError(400, `action must be one of ${FPS_ACTIONS.join(', ')}`);
+      out.action = v;
+    } else if (k === 'id') {
+      if (typeof v !== 'string' || !/^[A-Za-z0-9-]{1,64}$/.test(v)) throw httpError(400, 'id must be a recording id such as fps-1');
+      out.id = v;
+    } else if (k === 'interval') {
+      if (typeof v !== 'number' || !Number.isFinite(v) || v < 50 || v > 10000) throw httpError(400, 'interval must be a number of milliseconds from 50 to 10000');
+      out.interval = v;
+    } else {
+      throw httpError(400, `Unknown fps field "${k}"`);
+    }
+  }
+  return out;
+}
+
+/** Validates command params from the API; returns a plain object or throws a 400. */
+function validateParams(params, cmd) {
+  if (params == null) return {};
+  if (typeof params !== 'object' || Array.isArray(params)) throw httpError(400, 'params must be a JSON object');
+  if (cmd === 'screenshot') return validateScreenshot(params, 'params');
+  if (cmd === 'fps') return validateFps(params);
+  const out = {};
+  if (params.screenshot !== undefined && params.screenshot !== false) out.screenshot = validateScreenshot(params.screenshot, 'screenshot');
+  if (params.visibleOnly !== undefined) {
+    if (typeof params.visibleOnly !== 'boolean') throw httpError(400, 'visibleOnly must be true or false');
+    out.visibleOnly = params.visibleOnly;
+  }
+  if (params.match !== undefined) {
+    const m = params.match;
+    if (!m || typeof m !== 'object' || Array.isArray(m)) throw httpError(400, 'match must be an object');
+    out.match = {};
+    for (const [k, v] of Object.entries(m)) {
+      if (k === 'tag') {
+        if (!Number.isInteger(v)) throw httpError(400, 'match.tag must be an integer');
+        out.match.tag = v;
+      } else if (['testID', 'type', 'owner', 'text'].includes(k)) {
+        if (typeof v !== 'string') throw httpError(400, `match.${k} must be a string`);
+        out.match[k] = v;
+      } else {
+        throw httpError(400, `Unknown match field "${k}"`);
+      }
+    }
+  }
+  return out;
+}
+
+function createServer({ port = 8347, host = '127.0.0.1', timeoutMs = 10000, log = () => {}, registry = new Registry() } = {}) {
+  const events = new EventEmitter();
+  const pending = new Map();
+  let nextId = 1;
+  registry.load();
+
+  const changed = () => events.emit('devices', registry.list());
+
+  function request(selector, cmd, params = {}) {
+    let device;
+    let clean;
+    try {
+      if (!COMMANDS.has(cmd)) throw httpError(400, `Unknown command "${cmd}"`);
+      clean = validateParams(params, cmd);
+      device = registry.resolve(selector);
+    } catch (e) {
+      return Promise.reject(e);
+    }
+    const socket = registry.socketOf(device.id);
+    return new Promise((resolve, reject) => {
+      const id = nextId++;
+      const started = Date.now();
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(httpError(504, `${device.id} did not answer "${cmd}" within ${timeoutMs / 1000}s`));
+      }, timeoutMs);
+      pending.set(id, {
+        socket,
+        done: (msg) => {
+          clearTimeout(timer);
+          resolve({ ...msg, device: device.id, app: device.appName, ms: Date.now() - started });
+        },
+      });
+      socket.send(JSON.stringify({ id, cmd, params: clean }));
+    });
+  }
+
+  const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_MESSAGE });
+  wss.on('connection', (socket) => {
+    socket.on('message', (data) => {
+      const msg = parseMessage(data);
+      if (!msg) return;
+      if (msg.type === 'hello') {
+        const result = registry.connect(msg, socket);
+        if (!result) return;
+        if (result.replaced) result.replaced.terminate();
+        log(`connected    ${result.record.id}  ${result.record.appName || result.record.bundleId} ${result.record.appVersion || ''} · ${result.record.os || result.record.platform} · ${result.record.deviceName || ''}`);
+        changed();
+      } else if (msg.type === 'response') {
+        const entry = pending.get(msg.id);
+        if (!entry || entry.socket !== socket) return;
+        pending.delete(msg.id);
+        registry.touch(socket);
+        entry.done(msg);
+      }
+    });
+    socket.on('close', () => {
+      const record = registry.disconnect(socket);
+      if (!record) return;
+      for (const [id, entry] of pending) {
+        if (entry.socket === socket) {
+          pending.delete(id);
+          entry.done({ type: 'response', id, ok: false, error: `${record.id} disconnected before answering` });
+        }
+      }
+      log(`disconnected ${record.id}`);
+      changed();
+    });
+    socket.on('error', () => {});
+  });
+
+  // An oversized body is drained (up to a hard cap) before answering, so the client
+  // receives the 413 instead of a reset connection.
+  async function readBody(req) {
+    let body = '';
+    let received = 0;
+    for await (const chunk of req) {
+      received += chunk.length;
+      if (received > MAX_DRAIN) {
+        req.destroy();
+        throw httpError(413, 'Request body is too large');
+      }
+      if (received <= MAX_BODY) body += chunk;
+    }
+    if (received > MAX_BODY) throw httpError(413, 'Request body is too large');
+    if (!body) return {};
+    try {
+      return JSON.parse(body);
+    } catch {
+      throw httpError(400, 'Request body must be JSON');
+    }
+  }
+
+  const server = http.createServer(async (req, res) => {
+    const json = (status, body) => {
+      if (res.headersSent) return;
+      res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+      res.end(JSON.stringify(body));
+    };
+    try {
+      const url = new URL(req.url, 'http://localhost');
+      if (req.method === 'GET' && STATIC[url.pathname]) {
+        const file = path.join(WEB_ROOT, STATIC[url.pathname]);
+        res.writeHead(200, { 'content-type': TYPES[path.extname(file)], 'cache-control': 'no-store' });
+        return fs.createReadStream(file).pipe(res);
+      }
+      if (url.pathname === '/api/devices') {
+        if (req.method === 'GET') return json(200, registry.list());
+        if (req.method === 'DELETE') {
+          const removed = registry.prune();
+          changed();
+          return json(200, { removed });
+        }
+        throw httpError(405, 'Use GET or DELETE');
+      }
+      const forget = url.pathname.match(/^\/api\/devices\/([A-Za-z0-9-]+)$/);
+      if (forget && req.method === 'DELETE') {
+        registry.forget(forget[1]);
+        changed();
+        return json(200, { removed: 1 });
+      }
+      if (url.pathname === '/api/events') {
+        res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store', connection: 'keep-alive' });
+        const send = (list) => res.write(`event: devices\ndata: ${JSON.stringify(list)}\n\n`);
+        send(registry.list());
+        events.on('devices', send);
+        const ping = setInterval(() => res.write(': keep-alive\n\n'), 25000);
+        req.on('close', () => {
+          clearInterval(ping);
+          events.off('devices', send);
+        });
+        return;
+      }
+      const m = url.pathname.match(/^\/api\/([a-z]+)$/);
+      if (m) {
+        if (req.method !== 'GET' && req.method !== 'POST') throw httpError(405, 'Use GET or POST');
+        let params = {};
+        if (req.method === 'POST') params = await readBody(req);
+        else if (url.searchParams.has('params')) {
+          try {
+            params = JSON.parse(url.searchParams.get('params'));
+          } catch {
+            throw httpError(400, 'params must be JSON');
+          }
+        }
+        return json(200, await request(url.searchParams.get('device') || undefined, m[1], params));
+      }
+      throw httpError(404, 'Not found');
+    } catch (e) {
+      json(e.status || 500, { error: e.message });
+    }
+  });
+
+  server.on('upgrade', (req, socket, head) => {
+    wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req));
+  });
+
+  return {
+    events,
+    registry,
+    devices: () => registry.list(),
+    request,
+    address: () => server.address(),
+    listen: () =>
+      new Promise((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(port, host, () => resolve(server.address()));
+      }),
+    close: () =>
+      new Promise((resolve) => {
+        for (const client of wss.clients) client.terminate();
+        server.closeAllConnections?.();
+        server.close(() => resolve());
+      }),
+    waitForDevice: (selector, ms) =>
+      new Promise((resolve, reject) => {
+        const attempt = () => {
+          try {
+            return registry.resolve(selector).id;
+          } catch {
+            return null;
+          }
+        };
+        const ready = attempt();
+        if (ready) return resolve(ready);
+        const timer = setTimeout(() => {
+          events.off('devices', check);
+          reject(new Error(`No matching app connected within ${ms / 1000}s. Is a debug build with ui-tree-query running and pointed at port ${port}?`));
+        }, ms);
+        function check() {
+          const id = attempt();
+          if (!id) return;
+          clearTimeout(timer);
+          events.off('devices', check);
+          resolve(id);
+        }
+        events.on('devices', check);
+      }),
+  };
+}
+
+module.exports = { createServer, COMMANDS, parseMessage, validateParams };

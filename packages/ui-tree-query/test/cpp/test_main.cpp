@@ -1,0 +1,662 @@
+// Unit tests for the shared C++ core: JSON codec and the query/join/fit logic.
+#include "Json.hpp"
+#include "UiTreeQueryCore.h"
+
+#include <chrono>
+#include <clocale>
+#include <cstdio>
+#include <cstring>
+#include <functional>
+#include <limits>
+#include <initializer_list>
+#include <string>
+#include <vector>
+
+using uitq::Json;
+
+namespace {
+
+int checks = 0;
+int failures = 0;
+std::vector<std::pair<const char *, std::function<void()>>> &tests() {
+  static std::vector<std::pair<const char *, std::function<void()>>> t;
+  return t;
+}
+struct Reg {
+  Reg(const char *name, std::function<void()> fn) { tests().emplace_back(name, std::move(fn)); }
+};
+
+#define CHECK(cond)                                                                   \
+  do {                                                                                \
+    checks++;                                                                         \
+    if (!(cond)) {                                                                    \
+      failures++;                                                                     \
+      std::fprintf(stderr, "  %s:%d: CHECK(%s) failed\n", __FILE__, __LINE__, #cond); \
+    }                                                                                 \
+  } while (0)
+#define CHECK_EQ(a, b) CHECK((a) == (b))
+#define TEST(name)                         \
+  static void name();                      \
+  static Reg reg_##name(#name, name);      \
+  static void name()
+
+std::string run(const char *cmd, const std::string &params, const std::string &native, const std::string &react, const char *error = "") {
+  char *out = UiTreeQueryBuild(cmd, params.c_str(), native.c_str(), react.c_str(), error);
+  std::string s = out ? out : "";
+  UiTreeQueryFree(out);
+  return s;
+}
+
+Json query(const char *cmd, const std::string &params, const std::string &native, const std::string &react) {
+  Json j = Json::parse(run(cmd, params, native, react));
+  CHECK(j.isObj());
+  return j;
+}
+
+const Json *find(const Json &list, const char *testID) {
+  if (!list.isArr()) return nullptr;
+  for (auto &e : list.a) {
+    auto id = e.get("testID");
+    if (id && id->isStr() && id->s == testID) return &e;
+  }
+  return nullptr;
+}
+
+std::string str(const Json *j) { return j && j->isStr() ? j->s : std::string("<missing>"); }
+double num(const Json *j) { return j && j->isNum() ? j->n : -99999; }
+const Json *at(const Json *j, std::initializer_list<const char *> path) {
+  for (const char *k : path) {
+    if (!j) return nullptr;
+    j = j->get(k);
+  }
+  return j;
+}
+
+std::string rect(double x, double y, double w, double h) {
+  char b[160];
+  std::snprintf(b, sizeof b, "{\"x\":%g,\"y\":%g,\"w\":%g,\"h\":%g}", x, y, w, h);
+  return b;
+}
+
+// A native node with frame == screenFrame and a full visible rect unless overridden.
+std::string nv(int tag, double x, double y, double w, double h, const std::string &extra = "", const std::string &children = "") {
+  std::string r = rect(x, y, w, h);
+  std::string vis = extra.find("\"visibleRect\"") == std::string::npos ? ",\"visibleRect\":" + r + ",\"screenVisibleRect\":" + r : "";
+  return "{\"tag\":" + std::to_string(tag) + ",\"cls\":\"V\",\"frame\":" + r + ",\"screenFrame\":" + r + vis +
+         ",\"hidden\":false,\"alpha\":1" + extra + ",\"children\":[" + children + "]}";
+}
+
+std::string window(const std::string &children, double w = 400, double h = 800) {
+  return "{\"screen\":{\"w\":" + std::to_string(w) + ",\"h\":" + std::to_string(h) + "},\"windows\":[" +
+         nv(1, 0, 0, w, h, "", children) + "]}";
+}
+
+std::string fiber(int parent, int kind, const char *type, int tag, const std::string &props, const std::string &rectJson = "null", const std::string &extra = "") {
+  return "{\"parent\":" + std::to_string(parent) + ",\"kind\":" + std::to_string(kind) + ",\"type\":" +
+         (type ? std::string("\"") + type + "\"" : "null") + ",\"tag\":" + (tag ? std::to_string(tag) : "null") +
+         ",\"props\":" + props + ",\"rect\":" + rectJson + ",\"box\":" + rectJson + extra + "}";
+}
+
+std::string react(std::initializer_list<std::string> fibers) {
+  std::string s = "{\"error\":null,\"nodes\":[";
+  bool first = true;
+  for (auto &f : fibers) {
+    if (!first) s += ",";
+    s += f;
+    first = false;
+  }
+  return s + "]}";
+}
+
+std::string arr4(double x, double y, double w, double h) {
+  char b[120];
+  std::snprintf(b, sizeof b, "[%g,%g,%g,%g]", x, y, w, h);
+  return b;
+}
+
+// ---------------------------------------------------------------------------------------------
+// JSON codec
+
+TEST(json_parses_values) {
+  Json j = Json::parse(R"( {"a":[1,-2.5,3e2,true,false,null,"x"],"b":{"c":{}}} )");
+  CHECK(j.isObj());
+  auto a = j.get("a");
+  CHECK(a && a->isArr() && a->a.size() == 7);
+  CHECK_EQ(a->a[1].n, -2.5);
+  CHECK_EQ(a->a[2].n, 300);
+  CHECK(a->a[3].t == Json::T::Bool && a->a[3].b);
+  CHECK(a->a[5].t == Json::T::Null);
+  CHECK_EQ(a->a[6].s, "x");
+  CHECK(at(&j, {"b", "c"}) && at(&j, {"b", "c"})->isObj());
+}
+
+TEST(json_decodes_escapes_and_unicode) {
+  CHECK_EQ(Json::parse(R"("a\"b\\c\/d\n\t\r\b\f")").s, std::string("a\"b\\c/d\n\t\r\b\f"));
+  CHECK_EQ(Json::parse(R"("\u00e9")").s, "\xC3\xA9");
+  CHECK_EQ(Json::parse(R"("\ud83d\ude00")").s, "\xF0\x9F\x98\x80");
+  CHECK_EQ(Json::parse(R"("\ud83d")").s, "\xEF\xBF\xBD");
+  CHECK_EQ(Json::parse(R"("\ude00x")").s, "\xEF\xBF\xBDx");
+  CHECK_EQ(Json::parse(R"("\ud83d\u0041")").s, "\xEF\xBF\xBD" "A");
+}
+
+TEST(json_rejects_invalid_input) {
+  for (const char *bad : {"", " ", "nan", "NaN", "inf", "-inf", "Infinity", "0x10", "01", "1.", ".5", "1e", "1e+", "-", "+1",
+                          "[1,]", "[1 2]", "{\"a\"}", "{\"a\":}", "{a:1}", "\"abc", "\"\\x\"", "\"\\u12G4\"", "\"\\u12\"",
+                          "1 2", "tru", "nul", "[", "]", "{\"a\":1,}", "\"\\", "[1]x"}) {
+    Json j = Json::parse(bad);
+    if (j.t != Json::T::Null) std::fprintf(stderr, "  accepted invalid input: %s\n", bad);
+    CHECK(j.t == Json::T::Null);
+  }
+}
+
+TEST(json_clamps_out_of_range_numbers) {
+  Json big = Json::parse("-2.2222e2222253");
+  CHECK(big.isNum() && big.n == -std::numeric_limits<double>::max());
+  CHECK_EQ(Json::parse(big.dump()).dump(), big.dump());
+  CHECK_EQ(std::strtod(big.dump().c_str(), nullptr), -std::numeric_limits<double>::max());
+  CHECK_EQ(Json::number(0.1).dump(), "0.1");
+  CHECK_EQ(Json::number(1.0 / 3).dump(), "0.33333333333333331");
+  CHECK_EQ(Json::parse("1e-400").n, 0);
+}
+
+TEST(json_limits_nesting_depth) {
+  std::string deep(5000, '[');
+  deep += std::string(5000, ']');
+  CHECK(Json::parse(deep).t == Json::T::Null);
+  std::string ok(1000, '[');
+  ok += std::string(1000, ']');
+  CHECK(Json::parse(ok).isArr());
+}
+
+TEST(json_duplicate_keys_use_last_value) {
+  Json j = Json::parse(R"({"a":1,"b":2,"a":3})");
+  CHECK_EQ(num(j.get("a")), 3);
+  j.set("a", Json::number(4));
+  CHECK_EQ(num(j.get("a")), 4);
+}
+
+TEST(json_dumps_and_round_trips) {
+  Json o = Json::object();
+  o.set("s", Json::string(std::string("q\"\\\n\x01", 5)));
+  o.set("i", Json::number(42));
+  o.set("f", Json::number(0.1));
+  o.set("nan", Json::number(NAN));
+  o.set("inf", Json::number(INFINITY));
+  o.set("big", Json::number(1e300));
+  std::string d = o.dump();
+  CHECK_EQ(d, R"({"s":"q\"\\\n\u0001","i":42,"f":0.1,"nan":null,"inf":null,"big":1e+300})");
+  CHECK_EQ(Json::parse(d).dump(), d);
+  o.set("i", Json::number(7));
+  CHECK_EQ(num(o.get("i")), 7);
+  CHECK_EQ(o.o.size(), 6u);
+}
+
+TEST(json_numbers_ignore_c_locale) {
+  const char *saved = std::setlocale(LC_NUMERIC, nullptr);
+  std::string restore = saved ? saved : "C";
+  bool switched = false;
+  for (const char *loc : {"de_DE.UTF-8", "de_DE", "fr_FR.UTF-8", "ru_RU.UTF-8"}) {
+    if (std::setlocale(LC_NUMERIC, loc)) {
+      switched = true;
+      break;
+    }
+  }
+  CHECK_EQ(Json::parse("1.5").n, 1.5);
+  CHECK_EQ(Json::number(2.25).dump(), "2.25");
+  std::setlocale(LC_NUMERIC, restore.c_str());
+  if (!switched) std::fprintf(stderr, "  (no comma-decimal locale installed; ran in C locale)\n");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Query
+
+TEST(query_survives_garbage_and_missing_inputs) {
+  for (const char *cmd : {"measure", "tree", "fits", "squeezed", "", "bogus"}) {
+    for (const char *in : {"", "null", "[]", "{}", "42", "\"x\"", "{\"nodes\":7}", "{\"windows\":{}}", "not json"}) {
+      Json j = query(cmd, in, in, in);
+      CHECK(j.isObj());
+    }
+  }
+  char *out = UiTreeQueryBuild(nullptr, nullptr, nullptr, nullptr, nullptr);
+  CHECK(out && Json::parse(out).isObj());
+  UiTreeQueryFree(out);
+  UiTreeQueryFree(nullptr);
+}
+
+TEST(query_reports_status_for_each_case) {
+  std::string native = window(
+      nv(10, 10, 10, 50, 50) + "," +
+      nv(11, 10, 70, 200, 40, ",\"visibleRect\":" + rect(10, 70, 100, 40)) + "," +
+      nv(12, 10, 120, 50, 50, ",\"alpha\":0") + "," +
+      nv(13, -500, 0, 50, 50, ",\"visibleRect\":null"));
+  std::string r = react({
+      fiber(-1, 3, nullptr, 0, "null", "null", ",\"rootTag\":1"),
+      fiber(0, 5, "RCTView", 10, R"({"testID":"vis"})", arr4(10, 10, 50, 50)),
+      fiber(0, 5, "RCTView", 11, R"({"testID":"clip"})", arr4(10, 70, 200, 40)),
+      fiber(0, 5, "RCTView", 12, R"({"testID":"hid"})", arr4(10, 120, 50, 50)),
+      fiber(0, 5, "RCTView", 13, R"({"testID":"off"})", arr4(-500, 0, 50, 50)),
+      fiber(0, 5, "RCTView", 14, R"({"testID":"flat"})", arr4(1, 1, 1, 1)),
+      fiber(0, 5, "RCTView", 0, R"({"testID":"untagged"})", arr4(1, 1, 1, 1)),
+  });
+  Json j = query("measure", R"({"visibleOnly":false})", native, r);
+  auto joined = j.get("joined");
+  CHECK_EQ(str(at(find(*joined, "vis"), {"status"})), "visible");
+  CHECK_EQ(str(at(find(*joined, "clip"), {"status"})), "clipped");
+  CHECK_EQ(str(at(find(*joined, "hid"), {"status"})), "hidden");
+  CHECK_EQ(str(at(find(*joined, "off"), {"status"})), "offscreen");
+  CHECK_EQ(str(at(find(*joined, "flat"), {"status"})), "flattened");
+  CHECK_EQ(str(at(find(*joined, "untagged"), {"status"})), "not-mounted");
+
+  Json visible = query("measure", "{}", native, r);
+  CHECK(find(*visible.get("joined"), "vis") && find(*visible.get("joined"), "clip"));
+  CHECK(!find(*visible.get("joined"), "hid") && !find(*visible.get("joined"), "off") && !find(*visible.get("joined"), "flat"));
+}
+
+TEST(query_owners_and_text_only_on_text_nodes) {
+  std::string native = window(nv(20, 0, 0, 100, 100) + "," + nv(21, 0, 0, 100, 20));
+  std::string r = react({
+      fiber(-1, 3, nullptr, 0, "null"),
+      fiber(0, 0, "App", 0, "{}"),
+      fiber(1, 0, "Card", 0, "{}"),
+      fiber(2, 5, "RCTView", 20, R"({"testID":"box"})", arr4(0, 0, 100, 100)),
+      fiber(3, 11, "Text", 0, "{}"),
+      fiber(4, 5, "RCTText", 21, R"({"testID":"label"})", arr4(0, 0, 100, 20)),
+      fiber(5, 6, nullptr, 0, "null", "null", ",\"text\":\"Hello \""),
+      fiber(5, 5, "RCTVirtualText", 0, "{}"),
+      fiber(7, 6, nullptr, 0, "null", "null", ",\"text\":\"world\""),
+  });
+  Json j = query("measure", R"({"visibleOnly":false})", native, r);
+  auto joined = j.get("joined");
+  const Json *box = find(*joined, "box");
+  const Json *label = find(*joined, "label");
+  CHECK(box && !box->get("text"));
+  CHECK_EQ(str(at(label, {"text"})), "Hello world");
+  auto owners = at(box, {"owners"});
+  CHECK(owners && owners->isArr() && owners->a.size() == 2 && owners->a[0].s == "App" && owners->a[1].s == "Card");
+  CHECK_EQ(str(&at(label, {"owners"})->a[0]), "Text");
+}
+
+TEST(query_places_react_layout_through_root_view) {
+  std::string native = window(nv(5, 0, 50, 400, 750, ",\"screenFrame\":" + rect(0, 70, 400, 750), nv(30, 20, 160, 100, 40)));
+  std::string r = react({
+      fiber(-1, 3, nullptr, 0, "null", "null", ",\"rootTag\":5"),
+      fiber(0, 5, "RCTView", 30, R"({"testID":"a"})", arr4(20, 110, 100, 40)),
+  });
+  Json j = query("measure", "{}", native, r);
+  const Json *a = find(*j.get("joined"), "a");
+  CHECK_EQ(num(at(a, {"react", "layout", "y"})), 160);
+  CHECK_EQ(num(at(a, {"react", "screenLayout", "y"})), 180);
+  CHECK_EQ(num(at(a, {"delta", "y"})), 0);
+  CHECK(at(a, {"mismatch"}) && !at(a, {"mismatch"})->b);
+}
+
+TEST(query_box_is_placed_at_scrolled_position) {
+  std::string scrollOff = ",\"scrollOffset\":{\"x\":0,\"y\":30}";
+  std::string native = window(
+      nv(40, 0, 0, 400, 800, ",\"scroll\":true,\"contentOffset\":{\"x\":0,\"y\":30}",
+         nv(41, 0, -30, 400, 2000, scrollOff, nv(42, 10, 70, 50, 50, scrollOff))));
+  std::string r = react({
+      fiber(-1, 3, nullptr, 0, "null"),
+      fiber(0, 5, "RCTScrollView", 40, "{}", arr4(0, 0, 400, 800)),
+      fiber(1, 5, "RCTScrollContentView", 41, "{}", arr4(0, -30, 400, 2000)),
+      fiber(2, 5, "RCTView", 42, R"({"testID":"item"})", "[10,70,50,50]", ""),
+      fiber(2, 5, "RCTView", 43, R"({"testID":"flat"})", "[10,130,50,50]", ""),
+  });
+  // Fabric's untransformed box ignores scroll: report it 30 lower than the real position.
+  std::string fixed = r;
+  for (auto [from, to] : {std::pair<std::string, std::string>{"\"box\":[10,70,50,50]", "\"box\":[10,100,50,50]"},
+                          {"\"box\":[10,130,50,50]", "\"box\":[10,160,50,50]"},
+                          {"\"box\":[0,-30,400,2000]", "\"box\":[0,0,400,2000]"}}) {
+    auto p = fixed.find(from);
+    CHECK(p != std::string::npos);
+    if (p != std::string::npos) fixed.replace(p, from.size(), to);
+  }
+  Json j = query("measure", R"({"visibleOnly":false})", native, fixed);
+  CHECK_EQ(num(at(find(*j.get("joined"), "item"), {"react", "box", "y"})), 70);
+  CHECK_EQ(num(at(find(*j.get("joined"), "flat"), {"react", "box", "y"})), 130);
+}
+
+TEST(query_fit_verdicts) {
+  std::string tm = [](const char *natural, const char *wrapped, int lines, bool truncated, const char *ellipsized) {
+    return std::string(",\"textMetrics\":{\"natural\":") + natural + ",\"wrapped\":" + wrapped + ",\"lines\":" + std::to_string(lines) +
+           ",\"renderedLines\":1,\"truncated\":" + (truncated ? "true" : "false") + ellipsized + "}";
+  }("{\"w\":400,\"h\":20}", "{\"w\":118,\"h\":80}", 4, true, ",\"ellipsized\":true");
+  std::string tmNoNative = ",\"textMetrics\":{\"natural\":{\"w\":400,\"h\":20},\"wrapped\":{\"w\":118,\"h\":80},\"lines\":4,\"truncated\":true}";
+  std::string tmWrap = ",\"textMetrics\":{\"natural\":{\"w\":300,\"h\":20},\"wrapped\":{\"w\":150,\"h\":60},\"lines\":3,\"truncated\":false}";
+  std::string native = window(
+      nv(50, 20, 10, 120, 20, tm) + "," +
+      nv(51, 20, 40, 120, 20, tmNoNative) + "," +
+      nv(52, 20, 70, 120, 20, tmNoNative) + "," +
+      nv(53, 20, 100, 160, 60, tmWrap) + "," +
+      nv(54, 20, 170, 95, 30) + "," +
+      nv(55, 20, 210, 100, 40, ",\"clips\":false") + "," + nv(56, 20, 210, 160, 20) + "," +
+      nv(57, 20, 260, 100, 40, ",\"clips\":true") + "," + nv(58, 20, 260, 160, 20, ",\"visibleRect\":" + rect(20, 260, 100, 20)) + "," +
+      nv(59, 300, 320, 200, 30, ",\"visibleRect\":" + rect(300, 320, 100, 30)) + "," +
+      nv(60, 900, 320, 50, 30, ",\"visibleRect\":null") + "," +
+      nv(61, 0, 360, 400, 100, ",\"scroll\":true") + "," + nv(62, 0, 360, 400, 900, ",\"visibleRect\":" + rect(0, 360, 400, 100)) + "," +
+      nv(63, 20, 470, 95, 40) + "," + nv(64, 20, 470, 160, 20));
+  std::string r = react({
+      fiber(-1, 3, nullptr, 0, "null"),
+      fiber(0, 5, "RCTText", 50, R"({"testID":"cut-native"})", arr4(20, 10, 120, 20)),
+      fiber(0, 5, "RCTText", 51, R"({"testID":"cut-lines","numberOfLines":1})", arr4(20, 40, 120, 20)),
+      fiber(0, 5, "RCTText", 52, R"({"testID":"cut-clip","numberOfLines":1,"ellipsizeMode":"clip"})", arr4(20, 70, 120, 20)),
+      fiber(0, 5, "RCTText", 53, R"({"testID":"wrap"})", arr4(20, 100, 160, 60)),
+      fiber(0, 5, "RCTView", 54, R"({"testID":"shrunk","style":[{"width":150},[{"height":30}]]})", arr4(20, 170, 95, 30)),
+      fiber(0, 5, "RCTView", 55, R"({"testID":"spill"})", arr4(20, 210, 100, 40)),
+      fiber(6, 5, "RCTView", 56, "{}", arr4(20, 210, 160, 20)),
+      fiber(0, 5, "RCTView", 57, R"({"testID":"clipper","style":{"overflow":"hidden"}})", arr4(20, 260, 100, 40)),
+      fiber(8, 5, "RCTView", 58, "{}", arr4(20, 260, 160, 20)),
+      fiber(0, 5, "RCTView", 59, R"({"testID":"edge"})", arr4(300, 320, 200, 30)),
+      fiber(0, 5, "RCTView", 60, R"({"testID":"gone"})", arr4(900, 320, 50, 30)),
+      fiber(0, 5, "RCTScrollView", 61, R"({"testID":"scroller"})", arr4(0, 360, 400, 100)),
+      fiber(12, 5, "RCTScrollContentView", 62, "{}", arr4(0, 360, 400, 900)),
+      fiber(0, 5, "RCTView", 63, R"({"testID":"both","style":{"width":150}})", arr4(20, 470, 95, 40)),
+      fiber(14, 5, "RCTView", 64, "{}", arr4(20, 470, 160, 20)),
+  });
+  Json j = query("fits", R"({"visibleOnly":false})", native, r);
+  auto nodes = j.get("nodes");
+  CHECK(nodes && nodes->isArr());
+  auto verdict = [&](const char *id) { return str(at(find(*nodes, id), {"verdict"})); };
+  auto firstIssue = [&](const char *id) -> const Json * {
+    auto issues = at(find(*nodes, id), {"issues"});
+    return issues && issues->isArr() && !issues->a.empty() ? &issues->a[0] : nullptr;
+  };
+  CHECK_EQ(verdict("cut-native"), "truncated");
+  CHECK_EQ(str(at(firstIssue("cut-native"), {"ellipsisSource"})), "native-layout");
+  CHECK(at(firstIssue("cut-native"), {"ellipsized"})->b);
+  CHECK_EQ(str(at(firstIssue("cut-lines"), {"ellipsisSource"})), "rn-rule");
+  CHECK(at(firstIssue("cut-lines"), {"ellipsized"})->b);
+  CHECK_EQ(str(at(firstIssue("cut-lines"), {"ellipsizeMode"})), "tail");
+  CHECK(!at(firstIssue("cut-clip"), {"ellipsized"})->b);
+  CHECK_EQ(verdict("wrap"), "wraps");
+  CHECK_EQ(verdict("shrunk"), "squeezed");
+  CHECK_EQ(num(at(firstIssue("shrunk"), {"declared"})), 150);
+  CHECK_EQ(verdict("spill"), "overflowing");
+  CHECK_EQ(num(at(firstIssue("spill"), {"by", "right"})), 60);
+  CHECK_EQ(verdict("clipper"), "clipping-content");
+  CHECK_EQ(verdict("edge"), "exceeds-screen");
+  CHECK_EQ(verdict("gone"), "fits");
+  CHECK_EQ(verdict("scroller"), "fits");
+  CHECK_EQ(verdict("both"), "squeezed");
+  auto bothIssues = at(find(*nodes, "both"), {"issues"});
+  CHECK(bothIssues && bothIssues->a.size() == 2);
+
+  Json sq = query("squeezed", R"({"visibleOnly":false})", native, r);
+  CHECK(!find(*sq.get("nodes"), "wrap") && !find(*sq.get("nodes"), "gone") && find(*sq.get("nodes"), "shrunk"));
+}
+
+TEST(query_match_filters) {
+  std::string native = window(nv(70, 0, 0, 10, 10) + "," + nv(71, 0, 20, 10, 10));
+  std::string r = react({
+      fiber(-1, 3, nullptr, 0, "null"),
+      fiber(0, 0, "Header", 0, "{}"),
+      fiber(1, 5, "RCTText", 70, R"({"testID":"t1"})", arr4(0, 0, 10, 10)),
+      fiber(2, 6, nullptr, 0, "null", "null", ",\"text\":\"Buy now\""),
+      fiber(0, 5, "RCTView", 71, R"({"testID":"v1"})", arr4(0, 20, 10, 10)),
+  });
+  auto count = [&](const std::string &params) {
+    Json j = query("measure", params, native, r);
+    return j.get("joined") ? j.get("joined")->a.size() : 999;
+  };
+  CHECK_EQ(count("{}"), 2u);
+  CHECK_EQ(count(R"({"match":{"testID":"v1"}})"), 1u);
+  CHECK_EQ(count(R"({"match":{"tag":70}})"), 1u);
+  CHECK_EQ(count(R"({"match":{"type":"RCTText"}})"), 1u);
+  CHECK_EQ(count(R"({"match":{"owner":"Header"}})"), 1u);
+  CHECK_EQ(count(R"({"match":{"text":"now"}})"), 1u);
+  CHECK_EQ(count(R"({"match":{"text":"later"}})"), 0u);
+  CHECK_EQ(count(R"({"match":{"testID":5}})"), 2u);
+  CHECK_EQ(count(R"({"match":"nope"})"), 2u);
+}
+
+TEST(query_tree_nests_prunes_and_caps_depth) {
+  std::string native = window(nv(80, 0, 0, 100, 100, "", nv(81, 0, 0, 50, 50) + "," + nv(82, 0, 0, 50, 50, ",\"hidden\":true")));
+  std::string r = react({
+      fiber(-1, 3, nullptr, 0, "null"),
+      fiber(0, 5, "RCTView", 80, R"({"testID":"root"})", arr4(0, 0, 100, 100)),
+      fiber(1, 5, "RCTView", 81, R"({"testID":"shown"})", arr4(0, 0, 50, 50)),
+      fiber(1, 5, "RCTView", 82, R"({"testID":"hidden"})", arr4(0, 0, 50, 50)),
+  });
+  Json j = query("tree", "{}", native, r);
+  auto top = j.get("react");
+  CHECK(top && top->a.size() == 1);
+  auto kids = at(&top->a[0], {"children"});
+  CHECK(kids && kids->a.size() == 1 && str(kids->a[0].get("testID")) == "shown");
+  CHECK(j.get("native") && j.get("native")->isObj());
+
+  std::string chain = "{\"nodes\":[{\"parent\":-1,\"kind\":3}";
+  for (int i = 1; i <= 2000; i++) chain += ",{\"parent\":" + std::to_string(i - 1) + ",\"kind\":5,\"type\":\"RCTView\",\"rect\":[0,0,1,1]}";
+  chain += "]}";
+  std::string out = run("tree", R"({"visibleOnly":false})", "null", chain);
+  Json deep = Json::parse(out);
+  CHECK(deep.isObj());
+  int depth = 0;
+  const Json *n = deep.get("react");
+  bool omitted = false;
+  while (n && n->isArr() && !n->a.empty()) {
+    depth++;
+    if (n->a[0].get("childrenOmitted")) omitted = true;
+    n = n->a[0].get("children");
+  }
+  CHECK(depth <= 401 && depth > 100);
+  CHECK(omitted);
+}
+
+TEST(query_ignores_bad_parent_links_and_scales) {
+  std::string r = "{\"nodes\":[{\"parent\":5,\"kind\":5,\"tag\":1},{\"parent\":1,\"kind\":5,\"tag\":2},{\"parent\":-7,\"kind\":5},"
+                  "{\"parent\":1.5,\"kind\":\"x\"},{\"parent\":\"0\",\"kind\":6,\"text\":5},7,null,[]]}";
+  Json j = query("tree", R"({"visibleOnly":false})", "null", r);
+  CHECK(j.get("joined") && j.get("joined")->isArr());
+
+  std::string big = "{\"nodes\":[{\"parent\":-1,\"kind\":3}";
+  for (int i = 1; i <= 20000; i++) big += ",{\"parent\":" + std::to_string((i - 1) / 4) + ",\"kind\":5,\"type\":\"RCTView\",\"tag\":" + std::to_string(i) + ",\"rect\":[0,0,1,1]}";
+  big += "]}";
+  auto t0 = std::chrono::steady_clock::now();
+  Json k = query("measure", R"({"visibleOnly":false})", "null", big);
+  double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  CHECK(k.get("joined") && k.get("joined")->a.size() == 20000);
+  CHECK(secs < 10);
+}
+
+TEST(query_passes_errors_through) {
+  Json j = Json::parse(run("measure", "{}", "null", R"({"error":"no-devtools-hook","nodes":[]})", "JS thread did not respond"));
+  CHECK_EQ(str(j.get("reactError")), "no-devtools-hook");
+  CHECK_EQ(str(j.get("error")), "JS thread did not respond");
+}
+
+TEST(testids_lists_react_native_fallback_and_native_only_ids) {
+  std::string native = window(
+      nv(90, 0, 100, 50, 20, ",\"testID\":\"save\"") + "," +
+      nv(91, 0, 10, 50, 20, ",\"testID\":\"from-native\"") + "," +
+      nv(0, 200, 50, 30, 30, ",\"testID\":\"system-badge\",\"cls\":\"UIImageView\",\"label\":\"Badge\"") + "," +
+      nv(92, 0, 300, 50, 20) + "," + nv(93, 0, 400, 50, 20) + "," +
+      nv(94, -900, 0, 50, 20, ",\"visibleRect\":null"));
+  std::string r = react({
+      fiber(-1, 3, nullptr, 0, "null"),
+      fiber(0, 5, "RCTView", 90, R"({"testID":"save"})", arr4(0, 100, 50, 20)),
+      fiber(0, 5, "RCTView", 91, "{}", arr4(0, 10, 50, 20)),
+      fiber(0, 5, "RCTView", 92, R"({"testID":"row-1"})", arr4(0, 300, 50, 20)),
+      fiber(0, 5, "RCTView", 93, R"({"testID":"row-1"})", arr4(0, 400, 50, 20)),
+      fiber(0, 5, "RCTView", 94, R"({"testID":"hidden-away"})", arr4(-900, 0, 50, 20)),
+      fiber(0, 5, "RCTView", 95, R"({"testID":"Row-2"})", arr4(0, 500, 50, 20)),
+  });
+  Json j = query("testids", "{}", native, r);
+  auto ids = j.get("testIDs");
+  CHECK(ids && ids->isArr());
+  std::vector<std::string> order;
+  for (auto &e : ids->a) order.push_back(str(e.get("testID")));
+  CHECK((order == std::vector<std::string>{"from-native", "system-badge", "save", "row-1", "row-1"}));
+  CHECK_EQ(str(at(&ids->a[0], {"source"})), "native");
+  CHECK_EQ(str(at(&ids->a[1], {"source"})), "native-only");
+  CHECK_EQ(str(at(&ids->a[1], {"type"})), "UIImageView");
+  CHECK_EQ(str(at(&ids->a[1], {"text"})), "Badge");
+  CHECK_EQ(str(at(&ids->a[2], {"source"})), "react");
+  CHECK_EQ(num(at(&ids->a[3], {"count"})), 2);
+  CHECK_EQ(num(at(&ids->a[2], {"screenFrame", "y"})), 100);
+  CHECK(!j.get("joined"));
+  auto dup = j.get("duplicateTestIDs");
+  CHECK(dup && dup->a.size() == 1 && dup->a[0].s == "row-1");
+
+  Json all = query("testids", R"({"visibleOnly":false})", native, r);
+  CHECK_EQ(all.get("testIDs")->a.size(), 7u);
+  Json glob = query("testids", R"({"visibleOnly":false,"match":{"testID":"row-*"}})", native, r);
+  CHECK_EQ(glob.get("testIDs")->a.size(), 2u);
+  Json exact = query("testids", R"({"visibleOnly":false,"match":{"testID":"ROW-1"}})", native, r);
+  CHECK_EQ(exact.get("testIDs")->a.size(), 0u);
+
+  Json measured = query("measure", R"({"match":{"testID":"from-native"}})", native, r);
+  CHECK_EQ(str(at(&measured.get("joined")->a[0], {"testID"})), "from-native");
+  CHECK(measured.get("duplicateTestIDs"));
+}
+
+TEST(glob_matching_rules) {
+  Json native = Json::parse(window(nv(1, 0, 0, 1, 1)));
+  auto count = [&](const char *pattern, const char *id) {
+    std::string r = react({fiber(-1, 3, nullptr, 0, "null"), fiber(0, 5, "RCTView", 1, std::string("{\"testID\":\"") + id + "\"}", arr4(0, 0, 1, 1))});
+    Json j = query("testids", std::string("{\"match\":{\"testID\":\"") + pattern + "\"}}", native.dump(), r);
+    return j.get("testIDs")->a.size();
+  };
+  CHECK_EQ(count("a", "a"), 1u);
+  CHECK_EQ(count("a", "ab"), 0u);
+  CHECK_EQ(count("*", "anything"), 1u);
+  CHECK_EQ(count("a*c", "abbbc"), 1u);
+  CHECK_EQ(count("a*c", "abbbd"), 0u);
+  CHECK_EQ(count("*-row", "list-row"), 1u);
+  CHECK_EQ(count("**x**", "yxy"), 1u);
+  CHECK_EQ(count("A*", "abc"), 0u);
+}
+
+// ---------------------------------------------------------------------------------------------
+// FPS
+
+Json fps(const std::string &params, double now) {
+  char *out = UiTreeQueryFpsCommand(params.c_str(), now);
+  Json j = Json::parse(out ? out : "");
+  UiTreeQueryFree(out);
+  CHECK(j.isObj());
+  return j;
+}
+
+// Delivers `count` vsyncs at `hz` starting at vsync time `t0` (s) and wall clock `ms0`; every
+// `skipEvery`-th vsync is missed. Returns the next vsync time.
+double frames(double hz, int count, double t0, double ms0, int skipEvery = 0) {
+  double t = t0;
+  for (int i = 0; i < count; i++) {
+    if (skipEvery && i % skipEvery == skipEvery - 1) {
+      t += 1.0 / hz;
+      continue;
+    }
+    UiTreeQueryFpsFrame(t, ms0 + (t - t0) * 1000);
+    t += 1.0 / hz;
+  }
+  return t;
+}
+
+TEST(fps_measures_steady_vsync) {
+  UiTreeQueryFpsReset();
+  UiTreeQueryFpsSetRefreshRate(60);
+  frames(60, 121, 100.0, 1e12);
+  CHECK(std::fabs(UiTreeQueryFpsCurrent() - 60) < 0.2);
+  UiTreeQueryFpsReset();
+  UiTreeQueryFpsSetRefreshRate(120);
+  frames(120, 241, 5.0, 1e12);
+  CHECK(std::fabs(UiTreeQueryFpsCurrent() - 120) < 0.2);
+  CHECK_EQ(UiTreeQueryFpsNeedsFrames(), 0);
+}
+
+TEST(fps_records_samples_dropped_frames_and_summary) {
+  UiTreeQueryFpsReset();
+  UiTreeQueryFpsSetRefreshRate(60);
+  const double ms0 = 1.7e12;
+  Json started = fps(R"({"action":"start","interval":500})", ms0);
+  std::string id = str(at(&started, {"recording", "id"}));
+  CHECK_EQ(id, "fps-1");
+  CHECK_EQ(UiTreeQueryFpsNeedsFrames(), 1);
+  double t = frames(60, 120, 10.0, ms0);              // 2 s at a full 60 fps
+  t = frames(60, 120, t, ms0 + 2000, 2);               // 2 s where every second vsync is missed: 30 fps
+  Json read = fps(R"({"action":"read"})", ms0 + 4000);
+  CHECK_EQ(str(at(&read, {"recording", "status"})), "recording");
+  Json stopped = fps("{\"action\":\"stop\",\"id\":\"" + id + "\"}", ms0 + 4000);
+  const Json *rec = stopped.get("recording");
+  CHECK_EQ(str(at(rec, {"status"})), "stopped");
+  CHECK_EQ(num(at(rec, {"frames"})), 180);
+  CHECK(num(at(rec, {"dropped"})) >= 58 && num(at(rec, {"dropped"})) <= 61);
+  CHECK(num(at(rec, {"maxFps"})) >= 59 && num(at(rec, {"maxFps"})) <= 61);
+  CHECK(num(at(rec, {"minFps"})) >= 29 && num(at(rec, {"minFps"})) <= 31);
+  CHECK(num(at(rec, {"low1Fps"})) <= 31);
+  CHECK_EQ(num(at(rec, {"expiresAt"})), ms0 + 4000 + 30 * 60 * 1000);
+  auto samples = at(rec, {"samples"});
+  CHECK(samples && samples->a.size() >= 7 && samples->a.size() <= 9);
+  for (auto &s : samples->a) CHECK(num(s.get("t")) > ms0 && num(s.get("fps")) > 0);
+  CHECK_EQ(UiTreeQueryFpsNeedsFrames(), 0);
+}
+
+TEST(fps_keeps_stopped_recordings_for_30_minutes) {
+  UiTreeQueryFpsReset();
+  const double ms0 = 1.7e12;
+  fps(R"({"action":"start"})", ms0);
+  frames(60, 30, 1.0, ms0);
+  fps(R"({"action":"stop"})", ms0 + 1000);
+  CHECK(!fps(R"({"action":"read","id":"fps-1"})", ms0 + 1000 + 29 * 60 * 1000).get("error"));
+  CHECK_EQ(UiTreeQueryFpsPurge(ms0 + 1000 + 29 * 60 * 1000), 1);
+  CHECK_EQ(UiTreeQueryFpsPurge(ms0 + 1000 + 30 * 60 * 1000), 0);
+  CHECK(fps(R"({"action":"read","id":"fps-1"})", ms0 + 1000 + 30 * 60 * 1000).get("error"));
+}
+
+TEST(fps_stops_recordings_after_30_minutes) {
+  UiTreeQueryFpsReset();
+  const double ms0 = 1.7e12;
+  fps(R"({"action":"start","interval":10000})", ms0);
+  UiTreeQueryFpsFrame(1.0, ms0);
+  UiTreeQueryFpsFrame(1.0 + 1800.0, ms0 + 30 * 60 * 1000);
+  Json r = fps(R"({"action":"read","id":"fps-1"})", ms0 + 30 * 60 * 1000 + 1);
+  CHECK_EQ(str(at(&r, {"recording", "status"})), "stopped");
+  CHECK_EQ(str(at(&r, {"recording", "stopReason"})), "max-duration");
+}
+
+TEST(fps_pause_is_not_counted_as_dropped) {
+  UiTreeQueryFpsReset();
+  UiTreeQueryFpsSetRefreshRate(60);
+  const double ms0 = 1.7e12;
+  fps(R"({"action":"start"})", ms0);
+  double t = frames(60, 60, 1.0, ms0);
+  UiTreeQueryFpsPause();
+  frames(60, 60, t + 10, ms0 + 11000);
+  Json r = fps(R"({"action":"stop"})", ms0 + 12000);
+  CHECK_EQ(num(at(&r, {"recording", "dropped"})), 0);
+  CHECK_EQ(num(at(&r, {"recording", "frames"})), 120);
+}
+
+TEST(fps_rejects_bad_commands_and_input) {
+  UiTreeQueryFpsReset();
+  CHECK_EQ(str(fps(R"({"action":"stop"})", 1).get("error")), "no running recording");
+  CHECK(fps(R"({"action":"explode"})", 1).get("error"));
+  CHECK(fps("not json", 1).get("fps"));
+  CHECK(fps("", NAN).get("recordings"));
+  UiTreeQueryFpsFrame(NAN, 1);
+  UiTreeQueryFpsFrame(1, INFINITY);
+  UiTreeQueryFpsFrame(5, 1);
+  UiTreeQueryFpsFrame(4, 2);  // time going backwards restarts the window instead of counting
+  for (int i = 0; i < 100; i++) UiTreeQueryFpsFrame(10 + i * 1e-9, 3);  // duplicate timestamps
+  CHECK(UiTreeQueryFpsCurrent() <= 2000);
+  UiTreeQueryFpsSetRefreshRate(NAN);
+  UiTreeQueryFpsSetRefreshRate(-5);
+  CHECK(std::isfinite(UiTreeQueryFpsCurrent()));
+  for (int i = 0; i < 20; i++) CHECK(fps(R"({"action":"start","interval":-5})", 1).get("recording"));
+  CHECK_EQ(str(fps(R"({"action":"start"})", 1).get("error")), "too many recordings are running");
+  Json list = fps(R"({"action":"list"})", 1);
+  CHECK_EQ(list.get("recordings")->a.size(), 20u);
+  CHECK_EQ(num(at(&list.get("recordings")->a[0], {"intervalMs"})), 50);
+}
+
+} // namespace
+
+int main() {
+  for (auto &[name, fn] : tests()) {
+    int before = failures;
+    fn();
+    std::printf("%s %s\n", failures == before ? "ok  " : "FAIL", name);
+  }
+  std::printf("\n%d checks, %d failed, %zu tests\n", checks, failures, tests().size());
+  return failures ? 1 : 0;
+}

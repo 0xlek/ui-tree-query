@@ -1,0 +1,348 @@
+import UIKit
+import XCTest
+@testable import UiTreeQuery
+
+/// Mimics RN's RCTParagraphComponentView: exposes `attributedText` and draws into a subview whose
+/// `drawingFrame` is the content frame inside padding.
+final class FakeParagraph: UIView {
+  @objc var attributedText: NSAttributedString?
+}
+
+final class FakeParagraphTextView: UIView {
+  @objc var drawingFrame: CGRect = .zero
+}
+
+/// Deterministic generator so fuzz failures reproduce from the printed seed.
+struct SplitMix64: RandomNumberGenerator {
+  var state: UInt64
+  mutating func next() -> UInt64 {
+    state &+= 0x9E37_79B9_7F4A_7C15
+    var z = state
+    z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+    z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+    return z ^ (z >> 31)
+  }
+}
+
+final class NativeTreeTests: XCTestCase {
+  private func window(_ w: CGFloat = 400, _ h: CGFloat = 800) -> UIWindow {
+    let window = UIWindow(frame: CGRect(x: 0, y: 0, width: w, height: h))
+    window.isHidden = false
+    return window
+  }
+
+  private func snapshot(_ window: UIWindow, origin: CGPoint = .zero, visibleOnly: Bool = false) -> [String: Any] {
+    NativeTree.snapshot(windows: [(window, origin)], screenSize: (window.bounds.size, 3), visibleOnly: visibleOnly)
+  }
+
+  private func find(_ node: Any?, tag: Int) -> [String: Any]? {
+    if let dict = node as? [String: Any] {
+      if dict["tag"] as? Int == tag { return dict }
+      for child in (dict["children"] as? [Any] ?? []) + (dict["windows"] as? [Any] ?? []) {
+        if let hit = find(child, tag: tag) { return hit }
+      }
+    }
+    return nil
+  }
+
+  private func rect(_ node: [String: Any]?, _ key: String) -> CGRect? {
+    guard let r = node?[key] as? [String: Any], let x = r["x"] as? CGFloat, let y = r["y"] as? CGFloat,
+          let w = r["w"] as? CGFloat, let h = r["h"] as? CGFloat else { return nil }
+    return CGRect(x: x, y: y, width: w, height: h)
+  }
+
+  private func add(_ parent: UIView, _ frame: CGRect, tag: Int, _ configure: (UIView) -> Void = { _ in }) -> UIView {
+    let v = UIView(frame: frame)
+    v.tag = tag
+    configure(v)
+    parent.addSubview(v)
+    return v
+  }
+
+  private func throughCore(_ snapshot: [String: Any], file: StaticString = #filePath, line: UInt = #line) -> [String: Any]? {
+    XCTAssertTrue(JSONSerialization.isValidJSONObject(snapshot), "snapshot must be valid JSON", file: file, line: line)
+    guard let data = try? JSONSerialization.data(withJSONObject: snapshot), let native = String(data: data, encoding: .utf8) else {
+      XCTFail("snapshot did not serialize", file: file, line: line)
+      return nil
+    }
+    guard let out = UiTreeQueryBuild("measure", "{\"visibleOnly\":false}", native, "null", "") else {
+      XCTFail("core returned null", file: file, line: line)
+      return nil
+    }
+    defer { UiTreeQueryFree(out) }
+    let json = try? JSONSerialization.jsonObject(with: Data(String(cString: out).utf8)) as? [String: Any]
+    XCTAssertNotNil(json, "core output must be a JSON object", file: file, line: line)
+    return json
+  }
+
+  func testFramesAreInWindowAndScreenCoordinates() {
+    let w = window()
+    let a = add(w, CGRect(x: 10, y: 20, width: 100, height: 100), tag: 2)
+    _ = add(a, CGRect(x: 5, y: 5, width: 50, height: 50), tag: 3)
+    let snap = snapshot(w, origin: CGPoint(x: 0, y: 40))
+    XCTAssertEqual(rect(find(snap, tag: 3), "frame"), CGRect(x: 15, y: 25, width: 50, height: 50))
+    XCTAssertEqual(rect(find(snap, tag: 3), "screenFrame"), CGRect(x: 15, y: 65, width: 50, height: 50))
+    XCTAssertEqual(rect(find(snap, tag: 3), "screenVisibleRect"), CGRect(x: 15, y: 65, width: 50, height: 50))
+    XCTAssertEqual((snap["screen"] as? [String: Any])?["scale"] as? CGFloat, 3)
+  }
+
+  func testClippingHiddenAndAlpha() {
+    let w = window()
+    let clipper = add(w, CGRect(x: 20, y: 20, width: 100, height: 60), tag: 2) { $0.clipsToBounds = true }
+    _ = add(clipper, CGRect(x: 0, y: 0, width: 200, height: 40), tag: 3)
+    let hidden = add(w, CGRect(x: 0, y: 100, width: 50, height: 50), tag: 4) { $0.isHidden = true }
+    _ = add(hidden, CGRect(x: 0, y: 0, width: 10, height: 10), tag: 5)
+    _ = add(w, CGRect(x: 0, y: 200, width: 50, height: 50), tag: 6) { $0.alpha = 0 }
+    _ = add(w, CGRect(x: -500, y: 0, width: 50, height: 50), tag: 7)
+    let snap = snapshot(w)
+    XCTAssertEqual(rect(find(snap, tag: 3), "visibleRect"), CGRect(x: 20, y: 20, width: 100, height: 40))
+    XCTAssertEqual(find(snap, tag: 2)?["clips"] as? Bool, true)
+    XCTAssertNil(find(snap, tag: 5)?["visibleRect"], "children of hidden views are not visible")
+    XCTAssertNil(find(snap, tag: 6)?["visibleRect"])
+    XCTAssertNil(find(snap, tag: 7)?["visibleRect"])
+    let visible = snapshot(w, visibleOnly: true)
+    XCTAssertNotNil(find(visible, tag: 3))
+    for tag in [4, 5, 6, 7] { XCTAssertNil(find(visible, tag: tag), "tag \(tag) pruned") }
+  }
+
+  func testScrollOffsetsAndScrollFlag() {
+    let w = window()
+    let scroll = UIScrollView(frame: CGRect(x: 0, y: 0, width: 400, height: 400))
+    scroll.tag = 2
+    scroll.contentSize = CGSize(width: 400, height: 2000)
+    w.addSubview(scroll)
+    let content = add(scroll, CGRect(x: 0, y: 0, width: 400, height: 2000), tag: 3)
+    _ = add(content, CGRect(x: 10, y: 100, width: 50, height: 50), tag: 4)
+    scroll.contentOffset = CGPoint(x: 0, y: 30)
+    let snap = snapshot(w)
+    XCTAssertEqual(find(snap, tag: 2)?["scroll"] as? Bool, true)
+    XCTAssertEqual((find(snap, tag: 2)?["contentOffset"] as? [String: Any])?["y"] as? CGFloat, 30)
+    XCTAssertEqual((find(snap, tag: 4)?["scrollOffset"] as? [String: Any])?["y"] as? CGFloat, 30)
+    XCTAssertEqual(rect(find(snap, tag: 4), "frame")?.minY, 70)
+    XCTAssertEqual((find(snap, tag: 2)?["contentSize"] as? [String: Any])?["h"] as? CGFloat, 2000)
+  }
+
+  func testScreenshotMatchesTheScreenSize() {
+    let w = window(200, 300)
+    _ = add(w, CGRect(x: 0, y: 0, width: 100, height: 100), tag: 2) { $0.backgroundColor = .red }
+    let jpeg = Screenshot.capture(windows: [(w, .zero)], screenSize: w.bounds.size, options: Screenshot.Options(["scale": 2.0]))
+    XCTAssertEqual(jpeg["format"] as? String, "jpeg")
+    XCTAssertEqual(jpeg["pixelWidth"] as? Int, 400)
+    XCTAssertEqual(jpeg["pixelHeight"] as? Int, 600)
+    XCTAssertEqual(jpeg["w"] as? CGFloat, 200)
+    let data = Data(base64Encoded: jpeg["image"] as? String ?? "")
+    let image = data.flatMap(UIImage.init(data:))
+    XCTAssertEqual(image.map { $0.size.width * $0.scale }, 400)
+    let png = Screenshot.capture(windows: [(w, .zero)], screenSize: w.bounds.size, options: Screenshot.Options(["format": "png", "scale": 1.0]))
+    XCTAssertEqual(png["format"] as? String, "png")
+    XCTAssertTrue(JSONSerialization.isValidJSONObject(png))
+  }
+
+  func testScreenshotOptionsAndLimits() {
+    let o = Screenshot.Options(["scale": 1e9, "quality": -3.0, "format": "png"])
+    XCTAssertEqual(o.scale, 4)
+    XCTAssertEqual(o.quality, 0.1)
+    XCTAssertTrue(o.png)
+    XCTAssertEqual(Screenshot.Options("nonsense").scale, 1)
+    let w = window(10, 10)
+    XCTAssertNotNil(Screenshot.capture(windows: [(w, .zero)], screenSize: CGSize(width: 0, height: 10), options: .init(nil))["error"])
+    XCTAssertNotNil(Screenshot.capture(windows: [(w, .zero)], screenSize: CGSize(width: 5000, height: 10), options: .init(["scale": 4.0]))["error"])
+    XCTAssertNotNil(Screenshot.capture(windows: [(w, .zero)], screenSize: CGSize(width: CGFloat.nan, height: 10), options: .init(nil))["error"])
+  }
+
+  private func fps(_ params: [String: Any]) -> [String: Any] {
+    let reply = FpsMeter.shared.command(params)
+    let json = try? JSONSerialization.jsonObject(with: Data(reply.utf8)) as? [String: Any]
+    XCTAssertNotNil(json, reply)
+    return json ?? [:]
+  }
+
+  func testFpsRecordsHardwareVsyncFrames() {
+    UiTreeQueryFpsReset()
+    let started = fps(["action": "start", "interval": 250])
+    let id = (started["recording"] as? [String: Any])?["id"] as? String
+    XCTAssertEqual(id, "fps-1")
+    RunLoop.main.run(until: Date().addingTimeInterval(1.5))
+    let live = fps(["action": "status"])
+    XCTAssertGreaterThan(live["fps"] as? Double ?? 0, 10, "display link delivered frames")
+    let maxFps = Double(UIScreen.main.maximumFramesPerSecond)
+    XCTAssertEqual(live["refreshRate"] as? Double, maxFps)
+    let stopped = fps(["action": "stop", "id": id ?? ""])
+    let rec = stopped["recording"] as? [String: Any] ?? [:]
+    XCTAssertEqual(rec["status"] as? String, "stopped")
+    XCTAssertGreaterThan(rec["frames"] as? Double ?? 0, 15)
+    XCTAssertLessThanOrEqual(rec["avgFps"] as? Double ?? 999, maxFps + 1)
+    XCTAssertGreaterThanOrEqual((rec["samples"] as? [Any])?.count ?? 0, 4)
+    XCTAssertNotNil(fps(["action": "read", "id": id ?? ""])["recording"])
+    XCTAssertEqual(UiTreeQueryFpsNeedsFrames(), 0)
+  }
+
+  func testFpsOverlayToggleAndErrors() {
+    UiTreeQueryFpsReset()
+    XCTAssertEqual(fps(["action": "show"])["overlay"] as? Bool, true)
+    XCTAssertEqual(fps(["action": "hide"])["overlay"] as? Bool, false)
+    XCTAssertEqual(fps(["action": "stop"])["error"] as? String, "no running recording")
+    XCTAssertNotNil(fps(["action": "nope", "weird": [1, 2]])["error"])
+    XCTAssertNotNil(fps([:])["refreshRate"])
+  }
+
+  func testResponseFieldMergeKeepsJsonValid() {
+    XCTAssertEqual(UiTreeQueryClient.withField("{\"a\":1}", "screenshot", "{\"w\":1}"), "{\"a\":1,\"screenshot\":{\"w\":1}}")
+    XCTAssertEqual(UiTreeQueryClient.withField(" {} ", "screenshot", "2"), "{\"screenshot\":2}")
+    XCTAssertEqual(UiTreeQueryClient.withField("not json", "screenshot", "2"), "not json")
+  }
+
+  func testTransformedViewsReportTheirBoundingBox() {
+    let w = window()
+    let v = add(w, CGRect(x: 30, y: 30, width: 60, height: 60), tag: 2)
+    v.transform = CGAffineTransform(rotationAngle: .pi / 4)
+    let snap = snapshot(w)
+    XCTAssertEqual(rect(find(snap, tag: 2), "frame")?.width ?? 0, 84.85, accuracy: 0.05)
+    XCTAssertEqual(find(snap, tag: 2)?["transformed"] as? Bool, true)
+  }
+
+  func testIdentityFields() {
+    let w = window()
+    _ = add(w, CGRect(x: 0, y: 0, width: 10, height: 10), tag: 9) {
+      $0.accessibilityIdentifier = "save"
+      $0.accessibilityLabel = "Save"
+      $0.backgroundColor = UIColor(red: 1, green: 0, blue: 0, alpha: 1)
+      $0.layer.cornerRadius = 4
+    }
+    let node = find(snapshot(w), tag: 9)
+    XCTAssertEqual(node?["testID"] as? String, "save")
+    XCTAssertEqual(node?["label"] as? String, "Save")
+    XCTAssertEqual(node?["backgroundColor"] as? String, "#FF0000FF")
+    XCTAssertEqual(node?["cls"] as? String, "UIView")
+  }
+
+  func testTextMetricsMeasureInsideRNPadding() {
+    let w = window()
+    let p = FakeParagraph(frame: CGRect(x: 20, y: 20, width: 200, height: 86))
+    p.tag = 2
+    p.attributedText = NSAttributedString(string: "Padding shrinks the room so this longer sentence no longer fits in two lines",
+                                          attributes: [.font: UIFont.systemFont(ofSize: 16)])
+    let inner = FakeParagraphTextView(frame: p.bounds)
+    inner.drawingFrame = p.bounds.insetBy(dx: 24, dy: 24)
+    p.addSubview(inner)
+    w.addSubview(p)
+    let tm = find(snapshot(w), tag: 2)?["textMetrics"] as? [String: Any]
+    XCTAssertEqual(rect(tm, "textFrame"), CGRect(x: 44, y: 44, width: 152, height: 38))
+    XCTAssertEqual(tm?["truncated"] as? Bool, true)
+    XCTAssertGreaterThan(tm?["lines"] as? Int ?? 0, 2)
+    XCTAssertEqual(tm?["renderedLines"] as? Int, 2)
+    XCTAssertGreaterThan((tm?["natural"] as? [String: Any])?["w"] as? CGFloat ?? 0, 200)
+  }
+
+  func testTextMetricsForPlainLabels() {
+    let w = window()
+    let fits = UILabel(frame: CGRect(x: 0, y: 0, width: 300, height: 30))
+    fits.tag = 2
+    fits.text = "Short"
+    let cut = UILabel(frame: CGRect(x: 0, y: 40, width: 60, height: 20))
+    cut.tag = 3
+    cut.text = "A label that is much too long for its box"
+    w.addSubview(fits)
+    w.addSubview(cut)
+    let snap = snapshot(w)
+    XCTAssertEqual((find(snap, tag: 2)?["textMetrics"] as? [String: Any])?["truncated"] as? Bool, false)
+    XCTAssertEqual((find(snap, tag: 3)?["textMetrics"] as? [String: Any])?["truncated"] as? Bool, true)
+    XCTAssertNil(find(snap, tag: 2)?["childrenOmitted"])
+  }
+
+  func testDeepHierarchiesAreCappedAndStillParse() {
+    let w = window()
+    var parent: UIView = w
+    for i in 0..<1000 {
+      parent = add(parent, CGRect(x: 0, y: 0, width: 10, height: 10), tag: 10 + i)
+    }
+    let snap = snapshot(w)
+    let core = throughCore(snap)
+    XCTAssertNotNil(core?["joined"])
+    XCTAssertNotNil(find(snap, tag: 10 + NativeTree.maxDepth - 1)?["childrenOmitted"])
+  }
+
+  func testHelloIdentifiesTheInstall() {
+    let hello = UiTreeQueryClient.shared.helloMessage()
+    XCTAssertEqual(hello["type"] as? String, "hello")
+    XCTAssertEqual(hello["platform"] as? String, "ios")
+    XCTAssertEqual(hello["units"] as? String, "pt")
+    for key in ["bundleId", "deviceId", "sessionId", "os", "model", "deviceName"] {
+      XCTAssertFalse((hello[key] as? String ?? "").isEmpty, key)
+    }
+    XCTAssertTrue(JSONSerialization.isValidJSONObject(hello))
+    XCTAssertEqual(hello["sessionId"] as? String, UiTreeQueryClient.shared.helloMessage()["sessionId"] as? String)
+  }
+
+  func testNonFiniteGeometryNeverBreaksTheSnapshot() {
+    let w = window()
+    let v = add(w, CGRect(x: 0, y: 0, width: 10, height: 10), tag: 2)
+    v.layer.transform = CATransform3DMakeScale(.nan, .infinity, 1)
+    _ = add(v, CGRect(x: 1, y: 1, width: 5, height: 5), tag: 3)
+    _ = add(w, CGRect(x: CGFloat.greatestFiniteMagnitude, y: -1e300, width: 1e300, height: 1e300), tag: 4)
+    XCTAssertNotNil(throughCore(snapshot(w)))
+  }
+
+  /// Fuzz: random UIKit hierarchies with hostile geometry must always snapshot to valid JSON that
+  /// the C++ core accepts. Iterations scale with the FUZZ environment variable.
+  func testFuzzRandomHierarchies() {
+    let iterations = (ProcessInfo.processInfo.environment["FUZZ"] ?? "").isEmpty ? 150 : 3000
+    let seed = UInt64(ProcessInfo.processInfo.environment["FUZZ_SEED"] ?? "") ?? UInt64(Date().timeIntervalSince1970)
+    var rng = SplitMix64(state: seed)
+    // UIKit itself rejects non-finite frames and offsets (CALayerInvalidGeometry), so those get finite
+    // extremes; transforms, which UIKit accepts as-is, also get NaN and infinity.
+    let finiteValues: [CGFloat] = [0, 1, -1, 0.5, 44, 400, -400, 1e6, -1e9, 1e300, -1e300, .greatestFiniteMagnitude]
+    let anyValues = finiteValues + [.nan, .infinity, -.infinity]
+    func pick(_ rng: inout SplitMix64) -> CGFloat {
+      Bool.random(using: &rng) ? CGFloat.random(in: -500...1500, using: &rng) : finiteValues.randomElement(using: &rng)!
+    }
+    func pickAny(_ rng: inout SplitMix64) -> CGFloat {
+      Bool.random(using: &rng) ? CGFloat.random(in: -2...2, using: &rng) : anyValues.randomElement(using: &rng)!
+    }
+    for i in 0..<iterations {
+      let w = window(CGFloat.random(in: 1...1200, using: &rng), CGFloat.random(in: 1...2400, using: &rng))
+      var views: [UIView] = [w]
+      for tag in 1...Int.random(in: 1...40, using: &rng) {
+        let kind = Int.random(in: 0..<5, using: &rng)
+        let v: UIView
+        switch kind {
+        case 0:
+          let s = UIScrollView()
+          s.contentSize = CGSize(width: abs(pick(&rng)), height: 3000)
+          v = s
+        case 1:
+          let l = UILabel()
+          l.text = String(repeating: "word ", count: Int.random(in: 0...40, using: &rng))
+          l.numberOfLines = Int.random(in: 0...3, using: &rng)
+          v = l
+        case 2:
+          let p = FakeParagraph()
+          p.attributedText = NSAttributedString(string: String(repeating: "x", count: Int.random(in: 0...200, using: &rng)))
+          let inner = FakeParagraphTextView()
+          inner.drawingFrame = CGRect(x: pickAny(&rng), y: pickAny(&rng), width: pickAny(&rng), height: pickAny(&rng))
+          p.addSubview(inner)
+          v = p
+        default:
+          v = UIView()
+        }
+        v.frame = CGRect(x: pick(&rng), y: pick(&rng), width: pick(&rng), height: pick(&rng))
+        v.tag = tag
+        v.isHidden = Int.random(in: 0..<6, using: &rng) == 0
+        v.alpha = [1, 1, 0.5, 0, -1, 2].randomElement(using: &rng)!
+        v.clipsToBounds = Bool.random(using: &rng)
+        if Int.random(in: 0..<5, using: &rng) == 0 {
+          v.layer.transform = CATransform3DMakeAffineTransform(
+            CGAffineTransform(a: pickAny(&rng), b: pickAny(&rng), c: pickAny(&rng), d: pickAny(&rng), tx: pickAny(&rng), ty: pickAny(&rng)))
+        }
+        if let s = v as? UIScrollView { s.contentOffset = CGPoint(x: pick(&rng), y: pick(&rng)) }
+        views.randomElement(using: &rng)!.addSubview(v)
+        views.append(v)
+      }
+      let snap = snapshot(w, origin: CGPoint(x: pick(&rng), y: pick(&rng)), visibleOnly: Bool.random(using: &rng))
+      if throughCore(snap) == nil {
+        XCTFail("iteration \(i) failed; rerun with FUZZ_SEED=\(seed)")
+        return
+      }
+    }
+  }
+}

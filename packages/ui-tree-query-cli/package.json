@@ -1,0 +1,44 @@
+{
+  "name": "@0xlek/ui-tree-query-cli",
+  "version": "0.1.0",
+  "description": "Server, web UI and CLI for querying the UI tree, layout and fit of apps running the ui-tree-query Expo module",
+  "license": "MIT",
+  "bin": {
+    "uitq": "bin/uitq.js"
+  },
+  "files": [
+    "bin",
+    "src",
+    "web"
+  ],
+  "engines": {
+    "node": ">=18.17"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  },
+  "keywords": [
+    "react-native",
+    "expo",
+    "layout",
+    "inspector",
+    "ui-tree-query"
+  ],
+  "scripts": {
+    "test": "node --test test/",
+    "fuzz": "FUZZ=1 node --test test/"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/0xlek/ui-tree-query.git",
+    "directory": "packages/ui-tree-query-cli"
+  },
+  "bugs": {
+    "url": "https://github.com/0xlek/ui-tree-query/issues"
+  },
+  "homepage": "https://github.com/0xlek/ui-tree-query#readme",
+  "author": "0xlek (https://github.com/0xlek)",
+  "publishConfig": {
+    "registry": "https://npm.pkg.github.com"
+  }
+}

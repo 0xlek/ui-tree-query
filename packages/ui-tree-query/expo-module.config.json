@@ -1,0 +1,21 @@
+{
+  "platforms": [
+    "apple",
+    "android"
+  ],
+  "apple": {
+    "modules": [
+      "UiTreeQueryModule"
+    ],
+    "appDelegateSubscribers": [
+      "UiTreeQueryAppDelegate"
+    ],
+    "debugOnly": true,
+    "podspecPath": "./UiTreeQuery.podspec"
+  },
+  "android": {
+    "modules": [
+      "expo.modules.uitreequery.UiTreeQueryModule"
+    ]
+  }
+}

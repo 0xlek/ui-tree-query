@@ -1,0 +1,207 @@
+#!/usr/bin/env node
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const { parseArgs } = require('util');
+const { spawn } = require('child_process');
+const { createServer } = require('../src/server');
+const { query, api } = require('../src/client');
+const format = require('../src/format');
+const { version } = require('../package.json');
+
+const QUERY_COMMANDS = ['ping', 'tree', 'measure', 'fits', 'squeezed', 'testids'];
+const FPS_ACTIONS = ['status', 'show', 'hide', 'start', 'stop', 'read', 'list'];
+
+const HELP = `uitq ${version} · ui-tree-query CLI
+
+Usage
+  uitq serve                   Start the server and web UI
+  uitq devices                 List every app and device the server knows, with state
+  uitq devices --prune         Forget all disconnected devices
+  uitq forget <id>             Forget one disconnected device
+  uitq <command> [options]     Query an app
+
+Commands
+  ping        Check that the app answers
+  tree        React host tree with status and fit verdicts
+  measure     React vs native rects, visibility and fit, per node
+  fits        Fit verdict for every node
+  squeezed    Only nodes that do not fit
+  testids     Every test id on screen (React and native), top to bottom; --plain prints one id per line
+  screenshot  Save what is on screen: uitq screenshot -o screen.jpg [--scale 2] [--quality 0.8] [--png]
+  fps         FPS from hardware vsync timestamps:
+                uitq fps show | hide         on-screen counter (numbers only)
+                uitq fps                     current fps, display refresh rate, recordings
+                uitq fps start [--interval ms]   record one sample per interval (default 1000)
+                uitq fps stop [--id fps-1]   stop and print the recording (--csv for all samples)
+                uitq fps read [--id fps-1]   read a recording; stopped ones are kept for 30 minutes
+                uitq fps list
+
+Options
+  -p, --port <n>       Port for apps, web UI and API (default 8347)
+      --host <addr>    serve: address to bind (default 127.0.0.1, use 0.0.0.0 for devices on your network)
+      --open           serve: open the web UI in a browser
+  -d, --device <sel>   App to query: id or id prefix (ios-3fa9c1), bundle id, label or platform.
+                       Optional when exactly one app is connected
+      --all            Include hidden and off-screen nodes
+      --testID <id>    Only nodes with this testID
+      --type <name>    Only nodes of this host type, e.g. RCTText
+      --owner <name>   Only nodes rendered by this component
+      --text <text>    Only nodes whose text contains this
+      --tag <n>        Only the node with this native tag
+      --json           Print the raw response
+      --wait <s>       Without a running server, wait this long for an app (default 15)
+      --prune          devices: forget all disconnected devices
+  -o, --out <file>     screenshot: where to write the image (default screenshot-<device>.<ext>)
+      --scale <n>      screenshot: pixels per pt/dp, 0.1 to 4 (default 1; the device scale gives full resolution)
+      --quality <n>    screenshot: JPEG quality, 0.1 to 1 (default 0.7)
+      --png            screenshot: save a PNG instead of a JPEG
+  -h, --help           Show this help
+  -v, --version        Show the version
+
+Without a running "uitq serve", query commands start a temporary server on the
+port and wait for the app to reconnect, which takes about two seconds.
+Devices are remembered in ~/.uitq/devices.json (set UITQ_HOME to move it).`;
+
+async function main() {
+  const { values: o, positionals } = parseArgs({
+    allowPositionals: true,
+    options: {
+      port: { type: 'string', short: 'p', default: process.env.UI_TREE_QUERY_PORT || '8347' },
+      host: { type: 'string', default: '127.0.0.1' },
+      open: { type: 'boolean', default: false },
+      device: { type: 'string', short: 'd' },
+      all: { type: 'boolean', default: false },
+      testID: { type: 'string' },
+      type: { type: 'string' },
+      owner: { type: 'string' },
+      text: { type: 'string' },
+      tag: { type: 'string' },
+      json: { type: 'boolean', default: false },
+      wait: { type: 'string', default: '15' },
+      prune: { type: 'boolean', default: false },
+      out: { type: 'string', short: 'o' },
+      scale: { type: 'string' },
+      quality: { type: 'string' },
+      png: { type: 'boolean', default: false },
+      plain: { type: 'boolean', default: false },
+      csv: { type: 'boolean', default: false },
+      id: { type: 'string' },
+      interval: { type: 'string' },
+      help: { type: 'boolean', short: 'h', default: false },
+      version: { type: 'boolean', short: 'v', default: false },
+    },
+  });
+  const cmd = positionals[0];
+  if (!/^\d+$/.test(o.port) || Number(o.port) < 1 || Number(o.port) > 65535) throw new Error('--port must be a number from 1 to 65535');
+  const port = Number(o.port);
+  if (o.version) return console.log(version);
+  if (o.help || !cmd) return console.log(HELP);
+
+  if (cmd === 'serve') return serve({ port, host: o.host, open: o.open });
+
+  if (cmd === 'devices') {
+    if (o.prune) {
+      const { removed } = await api({ port, method: 'DELETE', path: '/api/devices' });
+      return console.log(`Forgot ${removed} disconnected device${removed === 1 ? '' : 's'}.`);
+    }
+    const list = await api({ port, path: '/api/devices' });
+    return console.log(o.json ? JSON.stringify(list, null, 2) : format.devices(list));
+  }
+
+  if (cmd === 'forget') {
+    if (!positionals[1]) throw new Error('Usage: uitq forget <id>');
+    await api({ port, method: 'DELETE', path: `/api/devices/${encodeURIComponent(positionals[1])}` });
+    return console.log(`Forgot ${positionals[1]}.`);
+  }
+
+  if (!/^\d+$/.test(o.wait)) throw new Error('--wait must be a whole number of seconds');
+
+  if (cmd === 'screenshot') {
+    const params = {};
+    for (const k of ['scale', 'quality']) {
+      if (o[k] === undefined) continue;
+      if (!/^\d*\.?\d+$/.test(o[k])) throw new Error(`--${k} must be a number`);
+      params[k] = Number(o[k]);
+    }
+    if (o.png) params.format = 'png';
+    const res = await query({ port, device: o.device, cmd, params, waitMs: Number(o.wait) * 1000 });
+    if (o.json) return console.log(JSON.stringify(res, null, 2));
+    const shot = res && res.result && res.result.screenshot;
+    if (res.ok === false || !shot || typeof shot.image !== 'string' || !shot.image) {
+      throw new Error((shot && shot.error) || res.error || 'The app returned no image');
+    }
+    const ext = shot.format === 'png' ? 'png' : 'jpg';
+    const file = path.resolve(o.out || `screenshot-${String(res.device).replace(/[^a-z0-9-]/gi, '')}.${ext}`);
+    fs.writeFileSync(file, Buffer.from(shot.image, 'base64'));
+    return console.log(`${file}  ${shot.pixelWidth}×${shot.pixelHeight}px · screen ${shot.w}×${shot.h} at ${shot.scale}x · ${res.device}`);
+  }
+
+  if (cmd === 'fps') {
+    const action = positionals[1] || 'status';
+    if (!FPS_ACTIONS.includes(action)) throw new Error(`Unknown fps action "${action}". Use one of: ${FPS_ACTIONS.join(', ')}`);
+    const params = { action };
+    if (o.id) params.id = o.id;
+    if (o.interval !== undefined) {
+      if (!/^\d+$/.test(o.interval)) throw new Error('--interval must be a whole number of milliseconds');
+      params.interval = Number(o.interval);
+    }
+    const res = await query({ port, device: o.device, cmd, params, waitMs: Number(o.wait) * 1000 });
+    if (o.json) return console.log(JSON.stringify(res, null, 2));
+    const out = format.fps(res, { csv: o.csv });
+    if (res.result && res.result.error) throw new Error(res.result.error);
+    return console.log(out);
+  }
+
+  if (!QUERY_COMMANDS.includes(cmd)) throw new Error(`Unknown command "${cmd}". Run uitq --help`);
+  const params = { visibleOnly: !o.all };
+  const match = {};
+  for (const k of ['testID', 'type', 'owner', 'text']) if (o[k]) match[k] = o[k];
+  if (o.tag) {
+    if (!/^\d+$/.test(o.tag)) throw new Error('--tag must be a whole number');
+    match.tag = Number(o.tag);
+  }
+  if (Object.keys(match).length) params.match = match;
+
+  const res = await query({ port, device: o.device, cmd, params, waitMs: Number(o.wait) * 1000 });
+  if (o.json) return console.log(JSON.stringify(res, null, 2));
+  if (res.ok === false) throw new Error(res.error || 'The app returned an error');
+  console.log(cmd === 'testids' ? format.testids(res, { plain: o.plain }) : format[cmd](res));
+}
+
+async function serve({ port, host, open }) {
+  const { c } = format;
+  const server = createServer({ port, host, log: (line) => console.log(`${c.dim(new Date().toLocaleTimeString())} ${line}`) });
+  try {
+    await server.listen();
+  } catch (e) {
+    if (e.code === 'EADDRINUSE') throw new Error(`Port ${port} is already in use. Is another uitq serve running?`);
+    throw e;
+  }
+  const local = `http://localhost:${port}`;
+  console.log(`${c.bold('uitq')} ${version}
+  Web UI        ${c.cyan(local)}
+  API           ${local}/api/<command>?device=<key>
+  Apps connect  ws://localhost:${port} (iOS simulator)  ws://10.0.2.2:${port} (Android emulator)${host === '127.0.0.1' ? c.dim('\n                Physical devices need --host 0.0.0.0 and the module url set to this machine') : ''}
+`);
+  if (open) {
+    const opener = process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? 'start' : 'xdg-open';
+    spawn(opener, [local], { stdio: 'ignore', detached: true, shell: process.platform === 'win32' }).unref();
+  }
+  const stop = async () => {
+    await server.close();
+    process.exit(0);
+  };
+  process.on('SIGINT', stop);
+  process.on('SIGTERM', stop);
+}
+
+process.stdout.on('error', (e) => {
+  if (e.code === 'EPIPE') process.exit(0);
+});
+
+main().catch((e) => {
+  console.error(format.c.red(e.message));
+  process.exit(1);
+});

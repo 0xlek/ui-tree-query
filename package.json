@@ -1,0 +1,24 @@
+{
+  "name": "ui-tree-query-monorepo",
+  "private": true,
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "serve": "node packages/ui-tree-query-cli/bin/uitq.js serve",
+    "open:ios": "open example/ios/*.xcworkspace",
+    "open:android": "open -a 'Android Studio' example/android",
+    "test": "npm test --workspaces --if-present",
+    "fuzz": "npm run fuzz --workspaces --if-present",
+    "test:ios": "scripts/test-ios.sh",
+    "test:android": "scripts/test-android.sh",
+    "test:e2e": "node scripts/test-e2e.js",
+    "test:all": "npm test && npm run test:ios && npm run test:android && npm run test:e2e",
+    "release": "scripts/publish.sh",
+    "release:dry": "scripts/publish.sh --dry-run"
+  },
+  "devDependencies": {
+    "fast-check": "^3.23.2",
+    "jsdom": "^25.0.1"
+  }
+}
