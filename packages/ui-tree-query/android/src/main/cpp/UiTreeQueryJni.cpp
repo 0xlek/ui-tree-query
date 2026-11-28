@@ -158,3 +158,15 @@ extern "C" JNIEXPORT void JNICALL Java_expo_modules_uitreequery_UiTreeQueryCore_
 extern "C" JNIEXPORT void JNICALL Java_expo_modules_uitreequery_UiTreeQueryCore_traceSamplerCost(JNIEnv *, jobject, jdouble ns) {
   UiTreeQueryTraceSamplerCost(ns);
 }
+
+extern "C" JNIEXPORT void JNICALL Java_expo_modules_uitreequery_UiTreeQueryCore_traceSetPixel(JNIEnv *, jobject, jdouble pt) {
+  UiTreeQueryTraceSetPixel(pt);
+}
+
+extern "C" JNIEXPORT void JNICALL Java_expo_modules_uitreequery_UiTreeQueryCore_traceMounted(JNIEnv *, jobject, jint index) {
+  UiTreeQueryTraceMounted(index);
+}
+
+extern "C" JNIEXPORT void JNICALL Java_expo_modules_uitreequery_UiTreeQueryCore_traceUnmounted(JNIEnv *, jobject, jint index) {
+  UiTreeQueryTraceUnmounted(index);
+}

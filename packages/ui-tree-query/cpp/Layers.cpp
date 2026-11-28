@@ -124,4 +124,15 @@ std::vector<size_t> stackAt(const Model &m, double x, double y) {
   return out;
 }
 
+std::vector<size_t> touchStackAt(const Model &m, double x, double y) {
+  std::vector<size_t> out;
+  for (size_t j = 0; j < m.nodes.size(); j++) {
+    const auto &n = m.nodes[j];
+    if (!n.vis) continue;
+    if (n.hit ? n.hit->contains(x, y) : n.vis->contains(x, y)) out.push_back(j);
+  }
+  std::sort(out.begin(), out.end(), [&](size_t a, size_t b) { return m.nodes[a].order > m.nodes[b].order; });
+  return out;
+}
+
 } // namespace uitq::layers

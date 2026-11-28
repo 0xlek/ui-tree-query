@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <map>
 #include <string>
 #include <vector>
@@ -166,38 +167,187 @@ double tolerance(const std::string &prop) {
   return 0.5;  // points
 }
 
-// Segments: a change opens one; it continues while changes keep arriving within `settle` ms.
-std::vector<Seg> segments(const std::vector<Pt> &p, double interval) {
+double median(std::vector<double> v) {
+  if (v.empty()) return 0;
+  std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end());
+  return v[v.size() / 2];
+}
+
+// Segments, in stages:
+// 1. stretches of changes, closed after a rest longer than the settle window (which grows with the
+//    stretch's own update gaps, so a slowing eased tail stays in) or at a view (re)mount;
+// 2. split at jumps: a one-frame step far larger than the stretch's typical step (back-to-back
+//    animations, a value set before the next animation starts);
+// 3. split at pauses: the motion comes to rest while frames keep arriving and resumes calmly
+//    (a planned delay; a hitch resumes with a catch-up step instead and stays one segment);
+// 4. split round trips at the turning point (net change small next to the excursion; a spring
+//    ends near its target and is not split);
+// 5. merge small tails that settle where the previous segment ended (a spring's or count's tail).
+std::vector<Seg> segments(const std::vector<Pt> &p, double interval, const std::vector<double> &mounts = {},
+                          const std::vector<double> *vsyncs = nullptr) {
   std::vector<Seg> out;
   if (p.size() < 2) return out;
   double lo = p[0].v, hi = p[0].v;
   for (auto &x : p) { lo = std::min(lo, x.v); hi = std::max(hi, x.v); }
-  double eps = std::max(1e-9, (hi - lo) * 1e-4);
-  double settle = std::max(100.0, 6 * interval);
-  bool open = false;
-  Seg cur{};
+  double eps = std::max(1e-9, (hi - lo) * 1e-6);
+  auto mountBetween = [&](double a, double b) {
+    for (double m : mounts) if (m > a && m <= b) return true;
+    return false;
+  };
+
+  // 1. Stretches as [first, last] point indices; `first` is the value before the first change.
+  std::vector<std::pair<size_t, size_t>> stretches;
+  long open = -1;
   size_t lastChange = 0;
+  double lastGap = 0;
+  std::vector<double> stretchSteps;
   for (size_t i = 1; i < p.size(); i++) {
     bool changed = std::fabs(p[i].v - p[i - 1].v) > eps;
-    if (open && (p[i].t - p[lastChange].t > settle)) {
-      cur.i1 = lastChange;
-      cur.t1 = p[lastChange].t;
-      out.push_back(cur);
-      open = false;
+    if (open >= 0) {
+      double settle = std::clamp(std::max({100.0, 6 * interval, 3 * lastGap}), 100.0, 500.0);
+      double gap = p[i].t - p[lastChange].t;
+      // A hitch, not a rest: the value was moving at speed when it froze and resumes with a
+      // catch-up step (a real rest is approached by slowing down).
+      bool hitch = false;
+      if (gap > settle && gap <= 500 && changed && lastChange >= 1 && !stretchSteps.empty()) {
+        double medSoFar = median(stretchSteps);
+        double beforeSigned = p[lastChange].v - p[lastChange - 1].v;
+        double velocity = beforeSigned / std::max(1e-6, p[lastChange].t - p[lastChange - 1].t);
+        double expected = velocity * gap, actual = p[i].v - p[lastChange].v;
+        // The motion kept going while frozen: the value lands about where its speed would have taken
+        // it. A new motion after a rest moves only one frame's worth (an ease-in that stopped at speed,
+        // then an ease-out, is two motions).
+        hitch = std::fabs(beforeSigned) >= 0.6 * medSoFar && expected * actual > 0 && std::fabs(actual - expected) <= 0.5 * std::fabs(expected);
+      }
+      if ((gap > settle && !hitch) || mountBetween(p[lastChange].t, p[i].t)) {
+        stretches.push_back({(size_t)open, lastChange});
+        open = -1;
+      }
     }
     if (!changed) continue;
-    if (!open) {
-      open = true;
-      cur.i0 = i - 1;
-      // The value before the change may have been logged long ago; the motion starts one frame earlier.
-      cur.t0 = p[i].t - p[i - 1].t <= 2 * interval ? p[i - 1].t : p[i].t - interval;
+    if (open < 0) {
+      // After a (re)mount the value before the first change belongs to the old view: start at i.
+      open = mountBetween(p[i - 1].t, p[i].t) ? (long)i : (long)i - 1;
+      lastGap = 0;
+      stretchSteps.clear();
+    } else {
+      lastGap = p[i].t - p[lastChange].t;
     }
+    stretchSteps.push_back(std::fabs(p[i].v - p[i - 1].v));
     lastChange = i;
   }
-  if (open) {
-    cur.i1 = lastChange;
-    cur.t1 = p[lastChange].t;
-    out.push_back(cur);
+  if (open >= 0) stretches.push_back({(size_t)open, lastChange});
+
+  auto steps = [&](size_t a, size_t b) {
+    std::vector<double> d;
+    for (size_t k = a + 1; k <= b; k++) if (std::fabs(p[k].v - p[k - 1].v) > eps) d.push_back(std::fabs(p[k].v - p[k - 1].v));
+    return d;
+  };
+
+  std::vector<std::pair<size_t, size_t>> parts;
+  for (auto [a, b] : stretches) {
+    // 2 + 3. Jumps and pauses.
+    double med = median(steps(a, b));
+    // The stretch's own rhythm: a slow motion on a pixel grid changes only every few frames.
+    std::vector<double> gaps;
+    for (size_t k = a + 1; k <= b; k++) gaps.push_back(p[k].t - p[k - 1].t);
+    double medGap = median(gaps);
+    size_t cur = a;
+    for (size_t k = a + 1; k <= b; k++) {
+      double step = std::fabs(p[k].v - p[k - 1].v);
+      double dt = p[k].t - p[k - 1].t;
+      // A discontinuity: much larger than the steps right around it (motion is locally smooth, even a
+      // spring's), and not just the first step of a fast start.
+      double prevSigned = k - 1 > cur ? p[k - 1].v - p[k - 2].v : 0;
+      double prevStep = std::fabs(prevSigned);
+      double nextStep = k + 1 <= b ? std::fabs(p[k + 1].v - p[k].v) : 0;
+      double local = std::max({prevStep, 0.25 * med, eps});
+      // Spread over the frames it spans, a catch-up after dropped frames looks like normal motion; a
+      // discontinuity stays far larger. A short hold (unchanged frames are not reported) is allowed.
+      // It is also larger than the step after it: an ease-out that starts fast keeps taking large steps.
+      double frames = std::max(1.0, std::round(dt / interval));
+      double signedStep = p[k].v - p[k - 1].v;
+      double nextSigned = k + 1 <= b ? p[k + 1].v - p[k].v : 0;
+      bool reversal = (prevSigned != 0 && signedStep * prevSigned < 0) || (nextSigned != 0 && signedStep * nextSigned < 0);
+      double neighbor = std::max(prevStep, nextStep);
+      // Smooth motion changes its step size gradually (an ease-out's first steps differ by ~1.2x); a
+      // step over twice the next one, or a large step next to a reversal (a value set, then animated
+      // the other way), is a discontinuity. A spring's turning point has small steps on both sides.
+      // The step the motion after k predicts for k (its own trend, extrapolated one frame back).
+      double nextNext = k + 2 <= b ? std::fabs(p[k + 2].v - p[k + 1].v) : 0;
+      double predicted = k + 2 <= b ? std::max(nextStep, nextStep + (nextStep - nextNext)) : 2 * nextStep;
+      bool reversalAfter = nextSigned != 0 && signedStep * nextSigned < 0;
+      bool jump = k - 1 > cur && step / frames > 2 * local &&
+                  ((step > 5 * local && step > 1.25 * std::max(predicted, eps)) ||        // off its own trend
+                   (reversal && step > 1.2 * neighbor && step > 0.5 * med) ||             // a big step at a turn
+                   (reversalAfter && step > 2 * local && nextStep > 2 * local));         // a spike: set, then animated back
+      bool pause = false;
+      if (!jump && dt >= std::max({3 * interval, 45.0, 4 * medGap}) && k >= 2 && k - 1 > cur) {
+        // Came to rest (decelerated into the hold), then moved again: a new motion, however it starts.
+        // A stall is entered at speed and stays one segment.
+        double before = std::fabs(p[k - 1].v - p[k - 2].v);
+        // Frames must have kept coming while the value held; missing vsyncs make it a hitch.
+        bool delivered = true;
+        if (vsyncs && !vsyncs->empty()) {
+          auto x = std::upper_bound(vsyncs->begin(), vsyncs->end(), p[k - 1].t + 0.25 * interval);
+          auto y = std::lower_bound(vsyncs->begin(), vsyncs->end(), p[k].t - 0.25 * interval);
+          delivered = double(y - x) >= 0.75 * (dt / interval - 1);
+        }
+        pause = delivered && before <= 0.6 * med;
+      }
+      if (jump) {
+        parts.push_back({cur, k - 1});
+        cur = k;  // the jumped-to value starts the next segment
+      } else if (pause) {
+        parts.push_back({cur, k - 1});
+        cur = k - 1;
+      }
+    }
+    if (b > cur) parts.push_back({cur, b});
+  }
+
+  // 4. Round trips.
+  std::vector<std::pair<size_t, size_t>> trips;
+  std::function<void(size_t, size_t, int)> split = [&](size_t a, size_t b, int depth) {
+    double from = p[a].v, net = std::fabs(p[b].v - from), excursion = 0;
+    size_t turn = a;
+    for (size_t k = a; k <= b; k++) {
+      if (std::fabs(p[k].v - from) > excursion) { excursion = std::fabs(p[k].v - from); turn = k; }
+    }
+    if (depth < 4 && excursion > eps && net < 0.35 * excursion && turn > a && turn < b) {
+      split(a, turn, depth + 1);
+      split(turn, b, depth + 1);
+    } else {
+      trips.push_back({a, b});
+    }
+  };
+  for (auto [a, b] : parts) split(a, b, 0);
+
+  // 5. Tails.
+  std::vector<std::pair<size_t, size_t>> merged;
+  for (auto pr : trips) {
+    if (!merged.empty()) {
+      auto &prev = merged.back();
+      double amp = std::fabs(p[prev.second].v - p[prev.first].v);
+      double tailAmp = std::fabs(p[pr.second].v - p[pr.first].v);
+      bool near = std::fabs(p[pr.first].v - p[prev.second].v) <= 0.08 * amp && std::fabs(p[pr.second].v - p[prev.second].v) <= 0.08 * amp;
+      if (p[pr.first].t - p[prev.second].t <= 250 && tailAmp <= 0.08 * amp && near && !mountBetween(p[prev.second].t, p[pr.first].t)) {
+        prev.second = pr.second;
+        continue;
+      }
+    }
+    merged.push_back(pr);
+  }
+
+  for (auto [a, b] : merged) {
+    if (b <= a) continue;
+    Seg sg;
+    sg.i0 = a;
+    sg.i1 = b;
+    // The motion starts one frame before its first change (the value before it may be much older).
+    sg.t0 = p[a + 1].t - p[a].t <= 2 * interval ? p[a].t : p[a + 1].t - interval;
+    sg.t1 = p[b].t;
+    out.push_back(sg);
   }
   return out;
 }
@@ -218,21 +368,6 @@ double progressAt(const std::vector<Pt> &p, const Seg &s, double u) {
   return 1;
 }
 
-// Time at which the segment first reaches `frac` of its way from `from` to `to`.
-double crossing(const std::vector<Pt> &p, const Seg &s, double frac) {
-  double from = p[s.i0].v, to = p[s.i1].v;
-  if (to == from) return s.t0;
-  double target = from + frac * (to - from);
-  for (size_t i = s.i0 + 1; i <= s.i1; i++) {
-    double a = p[i - 1].v, b = p[i].v;
-    if ((a - target) * (b - target) <= 0 && a != b) {
-      double ta = i - 1 == s.i0 ? s.t0 : p[i - 1].t;
-      return ta + (target - a) / (b - a) * (p[i].t - ta);
-    }
-  }
-  return s.t1;
-}
-
 struct Pacing {
   int frames = 0, expected = 0, dropped = 0;
   double longestFrameGap = 0;
@@ -243,7 +378,8 @@ struct Pacing {
   std::string worstCause;
 };
 
-Pacing pacing(const std::vector<Pt> &p, const Seg &s, const std::vector<double> &vs, double interval, const std::string &source) {
+Pacing pacing(const std::vector<Pt> &p, const Seg &s, const std::vector<double> &vs, double interval, const std::string &source,
+              double pixel) {
   Pacing r;
   auto lb = std::lower_bound(vs.begin(), vs.end(), s.t0);
   auto ub = std::upper_bound(vs.begin(), vs.end(), s.t1 + 0.5);
@@ -258,7 +394,9 @@ Pacing pacing(const std::vector<Pt> &p, const Seg &s, const std::vector<double> 
   r.updates = int(s.i1 - s.i0);
   double first = p[s.i0 + 1].t, last = p[s.i1].t;
   r.fps = r.updates > 1 && last > first ? (r.updates - 1) * 1000.0 / (last - first) : 0;
-  std::vector<double> gaps;
+  std::vector<double> gaps, stepSizes;
+  for (size_t i = s.i0 + 1; i <= s.i1; i++) stepSizes.push_back(std::fabs(p[i].v - p[i - 1].v));
+  double medStep = median(stepSizes);
   for (size_t i = s.i0 + 2; i <= s.i1; i++) {
     double gap = p[i].t - p[i - 1].t;
     gaps.push_back(gap);
@@ -271,6 +409,16 @@ Pacing pacing(const std::vector<Pt> &p, const Seg &s, const std::vector<double> 
     std::string cause;
     if (vs.empty()) cause = "unknown";
     else if (inGap >= expectedInGap * 3 / 4) {
+      // Frames ran and the value held. Not a stall when the motion is slower than what can change
+      // between frames (a slow move on a pixel grid only changes every few frames), or when it
+      // resumes calmly (a planned delay). A hitch resumes with a catch-up step.
+      double vBefore = i >= 2 && i - 2 >= s.i0 ? std::fabs(p[i - 1].v - p[i - 2].v) / std::max(1e-6, p[i - 1].t - p[i - 2].t) : 0;
+      double vAfter = i + 1 <= s.i1 ? std::fabs(p[i + 1].v - p[i].v) / std::max(1e-6, p[i + 1].t - p[i].t) : vBefore;
+      double expectedMove = std::min(vBefore, vAfter) * gap;
+      double resolution = source == "view" ? pixel : 0;
+      bool tooSlow = expectedMove < std::max(resolution, 1e-9) * (gap / interval);
+      bool catchUp = std::fabs(p[i].v - p[i - 1].v) >= 1.8 * medStep;
+      if (tooSlow || !catchUp) continue;
       uint8_t th = p[i].thread;
       cause = source == "view" ? "screen-not-updated" : th == TJs ? "js-thread-late" : th == TMain ? "ui-update-skipped" : "update-skipped";
     } else cause = "frame-dropped";
@@ -284,19 +432,58 @@ Pacing pacing(const std::vector<Pt> &p, const Seg &s, const std::vector<double> 
   return r;
 }
 
-std::string curveOf(const std::vector<Pt> &p, const Seg &s, double overshoot, int reversals) {
-  if (s.i1 - s.i0 < 3) return "step";
-  if (overshoot > 0.01) return reversals >= 2 ? "spring-oscillating" : "spring";
-  double p25 = progressAt(p, s, 0.25), p50 = progressAt(p, s, 0.5), p75 = progressAt(p, s, 0.75);
-  if (std::fabs(p25 - 0.25) < 0.07 && std::fabs(p50 - 0.5) < 0.07 && std::fabs(p75 - 0.75) < 0.07) return "linear";
-  if (p25 < 0.2 && p75 > 0.8) return "ease-in-out";
-  if (p25 > 0.32 && p50 > 0.55) return "ease-out";
-  if (p25 < 0.18 && p75 < 0.68) return "ease-in";
-  return "custom";
+double cubicBezier(double x1, double y1, double x2, double y2, double x) {
+  double lo = 0, hi = 1, t = x;
+  for (int i = 0; i < 40; i++) {
+    t = (lo + hi) / 2;
+    double cx = 3 * (1 - t) * (1 - t) * t * x1 + 3 * (1 - t) * t * t * x2 + t * t * t;
+    (cx < x ? lo : hi) = t;
+  }
+  return 3 * (1 - t) * (1 - t) * t * y1 + 3 * (1 - t) * t * t * y2 + t * t * t;
+}
+
+struct CurveFit {
+  std::string family, fit;
+  double error = 0;
+};
+
+// Best fit of the segment's progress (sampled at 10 % steps of its time) against the standard easings.
+CurveFit curveOf(const std::vector<Pt> &p, const Seg &s, double overshoot, int reversals) {
+  if (s.i1 - s.i0 < 3) return {"step", "step", 0};
+  if (overshoot > 0.01) return {reversals >= 2 ? "spring-oscillating" : "spring", "spring", 0};
+  struct Ref {
+    const char *family, *name;
+    double (*f)(double);
+  };
+  static const Ref refs[] = {
+      {"linear", "linear", [](double u) { return u; }},
+      {"ease", "css ease", [](double u) { return cubicBezier(0.25, 0.1, 0.25, 1, u); }},
+      {"ease-in", "css ease-in", [](double u) { return cubicBezier(0.42, 0, 1, 1, u); }},
+      {"ease-out", "css ease-out", [](double u) { return cubicBezier(0, 0, 0.58, 1, u); }},
+      {"ease-in-out", "css ease-in-out", [](double u) { return cubicBezier(0.42, 0, 0.58, 1, u); }},
+      {"ease-in", "quad-in", [](double u) { return u * u; }},
+      {"ease-out", "quad-out", [](double u) { return 1 - (1 - u) * (1 - u); }},
+      {"ease-in-out", "quad-in-out", [](double u) { return u < 0.5 ? 2 * u * u : 1 - 2 * (1 - u) * (1 - u); }},
+      {"ease-in", "cubic-in", [](double u) { return u * u * u; }},
+      {"ease-out", "cubic-out", [](double u) { return 1 - std::pow(1 - u, 3); }},
+      {"ease-in-out", "cubic-in-out", [](double u) { return u < 0.5 ? 4 * u * u * u : 1 - std::pow(-2 * u + 2, 3) / 2; }},
+      {"ease-out", "expo-out", [](double u) { return u >= 1 ? 1 : 1 - std::pow(2, -10 * u); }},
+  };
+  double got[9];
+  for (int k = 0; k < 9; k++) got[k] = progressAt(p, s, (k + 1) / 10.0);
+  CurveFit best{"custom", "custom", 1e9};
+  for (auto &r : refs) {
+    double e = 0;
+    for (int k = 0; k < 9; k++) e += std::pow(got[k] - r.f((k + 1) / 10.0), 2);
+    e = std::sqrt(e / 9);
+    if (e < best.error) best = {r.family, r.name, e};
+  }
+  if (best.error > 0.08) best.family = "custom";
+  return best;
 }
 
 Json segJson(const Series &ser, const Seg &s, const std::vector<double> &vs, double interval, double refreshHz, double durationMs,
-             std::vector<Finding> &findings) {
+             std::vector<Finding> &findings, double pixel = 1.0 / 3) {
   const auto &p = ser.pts;
   double from = p[s.i0].v, to = p[s.i1].v, lo = from, hi = from, peakV = 0;
   int reversals = 0;
@@ -318,7 +505,7 @@ Json segJson(const Series &ser, const Seg &s, const std::vector<double> &vs, dou
     overshoot = std::max(0.0, to > from ? hi - to : to - lo) / amp;
     anticipation = std::max(0.0, to > from ? from - lo : hi - from) / amp;
   }
-  Pacing pc = pacing(p, s, vs, interval, ser.source);
+  Pacing pc = pacing(p, s, vs, interval, ser.source, pixel);
   Json j = Json::object();
   j.set("start", Json::number(r2(s.t0)));
   j.set("end", Json::number(r2(s.t1)));
@@ -333,7 +520,12 @@ Json segJson(const Series &ser, const Seg &s, const std::vector<double> &vs, dou
   j.set("peakVelocity", Json::number(r2(peakV)));
   // Still changing when the recording ended: "to", overshoot and curve describe an unfinished motion.
   bool settled = durationMs - s.t1 > std::max(100.0, 6 * interval);
-  j.set("curve", Json::string(curveOf(p, s, overshoot, reversals)));
+  CurveFit cf = curveOf(p, s, overshoot, reversals);
+  j.set("curve", Json::string(cf.family));
+  if (cf.family != "step" && cf.fit != "spring") {
+    j.set("curveFit", Json::string(cf.fit));
+    j.set("curveError", Json::number(r3(cf.error)));
+  }
   if (!settled) {
     j.set("settled", Json::boolean(false));
     findings.push_back({"info", "still-moving", ser.name, "still changing when the recording ended; record longer to see where it settles", s.t1});
@@ -398,8 +590,35 @@ Json analyze(const Decoded &d) {
       it = index.emplace(name, series.size()).first;
       series.push_back({name, source, target, prop, {}});
     }
-    series[it->second].pts.push_back({t, v, th});
+    auto &pts = series[it->second].pts;
+    // Angles are unwrapped: a decomposed matrix reports (-180, 180], so 179.99 then -180 is one turn on.
+    if (!pts.empty() && prop.size() >= 6 && prop.compare(prop.size() - 6, 6, "rotate") == 0) {
+      v += 360 * std::round((pts.back().v - v) / 360);
+    }
+    pts.push_back({t, v, th});
   };
+  // "180deg", "0.5rad", "68%", "12px": the number, angles in degrees.
+  auto withUnit = [](const std::string &s, double &out) {
+    char *end = nullptr;
+    double n = std::strtod(s.c_str(), &end);
+    if (!end || end == s.c_str() || !std::isfinite(n)) return false;
+    std::string unit(end);
+    while (!unit.empty() && unit.front() == ' ') unit.erase(0, 1);
+    if (unit == "rad") n = n * 180 / kPi;
+    else if (unit == "turn") n *= 360;
+    else if (!(unit.empty() || unit == "deg" || unit == "%" || unit == "px" || unit == "pt" || unit == "dp")) return false;
+    out = n;
+    return true;
+  };
+  // View lifetimes from the native sampler: a (re)mount starts fresh values, an unmount ends them.
+  std::map<std::string, std::vector<double>> mounts, unmounts;
+  for (const Event &e : d.events) {
+    if (e.kind != KNative) continue;
+    if (const Value *ev = e.get("event"); ev && ev->type == FStr) {
+      if (ev->str == "mounted") mounts[e.name].push_back(e.t);
+      if (ev->str == "unmounted") unmounts[e.name].push_back(e.t);
+    }
+  }
 
   Json marks = Json::array(), natives = Json::array();
   std::map<std::string, std::vector<const Event *>> interps;
@@ -432,7 +651,9 @@ Json analyze(const Decoded &d) {
       if (e.kind == KStyle && k.rfind("transform.", 0) == 0) continue;  // composed below
       std::string prop = e.kind == KLog && k == "value" ? "" : k;
       bool colorKey = k == "color" || (k.size() > 5 && k.compare(k.size() - 5, 5, "Color") == 0);
+      double parsed = 0;
       if ((v.type == FNum && !colorKey) || v.type == FBool) add(source, e.name, prop, e.t, v.num, e.thread);
+      else if (v.type == FStr && !colorKey && withUnit(v.str, parsed)) add(source, e.name, prop, e.t, parsed, e.thread);
       else if ((v.type == FStr || v.type == FNum) && e.kind != KLog) {
         double c[4];
         if (colorOf(v, c)) {
@@ -480,7 +701,7 @@ Json analyze(const Decoded &d) {
   std::map<std::string, std::vector<Seg>> segsByName;
   for (auto &s : series) {
     std::stable_sort(s.pts.begin(), s.pts.end(), [](const Pt &a, const Pt &b) { return a.t < b.t; });
-    auto segs = segments(s.pts, interval);
+    auto segs = segments(s.pts, interval, s.source == "view" ? mounts[s.target] : std::vector<double>{}, &d.vsyncMs);
     segsByName[s.name] = segs;
     Json j = Json::object();
     j.set("name", Json::string(s.name));
@@ -495,7 +716,7 @@ Json analyze(const Decoded &d) {
     j.set("last", Json::number(r3(s.pts.back().v)));
     Json sj = Json::array();
     for (auto &sg : segs) {
-      Json seg = segJson(s, sg, d.vsyncMs, interval, d.refreshHz, d.durationMs, findings);
+      Json seg = segJson(s, sg, d.vsyncMs, interval, d.refreshHz, d.durationMs, findings, d.pixel);
       // Worklets and logs only report values while they change, so a recording often begins with the
       // motion already underway. The rendered view, sampled from the start, knows where it began.
       bool underway = sg.i0 == 0 && s.pts.size() > 1 && s.pts[1].t - s.pts[0].t <= 2 * interval && s.source != "view";
@@ -541,38 +762,71 @@ Json analyze(const Decoded &d) {
       continue;
     }
     const Series &v = series[vi->second];
-    auto &vsegs = segsByName[viewName];
     Json j = Json::object();
     j.set("target", Json::string(s.target));
     j.set("prop", Json::string(s.prop));
     j.set("declared", Json::number(r3(s.pts.back().v)));
     j.set("rendered", Json::number(r3(v.pts.back().v)));
-    bool applied = std::fabs(s.pts.back().v - v.pts.back().v) <= tol;
-    j.set("applied", Json::boolean(applied));
-    if (!applied) {
-      findings.push_back({"error", "not-applied", s.target + "." + s.prop,
-                          "declared " + fmt(r3(s.pts.back().v)) + " but rendered " + fmt(r3(v.pts.back().v)), v.pts.back().t});
+    // Applied: judged only once the declared value has settled and while the view is still there
+    // (a recording that stops mid-motion, or a view that unmounts, says nothing about it).
+    double settle = std::max(100.0, 6 * interval);
+    double lastDeclared = ssegs.empty() ? s.pts.back().t : ssegs.back().t1;
+    bool unmounted = false;
+    double lastStart = ssegs.empty() ? s.pts.back().t : ssegs.back().t0;
+    for (double t : unmounts[s.target]) unmounted = unmounted || t >= lastStart - settle;
+    if (d.durationMs - lastDeclared < settle) {
+      j.set("applied", Json());
+      j.set("why", Json::string("still moving when the recording ended"));
+    } else if (unmounted) {
+      j.set("applied", Json());
+      j.set("why", Json::string("the view unmounted"));
+    } else {
+      bool applied = std::fabs(s.pts.back().v - v.pts.back().v) <= tol;
+      j.set("applied", Json::boolean(applied));
+      if (!applied) {
+        findings.push_back({"error", "not-applied", s.target + "." + s.prop,
+                            "declared " + fmt(r3(s.pts.back().v)) + " but rendered " + fmt(r3(v.pts.back().v)), v.pts.back().t});
+      }
     }
-    // Lag: when the rendered value reaches the halfway point compared with the declared value.
+    // Lag, matched by value: for each declared value, when the screen reaches it. A declared step the
+    // screen never shows (a value replaced before it rendered) has no match and is left out.
     Json lags = Json::array();
     double worst = 0;
     for (auto &ss : ssegs) {
-      for (auto &vs : vsegs) {
-        if (vs.t1 < ss.t0 || vs.t0 > ss.t1 + 500) continue;
-        double lag = crossing(v.pts, vs, 0.5) - crossing(s.pts, ss, 0.5);
-        Json l = Json::object();
-        l.set("at", Json::number(r2(ss.t0)));
-        l.set("lagMs", Json::number(r2(lag)));
-        l.set("lagFrames", Json::number(r2(lag / interval)));
-        lags.push(std::move(l));
-        worst = std::max(worst, lag);
-        break;
+      std::vector<double> found;
+      size_t declaredSteps = 0;
+      for (size_t k = ss.i0 + 1; k <= ss.i1; k++) {
+        double target = s.pts[k].v, t = s.pts[k].t;
+        if (std::fabs(target - s.pts[k - 1].v) < 1e-9) continue;
+        declaredSteps++;
+        for (size_t m = 1; m < v.pts.size(); m++) {
+          const Pt &a = v.pts[m - 1], &b = v.pts[m];
+          if (b.t < t - 2 * interval) continue;
+          if (b.t > t + 800) break;
+          if (a.v == b.v || (a.v - target) * (b.v - target) > 0) continue;
+          double at = a.t + (target - a.v) / (b.v - a.v) * (b.t - a.t);
+          found.push_back(std::max(at, b.t - (b.t - a.t)) - t);
+          break;
+        }
       }
+      if (found.size() < 3) continue;
+      double med = median(found);
+      std::sort(found.begin(), found.end());
+      double p90 = found[std::min(found.size() - 1, size_t(found.size() * 0.9))];
+      Json l = Json::object();
+      l.set("at", Json::number(r2(ss.t0)));
+      l.set("lagMs", Json::number(r2(med)));
+      l.set("lagFrames", Json::number(r2(med / interval)));
+      l.set("p90Ms", Json::number(r2(p90)));
+      l.set("matched", Json::number(double(found.size())));
+      l.set("declaredSteps", Json::number(double(declaredSteps)));
+      lags.push(std::move(l));
+      worst = std::max(worst, med);
     }
     if (!lags.a.empty()) j.set("lag", std::move(lags));
     if (worst > 2.5 * interval) {
       findings.push_back({"warning", "render-lag", s.target + "." + s.prop,
-                          "the screen trails the declared value by " + fmt(r2(worst)) + " ms (" + fmt(r2(worst / interval)) + " frames)", -1});
+                          "the screen trails the declared value by " + fmt(r2(worst)) + " ms (" + fmt(r2(worst / interval)) + " frames, median)", -1});
     }
     joins.push(std::move(j));
   }
@@ -702,6 +956,30 @@ Json analyze(const Decoded &d) {
 
   if (d.lost > 0) findings.push_back({"warning", "lost-entries", "", std::to_string(d.lost) + " entries did not fit in the buffer; start with a larger capacity or keep: 'last'", -1});
   if (d.vsyncMs.empty() && !d.events.empty()) findings.push_back({"info", "no-frames", "", "no vsync timestamps were recorded, so frame pacing is unknown", -1});
+
+  // One hitch is seen by every value that was moving: report it once, naming how many it affected.
+  {
+    std::vector<Finding> kept;
+    std::vector<std::pair<size_t, int>> merged;  // index in kept, extra count
+    for (auto &f : findings) {
+      bool timing = f.kind == "dropped-frames" || f.kind == "stall";
+      long same = -1;
+      if (timing && f.t >= 0) {
+        for (size_t i = 0; i < kept.size(); i++) {
+          if (kept[i].kind == f.kind && kept[i].t >= 0 && std::fabs(kept[i].t - f.t) <= 2 * interval) same = (long)i;
+        }
+      }
+      if (same >= 0) {
+        bool found = false;
+        for (auto &m : merged) if (m.first == (size_t)same) { m.second++; found = true; }
+        if (!found) merged.push_back({(size_t)same, 1});
+        continue;
+      }
+      kept.push_back(f);
+    }
+    for (auto &[i, n] : merged) kept[i].message += " (also seen on " + std::to_string(n) + " other value" + (n == 1 ? "" : "s") + ")";
+    findings = std::move(kept);
+  }
 
   Json fj = Json::array();
   static const std::map<std::string, int> rank = {{"error", 0}, {"warning", 1}, {"info", 2}};

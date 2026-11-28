@@ -65,7 +65,7 @@ test('argument errors are reported without stack traces', async () => {
     [['ping', '--port', '70000'], /--port must be/],
     [['ping', '--tag', 'x'], /--tag must be/],
     [['ping', '--wait=-1'], /--wait must be/],
-    [['ping', '--wait', '-1'], /ambiguous/],
+    [['ping', '--wait', '-1'], /--wait must be a whole number/],
     [['frobnicate'], /Unknown command "frobnicate"/],
     [['forget'], /Usage: uitq forget/],
     [['ping', '--bogus'], /Unknown option '--bogus'/],

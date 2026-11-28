@@ -27,6 +27,11 @@ enum TouchInjector {
     default: return ["ok": false, "error": "phase must be down, move, up or cancel"]
     }
 
+    if uiPhase == .began, let old = touch, old.window != nil {
+      // A touch left open (a caller that never sent up): end it first, or RN's touch handler keeps a
+      // touch UIKit no longer tracks ("Inconsistency between local and UIKit touch registries").
+      _ = inject(["phase": "cancel", "x": Double(old.location(in: nil).x), "y": Double(old.location(in: nil).y)])
+    }
     if uiPhase == .began {
       guard let window = windowAt(screenPoint) else { return ["ok": false, "error": "no window at \(x),\(y)"] }
       let p = window.convert(screenPoint, from: window.screen.coordinateSpace)

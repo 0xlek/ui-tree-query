@@ -3,7 +3,7 @@ export type TraceTarget = string | number;
 
 export type TraceValue = number | string | boolean | null | undefined | { [key: string]: TraceValue } | TraceValue[];
 
-export type WatchProp = 'frame' | 'opacity' | 'transform' | 'backgroundColor' | 'radius' | 'all';
+export type WatchProp = 'frame' | 'opacity' | 'transform' | 'backgroundColor' | 'radius' | 'shadow' | 'all';
 
 export interface TraceOptions {
   /** Stop automatically after this many ms (default 10000, at most 300000). */

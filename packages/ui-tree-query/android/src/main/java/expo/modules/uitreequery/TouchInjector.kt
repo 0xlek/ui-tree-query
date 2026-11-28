@@ -32,6 +32,12 @@ object TouchInjector {
       else -> return error("phase must be down, move, up or cancel")
     }
     val now = SystemClock.uptimeMillis()
+    if (action == MotionEvent.ACTION_DOWN) target?.let { old ->
+      // A gesture left open (a caller that never sent up): cancel it before starting another.
+      val e = MotionEvent.obtain(downTime, now, MotionEvent.ACTION_CANCEL, 0f, 0f, 0).apply { source = InputDevice.SOURCE_TOUCHSCREEN }
+      try { old.dispatchTouchEvent(e) } finally { e.recycle() }
+      target = null
+    }
     if (action == MotionEvent.ACTION_DOWN) {
       // The window that is on top at the point receives the whole gesture (a Modal is its own window).
       target = windowAt(activity, sx, sy) ?: return error("no window at ${params.optDouble("x")},${params.optDouble("y")}")

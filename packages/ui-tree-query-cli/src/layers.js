@@ -92,7 +92,7 @@ function styleChanges(before, after) {
  * Who reacted to a press: the elements whose rendered style changed while it was held, relative to
  * the element the press was aimed at (`targetTag`, with its ancestors and descendants by tag path).
  */
-function verdict({ target, prediction, held, related, pressing = [] }) {
+function verdict({ target, prediction, held, related, pressing = [], drag = false, disabled = false }) {
   const reacted = held.map((ch) => ch.id);
   const own = held.filter((ch) => related.self.has(ch.tag) || related.inside.has(ch.tag));
   const ancestors = held.filter((ch) => related.ancestors.has(ch.tag));
@@ -117,7 +117,23 @@ function verdict({ target, prediction, held, related, pressing = [] }) {
     conflict = `${target} never became the responder while the touch was held (${mine.map((m) => m.pressState).join(', ')}): ${by}`;
   }
   if (mine.some(active)) conflict = null;
-  return { reacted, own: own.map((o) => o.id), ancestors: ancestors.map((a) => a.id), responders: responders.map((r) => r.testID || r.type), conflict };
+  let note = null;
+  // Expected refusals, not conflicts: a disabled element, an element under something that takes the
+  // touch (a sheet or scrim drawn over it), and a drag that a scroll view takes.
+  const hit = prediction && prediction.hit;
+  const hitRelated = hit && hit.tag !== undefined && (related.self.has(hit.tag) || related.inside.has(hit.tag) || related.ancestors.has(hit.tag));
+  const isScroll = (x) => x && typeof x.type === 'string' && /ScrollView/.test(x.type);
+  if (conflict && disabled) {
+    note = `${target} is disabled, so it does not take the touch`;
+    conflict = null;
+  } else if (conflict && hit && hit.tag !== undefined && !hitRelated) {
+    note = `${target} is under ${who(hit)}, which is drawn over it and gets the touch`;
+    conflict = null;
+  } else if (conflict && drag && (isScroll(receiver) || responders.some((r) => isScroll(r)))) {
+    note = `the drag scrolls ${who(receiver)}, which is the responder a drag should have`;
+    conflict = null;
+  }
+  return { reacted, own: own.map((o) => o.id), ancestors: ancestors.map((a) => a.id), responders: responders.map((r) => r.testID || r.type), conflict, note };
 }
 
 function changeLines(changes, c, limit = 8) {

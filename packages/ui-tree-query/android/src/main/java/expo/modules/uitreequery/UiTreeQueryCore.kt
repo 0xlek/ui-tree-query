@@ -34,6 +34,9 @@ object UiTreeQueryCore {
   external fun traceSample(index: Int, values: DoubleArray)
   external fun traceSetScreen(width: Double, height: Double)
   external fun traceSamplerCost(nanoseconds: Double)
+  external fun traceSetPixel(pt: Double)
+  external fun traceMounted(index: Int)
+  external fun traceUnmounted(index: Int)
 
   fun tracePatternsJson(): String = tracePatterns()?.toString(Charsets.UTF_8) ?: "[]"
   fun traceCommand(params: String, nowEpochMs: Double): String =

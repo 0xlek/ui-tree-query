@@ -689,6 +689,23 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
   for (size_t i : hosts) {
     if (auto t = asInt(fibers[i].get("tag"))) hostByTag.emplace(*t, i);
   }
+  // hitSlop widens where a view takes touches (a number, or {top, left, bottom, right}).
+  for (size_t i : hosts) {
+    auto t = asInt(fibers[i].get("tag"));
+    auto it = t ? lm.byTag.find(*t) : lm.byTag.end();
+    if (it == lm.byTag.end() || !lm.nodes[it->second].vis) continue;
+    const Json *hs = at(reactNodes[i], "props", "hitSlop");
+    if (!hs) continue;
+    double top = 0, left = 0, bottom = 0, right = 0;
+    if (hs->isNum()) top = left = bottom = right = hs->n;
+    else if (hs->isObj()) {
+      auto side = [&](const char *k) { auto v = hs->get(k); return v && v->isNum() ? v->n : 0.0; };
+      top = side("top"), left = side("left"), bottom = side("bottom"), right = side("right");
+    }
+    if (top == 0 && left == 0 && bottom == 0 && right == 0) continue;
+    layers::Box b = *lm.nodes[it->second].vis;
+    lm.nodes[it->second].hit = layers::Box{b.x - left, b.y - top, b.w + left + right, b.h + top + bottom};
+  }
   // The React host a native view belongs to: its own tag, or the nearest tagged ancestor's.
   auto hostOfView = [&](size_t v) -> long {
     for (long k = (long)v; k >= 0; k = lm.nodes[(size_t)k].parent) {
@@ -765,7 +782,7 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
   };
   auto touchAt = [&](double x, double y) -> Json {
     Json t = Json::object();
-    for (size_t v : layers::stackAt(lm, x, y)) {
+    for (size_t v : layers::touchStackAt(lm, x, y)) {
       if (!hittable(v)) continue;
       t.set("hit", describeView(v));
       // The responder React Native's negotiation would pick, from the handlers each element has:
@@ -877,17 +894,41 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
       if (it == lm.byTag.end() || !lm.nodes[it->second].vis) continue;
       auto v = *lm.nodes[it->second].vis;
       double cx = v.x + v.w / 2, cy = v.y + v.h / 2;
+      // pointerEvents on it or an ancestor that keeps touches off it: not a touch target at all.
+      if (!hittable(it->second)) continue;
       Json e = Json::object();
+      bool disabled = truthy(at(rn, "props", "disabled")) || truthy(at(rn, "props", "aria-disabled"));
+      if (auto st = at(rn, "props", "accessibilityState"); st && st->isObj()) disabled = disabled || truthy(st->get("disabled"));
+      if (disabled) e.set("disabled", Json::boolean(true));
       for (const char *k : {"testID", "type", "tag", "text", "pressState"}) {
         if (auto x = rn.get(k)) e.set(k, *x);
       }
       if (auto o = rn.get("owners"); o && o->isArr() && !o->a.empty()) e.set("owner", o->a.back());
       e.set("handlers", *handlers);
+      // What assistive technology sees: role and label (the visible text is the fallback label).
+      auto role = str(at(rn, "props", "accessibilityRole"));
+      if (!role) role = str(at(rn, "props", "role"));
+      if (role) e.set("role", Json::string(*role));
+      auto label = str(at(rn, "props", "accessibilityLabel"));
+      if (!label) label = str(at(rn, "props", "aria-label"));
+      if (label) e.set("label", Json::string(*label));
       Json c = Json::object();
       c.set("x", Json::number(std::round(cx * 10) / 10));
       c.set("y", Json::number(std::round(cy * 10) / 10));
       e.set("at", std::move(c));
-      e.set("touch", touchAt(cx, cy));
+      Json touch = touchAt(cx, cy);
+      // The touch lands on something that is not part of this element and not an ancestor of it:
+      // the element is under another one (a sheet, a scrim, a header), not in a responder conflict.
+      if (auto hit = touch.get("hit")) {
+        auto ht = asInt(hit->get("tag"));
+        auto hh = ht ? hostByTag.find(*ht) : hostByTag.end();
+        long hitHost = hh == hostByTag.end() ? -1 : (long)hh->second;
+        bool related = false;
+        for (long a = hitHost; a >= 0 && !related; a = hostParent[(size_t)a]) related = (size_t)a == i;
+        for (long a = hostParent[i]; a >= 0 && hitHost >= 0 && !related; a = hostParent[(size_t)a]) related = a == hitHost;
+        if (!related) e.set("coveredBy", *hit);
+      }
+      e.set("touch", std::move(touch));
       list.push(std::move(e));
     }
     out.set("nodes", std::move(list));
@@ -1038,6 +1079,10 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
     for (const char *k : {"tag", "type", "testID", "text", "pressState"}) {
       if (auto v = rn.get(k)) j.set(k, *v);
     }
+    if (auto hs = fibers[i].get("handlers"); hs && hs->isArr() && !hs->a.empty()) j.set("handlers", *hs);
+    for (const char *k : {"accessibilityRole", "role", "accessibilityLabel", "aria-label", "accessible"}) {
+      if (auto v = at(rn, "props", k)) j.set(k, *v);
+    }
     j.set("status", Json::string(status));
     if (input) j.set("input", *input);
     // A nested Text has no view of its own: measure its run inside the paragraph that draws it.
@@ -1060,7 +1105,16 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
       Json native = nativeStyleOf(nv, type);
       styles.set("react", react);
       styles.set("native", native);
-      styles.set("diffs", nv ? styleDiffs(react, native, isText) : Json::array());
+      // Reanimated / Animated drive the native view directly; React's props keep the initial style, so
+      // a declared value that differs from the rendered one is stale, not a mismatch.
+      bool animated = false;
+      if (auto o = rn.get("owners"); o && o->isArr()) {
+        for (size_t k = o->a.size() > 2 ? o->a.size() - 2 : 0; k < o->a.size(); k++) {
+          animated = animated || (o->a[k].isStr() && (o->a[k].s.rfind("AnimatedComponent(", 0) == 0 || o->a[k].s.rfind("Animated(", 0) == 0));
+        }
+      }
+      if (animated) styles.set("animated", Json::boolean(true));
+      styles.set("diffs", nv && !animated ? styleDiffs(react, native, isText) : Json::array());
       // A container's visible text is usually a child Text (a button label, a tab title): report the
       // first Text descendant's declared and rendered text styles with the container.
       if (!isText && !react.get("text")) {

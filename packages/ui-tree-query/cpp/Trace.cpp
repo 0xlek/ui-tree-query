@@ -97,6 +97,7 @@ std::atomic<uint32_t> gFrame{0};
 std::atomic<uint32_t> gWatchVersion{1};
 std::atomic<double> gRefreshHz{60};
 std::atomic<double> gScreenW{0}, gScreenH{0};
+std::atomic<double> gPixel{1.0 / 3};
 std::vector<WatchEntry> gWatch;  // guarded by gMu
 uint32_t gWatchBuiltFor = 0;
 
@@ -137,7 +138,8 @@ uint32_t parseProps(const Json *props) {
     else if (v.s == "transform") m |= PTransform;
     else if (v.s == "backgroundColor") m |= PBackground;
     else if (v.s == "radius" || v.s == "borderRadius") m |= PRadius;
-    else if (v.s == "all") m |= PFrame | POpacity | PTransform | PBackground | PRadius;
+    else if (v.s == "shadow" || v.s == "elevation") m |= PShadow;
+    else if (v.s == "all") m |= PFrame | POpacity | PTransform | PBackground | PRadius | PShadow;
   }
   return m ? m : PFrame | POpacity | PTransform;
 }
@@ -291,6 +293,7 @@ Decoded decode(Rec &r) {
   d.lost = r.lost.load();
   d.screenW = gScreenW.load();
   d.screenH = gScreenH.load();
+  d.pixel = gPixel.load();
   uint32_t vn = std::min(r.vsyncN.load(std::memory_order_acquire), kVsyncCap);
   d.vsyncMs.reserve(vn);
   for (uint32_t i = 0; i < vn; i++) d.vsyncMs.push_back(double(r.vsync[i] - r.startNs) / 1e6);
@@ -766,7 +769,8 @@ extern "C" void UiTreeQueryTraceSetScreen(double w, double h) {
 
 extern "C" void UiTreeQueryTraceSample(int index, const double *v) {
   static const char *names[SCount] = {"x", "y", "width", "height", "opacity", "translateX", "translateY", "scaleX", "scaleY",
-                                      "rotate", "originX", "originY", "bgR", "bgG", "bgB", "bgA", "radius", "hidden"};
+                                      "rotate", "originX", "originY", "bgR", "bgG", "bgB", "bgA", "radius", "hidden",
+                                      "shadowOpacity", "shadowRadius", "elevation"};
   static uint32_t keys[SCount] = {};
   if (!keys[0]) for (int i = 0; i < SCount; i++) keys[i] = intern(names[i], std::strlen(names[i]));
   if (!v || gRunning.load(std::memory_order_relaxed) == 0) return;
@@ -792,6 +796,7 @@ extern "C" void UiTreeQueryTraceSample(int index, const double *v) {
     if (props & PTransform) { put(STx); put(STy); put(SSx); put(SSy); put(SRot); put(SOx); put(SOy); }
     if (props & PBackground) { put(SBgR); put(SBgG); put(SBgB); put(SBgA); }
     if (props & PRadius) put(SRadius);
+    if (props & PShadow) { put(SShadowOpacity); put(SShadowRadius); put(SElevation); }
     put(SHidden);
     append(handleOf(ri), KSample, e.name, p);
   }
@@ -825,6 +830,32 @@ extern "C" void UiTreeQueryTraceNativeEvent(int index, const char *name, const c
 }
 
 extern "C" void UiTreeQueryTraceReset(void) { reset(); }
+
+extern "C" void UiTreeQueryTraceSetPixel(double pt) {
+  if (std::isfinite(pt) && pt > 0 && pt <= 1) gPixel.store(pt);
+}
+
+/// A watched view's lifetime: "mounted" when a (new or recycled) view starts carrying the id (its
+/// first values belong to the new view), "unmounted" when it leaves the window.
+static void lifetime(int index, const char *what) {
+  if (gRunning.load() == 0) return;
+  std::string id;
+  uint32_t props[kRecs] = {};
+  {
+    std::lock_guard<std::mutex> lock(gMu);
+    if (index < 0 || size_t(index) >= gWatch.size()) return;
+    id = gWatch[size_t(index)].testID;
+    std::memcpy(props, gWatch[size_t(index)].props, sizeof(props));
+    gWatch[size_t(index)].hasLast = false;  // the next sample is stored whatever the old view showed
+  }
+  Payload p;
+  p.string(intern("event", 5), what, std::strlen(what));
+  uint32_t nm = intern(id.data(), id.size());
+  for (int ri = 0; ri < kRecs; ri++) if (props[ri]) append(handleOf(ri), KNative, nm, p);
+}
+
+extern "C" void UiTreeQueryTraceMounted(int index) { lifetime(index, "mounted"); }
+extern "C" void UiTreeQueryTraceUnmounted(int index) { lifetime(index, "unmounted"); }
 
 extern "C" void UiTreeQueryTraceSamplerCost(double nanoseconds) {
   if (!(nanoseconds >= 0) || !std::isfinite(nanoseconds)) return;

@@ -117,3 +117,11 @@ test('validateParams checks trace params', () => {
   assert.throws(() => validateParams({ action: 'dump', bogus: 1 }, 'trace'), /Unknown trace field/);
   assert.throws(() => validateParams({ tag: 'x'.repeat(64) }, 'trace'), /tag must be/);
 });
+
+test('raw events print one line each', () => {
+  const t = require('../src/trace');
+  const c = new Proxy({}, { get: () => (s) => s });
+  const out = t.events({ tag: 'x', events: [{ t: 1.5, frame: 2, thread: 'ui', kind: 'style', name: 'sheet', data: { translateY: 392.12345 } }], eventsTruncated: 3 }, c);
+  assert.match(out, /3 more not shown/);
+  assert.match(out, /1\.5ms .* style\s+sheet translateY=392\.123/);
+});

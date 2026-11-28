@@ -236,7 +236,8 @@ jsi::Value fWatch(jsi::Runtime &rt, const jsi::Value *args, size_t count) {
         else if (v.s == "transform") props |= PTransform;
         else if (v.s == "backgroundColor") props |= PBackground;
         else if (v.s == "radius" || v.s == "borderRadius") props |= PRadius;
-        else if (v.s == "all") props |= PFrame | POpacity | PTransform | PBackground | PRadius;
+        else if (v.s == "shadow" || v.s == "elevation") props |= PShadow;
+        else if (v.s == "all") props |= PFrame | POpacity | PTransform | PBackground | PRadius | PShadow;
       }
     }
   }

@@ -66,3 +66,21 @@ test('verdict uses Pressability state while held: a captured button never become
   assert.equal(fine.conflict, null);
   assert.deepEqual(fine.responders, ['btn']);
 });
+
+test('verdict: disabled, covered and scrolled presses are expected, not conflicts', () => {
+  const { verdict } = require('../src/layers');
+  const related = { self: new Set([10]), ancestors: new Set([1]), inside: new Set() };
+  const notResponder = [{ tag: 10, testID: 'month-next', pressState: 'NOT_RESPONDER' }];
+  const disabled = verdict({ target: 'month-next', prediction: { hit: { tag: 10 }, receiver: { tag: 10, decidedIn: 'bubble' } }, held: [], related, pressing: notResponder, disabled: true });
+  assert.equal(disabled.conflict, null);
+  assert.match(disabled.note, /disabled/);
+  const covered = verdict({ target: 'row', prediction: { hit: { tag: 50, testID: 'budget-sheet' } }, held: [], related, pressing: [{ tag: 10, testID: 'row', pressState: 'NOT_RESPONDER' }] });
+  assert.equal(covered.conflict, null);
+  assert.match(covered.note, /under budget-sheet/);
+  const drag = verdict({ target: 'title', prediction: { hit: { tag: 10 }, receiver: { tag: 2, type: 'RCTScrollView', testID: 'scroll', decidedIn: 'handlers' } }, held: [], related, drag: true });
+  assert.equal(drag.conflict, null);
+  assert.match(drag.note, /scrolls/);
+  // A real one stays: the card captures the touch meant for its button.
+  const real = verdict({ target: 'button', prediction: { hit: { tag: 10 }, receiver: { tag: 1, testID: 'card', decidedIn: 'capture' } }, held: [], related, pressing: [{ tag: 10, pressState: 'NOT_RESPONDER' }, { tag: 1, testID: 'card', pressState: 'RESPONDER_ACTIVE_PRESS_IN' }] });
+  assert.match(real.conflict, /never became the responder/);
+});

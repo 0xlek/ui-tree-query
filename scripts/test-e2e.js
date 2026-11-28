@@ -528,6 +528,47 @@ async function main() {
         assert.equal(d(c1, c2), '0,0,1,0', `the capturing card took its button's press: ${c1} -> ${c2}`);
         assert.equal(c3, c2, 'a cancelled touch fires no press');
       });
+
+      // hitSlop: 10 pt right of the dot is outside its view but inside its slop.
+      const dotM = (await run(platform, 'measure', { visibleOnly: false, match: { testID: 'slop-dot' } })).result.joined[0].native.screenVisibleRect;
+      const slopAt = { x: dotM.x + dotM.w + 10, y: dotM.y + dotM.h / 2 };
+      const slopL = (await run(platform, 'layers', { at: slopAt })).result;
+      const slopCount = async () => (await run(platform, 'measure', { visibleOnly: false, match: { testID: 'slop-counts' } })).result.joined[0].text;
+      const s0 = await slopCount();
+      await run(platform, 'touch', { phase: 'down', ...slopAt });
+      await sleep(100);
+      await run(platform, 'touch', { phase: 'up', ...slopAt });
+      await sleep(400);
+      const s1 = await slopCount();
+      const tm = (await run(platform, 'touchmap', {})).result.nodes;
+      check(`${platform}: hitSlop is predicted like the native touch, disabled is not a conflict`, () => {
+        assert.equal(slopL.touch.receiver.testID, 'slop-dot', JSON.stringify(slopL.touch.receiver));
+        assert.equal(s1, s0.replace(/dot (\d+)/, (_, n) => `dot ${Number(n) + 1}`), `the native touch reached the dot: ${s0} -> ${s1}`);
+        const dis = tm.find((n) => n.testID === 'press-disabled');
+        assert.ok(dis && dis.disabled === true, JSON.stringify(dis));
+        assert.ok(!tm.some((n) => n.testID === 'z-scrim'), 'pointerEvents none is not a touch target');
+      });
+
+      // A trace that watches a view mounted after it started picks it up right away.
+      const mountAt = await centerOf('mount-late');
+      await run(platform, 'trace', { action: 'start', tag: 'late', watch: { ids: ['late-box'], props: ['frame'] } });
+      const t0 = Date.now();
+      await sleep(400);
+      await run(platform, 'touch', { phase: 'down', ...mountAt });
+      await sleep(60);
+      const tapAt = Date.now() - t0;
+      await run(platform, 'touch', { phase: 'up', ...mountAt });
+      await sleep(700);
+      await run(platform, 'trace', { action: 'stop', tag: 'late' });
+      const lateDump = (await run(platform, 'trace', { action: 'dump', tag: 'late' })).result;
+      await run(platform, 'touch', { phase: 'down', ...mountAt });
+      await run(platform, 'touch', { phase: 'up', ...mountAt });
+      check(`${platform}: a trace picks up a watched view as soon as it mounts`, () => {
+        const mounted = (lateDump.nativeEvents || []).find((e) => e.name === 'late-box' && e.data && e.data.event === 'mounted');
+        assert.ok(mounted, JSON.stringify(lateDump.nativeEvents));
+        assert.ok(mounted.t - tapAt < 250, `mounted at ${mounted.t} ms, tapped at ~${tapAt} ms`);
+        assert.ok((lateDump.series || []).some((x) => x.name === 'view:late-box.width'), 'its frame was sampled');
+      });
     }
     if (results.ios && results.android) {
       check('ios and android agree on every platform-independent verdict', () => {

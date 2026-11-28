@@ -48,6 +48,11 @@ void UiTreeQueryTraceSetScreen(double width, double height);
 /// A native animation event on a watched view (e.g. a Core Animation animation was added).
 void UiTreeQueryTraceNativeEvent(int index, const char *name, const char *json);
 void UiTreeQueryTraceReset(void);
+/// One device pixel in pt/dp (1 / screen scale): motion slower than this per frame is not a stall.
+void UiTreeQueryTraceSetPixel(double pt);
+/// A watched view started (mounted, or a recycled view now carries the id) or stopped being on screen.
+void UiTreeQueryTraceMounted(int index);
+void UiTreeQueryTraceUnmounted(int index);
 /// 1 while any trace recording runs (the platform samples watched views on each vsync).
 int UiTreeQueryTraceRunning(void);
 /// Reports how long one sampler tick took on the main thread (shown as "sampler" in trace dumps).

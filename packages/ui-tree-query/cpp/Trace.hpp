@@ -28,10 +28,11 @@ struct Field {
 
 /// Rendered-view sample layout written by the native sampler (NaN = not read).
 enum SampleField : int {
-  SX = 0, SY, SW, SH, SOpacity, STx, STy, SSx, SSy, SRot, SOx, SOy, SBgR, SBgG, SBgB, SBgA, SRadius, SHidden, SCount
+  SX = 0, SY, SW, SH, SOpacity, STx, STy, SSx, SSy, SRot, SOx, SOy, SBgR, SBgG, SBgB, SBgA, SRadius, SHidden,
+  SShadowOpacity, SShadowRadius, SElevation, SCount
 };
 /// Props a watch can ask for (bit masks over SampleField groups).
-enum PropMask : uint32_t { PFrame = 1, POpacity = 2, PTransform = 4, PBackground = 8, PRadius = 16 };
+enum PropMask : uint32_t { PFrame = 1, POpacity = 2, PTransform = 4, PBackground = 8, PRadius = 16, PShadow = 32 };
 
 // ---- write path -----------------------------------------------------------------------------
 
@@ -117,6 +118,7 @@ struct Decoded {
   std::vector<Event> events;
   uint64_t lost = 0;
   double screenW = 0, screenH = 0;
+  double pixel = 1.0 / 3;  // one device pixel in pt/dp (1 / screen scale)
   std::vector<std::string> watched;  // concrete testIDs sampled natively
 };
 

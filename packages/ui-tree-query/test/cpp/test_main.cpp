@@ -5,6 +5,7 @@
 #include "Trace.hpp"
 #include "UiTreeQueryCore.h"
 
+#include <algorithm>
 #include <chrono>
 #include <clocale>
 #include <cmath>
@@ -84,6 +85,8 @@ std::string rect(double x, double y, double w, double h) {
 }
 
 // A native node with frame == screenFrame and a full visible rect unless overridden.
+bool truthyJ(const Json *j) { return j && j->t == Json::T::Bool && j->b; }
+
 std::string nv(int tag, double x, double y, double w, double h, const std::string &extra = "", const std::string &children = "") {
   std::string r = rect(x, y, w, h);
   std::string vis = extra.find("\"visibleRect\"") == std::string::npos ? ",\"visibleRect\":" + r + ",\"screenVisibleRect\":" + r : "";
@@ -483,6 +486,37 @@ TEST(layers_nested_pressables_card_and_button) {
   CHECK_EQ(str(at(&b.get("touch")->get("mayCapture")->a.at(0), {"testID"})), "card");
 }
 
+TEST(touchmap_disabled_pointer_events_hit_slop_and_sheets) {
+  const char *press = R"(,"handlers":["onStartShouldSetResponder","onResponderGrant","onResponderRelease"])";
+  // row (10) with a chevron (11, hitSlop 12) at its right; a disabled button (12); a read-only input
+  // (13, pointerEvents none); a list row (14) under an open sheet (15) that takes touches.
+  std::string native = window(
+      nv(10, 0, 100, 400, 60, R"(,"order":2,"backgroundColor":"#FFFFFFFF")", nv(11, 340, 110, 40, 40, R"(,"order":3)")) + "," +
+      nv(12, 0, 200, 200, 44, R"(,"order":4,"backgroundColor":"#3B5BFDFF")") + "," +
+      nv(13, 0, 260, 100, 30, R"(,"order":5,"contents":true)") + "," +
+      nv(14, 0, 500, 400, 60, R"(,"order":6,"backgroundColor":"#FFFFFFFF")") + "," +
+      nv(15, 0, 400, 400, 400, R"(,"order":9,"backgroundColor":"#FFFFFFFF")"));
+  std::string r = react({fiber(-1, 3, nullptr, 0, "null"),
+                         fiber(0, 5, "RCTView", 10, R"({"testID":"row"})", arr4(0, 100, 400, 60), press),
+                         fiber(1, 5, "RCTView", 11, R"({"testID":"chevron","hitSlop":12})", arr4(340, 110, 40, 40), press),
+                         fiber(0, 5, "RCTView", 12, R"({"testID":"next","accessibilityState":{"disabled":true}})", arr4(0, 200, 200, 44), press),
+                         fiber(0, 5, "RCTSinglelineTextInputView", 13, R"({"testID":"percent","pointerEvents":"none"})", arr4(0, 260, 100, 30), press),
+                         fiber(0, 5, "RCTView", 14, R"({"testID":"list-row"})", arr4(0, 500, 400, 60), press),
+                         fiber(0, 5, "RCTView", 15, R"({"testID":"sheet"})", arr4(0, 400, 400, 400), press)});
+  // x 330 is 10 pt left of the chevron, inside its slop: the chevron takes it.
+  Json l = query("layers", R"({"at":{"x":330,"y":130}})", native, r);
+  CHECK_EQ(str(at(&l, {"touch", "receiver", "testID"})), "chevron");
+  Json l2 = query("layers", R"({"at":{"x":300,"y":130}})", native, r);
+  CHECK_EQ(str(at(&l2, {"touch", "receiver", "testID"})), "row");
+  Json m = query("touchmap", "{}", native, r);
+  auto nodes = m.get("nodes");
+  CHECK(find(*nodes, "percent") == nullptr);
+  CHECK(find(*nodes, "next") && truthyJ(find(*nodes, "next")->get("disabled")));
+  CHECK(find(*nodes, "list-row") && str(at(find(*nodes, "list-row"), {"coveredBy", "testID"})) == "sheet");
+  CHECK(find(*nodes, "row") && !find(*nodes, "row")->get("coveredBy"));
+  CHECK(find(*nodes, "chevron") && !find(*nodes, "chevron")->get("coveredBy"));
+}
+
 TEST(layers_fully_hidden_element_is_covered) {
   // A badge (31) entirely under an opaque header (20) drawn after it; a label (32) beside it is free.
   std::string native = window(nv(10, 0, 0, 400, 800, R"(,"order":2)", nv(31, 20, 20, 40, 20, R"(,"order":3,"backgroundColor":"#FF0000FF")") + "," +
@@ -690,6 +724,27 @@ TEST(styles_normalize_every_color_form) {
   CHECK_EQ(c("\"transparent\""), "#00000000");
   CHECK_EQ(c("4283058941"), "#4A4AFDFF");  // processed 0xFF4A4AFD
   for (const char *bad : {"\"#12\"", "\"#ggg\"", "\"rgb(1,2)\"", "\"notacolor\"", "{}", "null", "1e300", "\"hsl(x,1%,1%)\""}) CHECK_EQ(c(bad), "none");
+}
+
+TEST(styles_animated_components_skip_stale_declared_diffs) {
+  // Reanimated moved the sheet to opacity 1; React's props still hold the initial 0.
+  std::string native = window(nv(140, 0, 0, 200, 40, R"(,"style":{"opacity":1,"backgroundColor":"#FFFFFFFF"})") + "," +
+                              nv(141, 0, 50, 200, 40, R"(,"style":{"opacity":1,"backgroundColor":"#FFFFFFFF"})"));
+  std::string r = react({
+      fiber(-1, 3, nullptr, 0, "null"),
+      fiber(0, 1, "AnimatedComponent(View)", 0, "{}"),
+      fiber(1, 1, "View", 0, "{}"),
+      fiber(2, 5, "RCTView", 140, R"({"testID":"sheet","style":{"opacity":0,"backgroundColor":"#fff"}})", arr4(0, 0, 200, 40)),
+      fiber(0, 1, "AnimatedNumber", 0, "{}"),
+      fiber(4, 5, "RCTView", 141, R"({"testID":"plain","style":{"opacity":0,"backgroundColor":"#fff"}})", arr4(0, 50, 200, 40)),
+  });
+  Json j = query("styles", R"({"visibleOnly":false})", native, r);
+  auto sheet = find(*j.get("nodes"), "sheet");
+  auto plain = find(*j.get("nodes"), "plain");
+  CHECK(sheet && sheet->get("animated") && sheet->get("animated")->b);
+  CHECK(sheet && sheet->get("diffs")->a.empty());
+  CHECK(plain && !plain->get("animated"));
+  CHECK(plain && !plain->get("diffs")->a.empty());
 }
 
 TEST(styles_declared_vs_rendered) {
@@ -1303,6 +1358,7 @@ TEST(trace_analysis_spring_stall_and_drops) {
 TEST(trace_analysis_declared_vs_rendered) {
   tr::Decoded d;
   d.refreshHz = 60;
+  d.durationMs = 800;
   double iv = 1000.0 / 60;
   d.vsyncMs = vsyncs(0, 800, iv);
   d.watched = {"card", "ghost"};
@@ -1426,6 +1482,539 @@ TEST(trace_vsync_feeds_running_recordings) {
   UiTreeQueryFpsReset();
 }
 
+
+// ---- motion simulator: animations with a known answer -----------------------------------------------
+// Renders a program of motions the way the app would report it (one value per frame, entries only when
+// the value changed, optional pixel rounding / integer rounding / angle wrapping / dropped frames) and
+// lets tests check that the analysis recovers every motion: count, from, to, duration and curve.
+
+namespace sim {
+
+double bezier(double x1, double y1, double x2, double y2, double x) {
+  // CSS cubic-bezier: solve x(t) = x by bisection, return y(t).
+  double lo = 0, hi = 1, t = x;
+  for (int i = 0; i < 60; i++) {
+    t = (lo + hi) / 2;
+    double cx = 3 * (1 - t) * (1 - t) * t * x1 + 3 * (1 - t) * t * t * x2 + t * t * t;
+    if (cx < x) lo = t; else hi = t;
+  }
+  return 3 * (1 - t) * (1 - t) * t * y1 + 3 * (1 - t) * t * t * y2 + t * t * t;
+}
+
+struct Curve {
+  std::string family;  // what the analysis must report
+  std::function<double(double)> f;
+};
+
+Curve linear() { return {"linear", [](double u) { return u; }}; }
+Curve cssEase() { return {"ease", [](double u) { return bezier(0.25, 0.1, 0.25, 1, u); }}; }
+Curve cssEaseIn() { return {"ease-in", [](double u) { return bezier(0.42, 0, 1, 1, u); }}; }
+Curve cssEaseOut() { return {"ease-out", [](double u) { return bezier(0, 0, 0.58, 1, u); }}; }
+Curve cssEaseInOut() { return {"ease-in-out", [](double u) { return bezier(0.42, 0, 0.58, 1, u); }}; }
+Curve quadOut() { return {"ease-out", [](double u) { return 1 - (1 - u) * (1 - u); }}; }
+Curve quadIn() { return {"ease-in", [](double u) { return u * u; }}; }
+Curve quadInOut() { return {"ease-in-out", [](double u) { return u < 0.5 ? 2 * u * u : 1 - 2 * (1 - u) * (1 - u); }}; }
+Curve cubicOut() { return {"ease-out", [](double u) { return 1 - std::pow(1 - u, 3); }}; }
+Curve cubicInOut() { return {"ease-in-out", [](double u) { return u < 0.5 ? 4 * u * u * u : 1 - std::pow(-2 * u + 2, 3) / 2; }}; }
+// Underdamped spring 0 -> 1 over the motion's duration (it settles near u = 1).
+Curve spring(double zeta) {
+  return {"spring", [zeta](double u) {
+            double w = 4.6 / zeta / 1.0;  // settles (5 % envelope) by u = 1
+            double wd = w * std::sqrt(1 - zeta * zeta);
+            return 1 - std::exp(-zeta * w * u) * (std::cos(wd * u) + zeta / std::sqrt(1 - zeta * zeta) * std::sin(wd * u));
+          }};
+}
+
+struct Motion {
+  double start, duration, from, to;
+  Curve curve;
+};
+
+struct Options {
+  double hz = 60;
+  double pixel = 0;            // round values to this step (rendered views); 0 = exact
+  bool integers = false;       // round to whole numbers (a logged count)
+  bool wrapAngles = false;     // report angles in (-180, 180] like a decomposed matrix
+  std::vector<int> drop;       // vsync indices that never arrive
+  double end = -1;             // recording length; default: last motion + 400 ms
+  uint8_t kind = tr::KStyle;   // KStyle: entries only while values change; KSample: also the first frame
+  std::string name = "box", prop = "translateY";
+};
+
+tr::Decoded run(const std::vector<Motion> &motions, const Options &o) {
+  tr::Decoded d;
+  d.refreshHz = o.hz;
+  double iv = 1000.0 / o.hz;
+  double end = o.end;
+  if (end < 0) for (auto &m : motions) end = std::max(end, m.start + m.duration + 400);
+  d.durationMs = end;
+  bool first = true;
+  double last = NAN;
+  int frame = 0;
+  for (frame = 0; frame * iv <= end + 1e-9; frame++) {
+    double t = frame * iv;  // no accumulated float error: frame k is exactly k intervals in
+    if (std::find(o.drop.begin(), o.drop.end(), frame) != o.drop.end()) continue;
+    d.vsyncMs.push_back(t);
+    // The value at t: the latest motion that has started, else the first motion's start value.
+    double v = motions.empty() ? 0 : motions.front().from;
+    for (auto &m : motions) {
+      if (t + 1e-6 < m.start) break;
+      double u = std::clamp((t - m.start) / m.duration + 1e-9, 0.0, 1.0);
+      v = m.from + (m.to - m.from) * m.curve.f(u);
+    }
+    if (o.integers) v = std::round(v);
+    if (o.pixel > 0) v = std::round(v / o.pixel) * o.pixel;
+    if (o.wrapAngles) v = std::remainder(v, 360.0);
+    bool changed = std::isnan(last) || std::fabs(v - last) > 1e-9;
+    // Style updaters run once at mount and the sampler records a view's first frame: both report the
+    // initial value; afterwards only changes are reported.
+    if (changed || first) {
+      tr::Event e;
+      e.t = t;
+      e.kind = o.kind;
+      e.name = o.name;
+      e.thread = tr::TMain;
+      tr::Value val;
+      val.type = tr::FNum;
+      val.num = v;
+      e.fields.emplace_back(o.prop, val);
+      d.events.push_back(e);
+    }
+    first = false;
+    last = v;
+  }
+  return d;
+}
+
+const Json *series(const Json &a, const std::string &name) {
+  for (auto &s : a.get("series")->a) if (s.get("name")->s == name) return &s;
+  return nullptr;
+}
+
+// How long a motion visibly moves on a pixel grid: its tail closer than half a pixel to the end
+// changes nothing on screen.
+double visibleDuration(const Motion &m, double pixel) {
+  if (pixel <= 0) return m.duration;
+  auto at = [&](double u) { return m.from + (m.to - m.from) * m.curve.f(u); };
+  double end = 1, begin = 0;
+  for (int i = 1000; i >= 0; i--) {
+    if (std::fabs(m.to - at(i / 1000.0)) >= pixel / 2) { end = std::min(1.0, i / 1000.0 + 0.001); break; }
+  }
+  for (int i = 0; i <= 1000; i++) {
+    if (std::fabs(at(i / 1000.0) - m.from) >= pixel / 2) { begin = std::max(0.0, i / 1000.0 - 0.001); break; }
+  }
+  return m.duration * std::max(0.0, end - begin);
+}
+
+// Checks one recovered segment against its motion: from, to, duration within `frames` frames.
+std::string mismatch(const Json &seg, const Motion &m, double hz, double valueTol, double frames = 2.5, double pixel = 0) {
+  char buf[256];
+  double iv = 1000.0 / hz;
+  double from = seg.get("from")->n, to = seg.get("to")->n, dur = seg.get("durationMs")->n;
+  double expected = visibleDuration(m, pixel);
+  if (std::fabs(from - m.from) > valueTol || std::fabs(to - m.to) > valueTol || std::fabs(dur - expected) > frames * iv) {
+    std::snprintf(buf, sizeof buf, "segment %g -> %g in %gms, expected %g -> %g in %gms", from, to, dur, m.from, m.to, expected);
+    return buf;
+  }
+  return "";
+}
+
+} // namespace sim
+
+TEST(motion_curves_are_classified_by_fit) {
+  // Every standard easing, 300 ms, 0 -> 200, at 60 and 120 Hz: one segment, right family.
+  for (double hz : {60.0, 120.0}) {
+    for (auto c : {sim::linear(), sim::cssEase(), sim::cssEaseIn(), sim::cssEaseOut(), sim::cssEaseInOut(), sim::quadIn(), sim::quadOut(),
+                   sim::quadInOut(), sim::cubicOut(), sim::cubicInOut()}) {
+      sim::Motion m{100, 300, 0, 200, c};
+      sim::Options o;
+      o.hz = hz;
+      Json a = tr::analyze(sim::run({m}, o));
+      const Json &segs = *sim::series(a, "style:box.translateY")->get("segments");
+      CHECK_EQ(segs.a.size(), size_t(1));
+      if (segs.a.empty()) continue;
+      std::string got = segs.a[0].get("curve")->s;
+      if (got != c.family) std::fprintf(stderr, "  %g Hz: expected %s, got %s\n", hz, c.family.c_str(), got.c_str());
+      CHECK_EQ(got, c.family);
+      std::string mm = sim::mismatch(segs.a[0], m, hz, 0.5);
+      if (!mm.empty()) std::fprintf(stderr, "  %s\n", mm.c_str());
+      CHECK(mm.empty());
+    }
+  }
+}
+
+TEST(motion_springs_keep_their_oscillation_in_one_segment) {
+  for (double zeta : {0.3, 0.5, 0.7}) {
+    sim::Motion m{100, 600, 600, 0, sim::spring(zeta)};
+    Json a = tr::analyze(sim::run({m}, {}));
+    const Json &segs = *sim::series(a, "style:box.translateY")->get("segments");
+    if (segs.a.size() != 1) {
+      std::fprintf(stderr, "  zeta %g: %zu segments:", zeta, segs.a.size());
+      for (auto &x : segs.a) std::fprintf(stderr, " [%g-%g %g->%g]", x.get("start")->n, x.get("end")->n, x.get("from")->n, x.get("to")->n);
+      std::fprintf(stderr, "\n");
+    }
+    CHECK_EQ(segs.a.size(), size_t(1));
+    if (segs.a.empty()) continue;
+    CHECK(segs.a[0].get("curve")->s.rfind("spring", 0) == 0);
+    CHECK(segs.a[0].get("overshoot")->n > 0.01);
+    CHECK(std::fabs(segs.a[0].get("to")->n) < 12);  // within 2 % of the 600 pt move (the spring's envelope at u = 1)
+  }
+  // The same spring rendered on a 1/3 pt pixel grid: its slow sub-pixel tail must not split it off.
+  sim::Options px;
+  px.kind = tr::KSample;
+  px.pixel = 1.0 / 3;
+  Json a = tr::analyze(sim::run({{100, 600, 600, 0, sim::spring(0.5)}}, px));
+  CHECK_EQ(sim::series(a, "view:box.translateY")->get("segments")->a.size(), size_t(1));
+}
+
+TEST(motion_back_to_back_and_round_trips_split) {
+  // Month switch: out 0 -> -24 (120 ms), a 35 ms hold, then in from +24 -> 0 (180 ms): two segments.
+  std::vector<sim::Motion> ms = {{100, 116.67, 0, -24, sim::quadIn()}, {250, 183.33, 24, 0, sim::quadOut()}};
+  Json a = tr::analyze(sim::run(ms, {}));
+  const Json &segs = *sim::series(a, "style:box.translateY")->get("segments");
+  if (segs.a.size() != 2) for (auto &x : segs.a) std::fprintf(stderr, "  switch [%g-%g %g->%g]\n", x.get("start")->n, x.get("end")->n, x.get("from")->n, x.get("to")->n);
+  CHECK_EQ(segs.a.size(), size_t(2));
+  if (segs.a.size() == 2) {
+    CHECK(sim::mismatch(segs.a[0], ms[0], 60, 0.5).empty());
+    std::string mm = sim::mismatch(segs.a[1], ms[1], 60, 0.5);
+    if (!mm.empty()) {
+      std::fprintf(stderr, "  switch in: %s\n", mm.c_str());
+      for (auto &x : segs.a) std::fprintf(stderr, "    [%g-%g %g->%g]\n", x.get("start")->n, x.get("end")->n, x.get("from")->n, x.get("to")->n);
+      tr::Decoded dd = sim::run(ms, {});
+      for (auto &e : dd.events) if (e.t > 180 && e.t < 300) std::fprintf(stderr, "    t=%g v=%g\n", e.t, e.fields[0].second.num);
+    }
+    CHECK(mm.empty());
+  }
+  // A ring that is sent to 88 and, half way, back to 61.72: two segments, the second reverses.
+  std::vector<sim::Motion> rt = {{100, 600, 61.72, 88.36, sim::quadInOut()}, {400, 600, 75.04, 61.72, sim::quadInOut()}};
+  Json b = tr::analyze(sim::run(rt, {}));
+  const Json &segs2 = *sim::series(b, "style:box.translateY")->get("segments");
+  if (segs2.a.size() != 2) for (auto &x : segs2.a) std::fprintf(stderr, "  ring [%g-%g %g->%g]\n", x.get("start")->n, x.get("end")->n, x.get("from")->n, x.get("to")->n);
+  CHECK_EQ(segs2.a.size(), size_t(2));
+  for (auto &s : segs2.a) CHECK(s.get("anticipation") == nullptr || s.get("anticipation")->n < 0.5);
+  // Two eased animations with an 80 ms planned pause between them: two segments, no stall.
+  std::vector<sim::Motion> pause = {{100, 300, 0, 100, sim::cubicOut()}, {480, 300, 100, 200, sim::cubicInOut()}};
+  Json c = tr::analyze(sim::run(pause, {}));
+  CHECK_EQ(sim::series(c, "style:box.translateY")->get("segments")->a.size(), size_t(2));
+  CHECK(!hasFinding(c, "stall"));
+}
+
+TEST(motion_slow_integer_tail_stays_in_its_segment) {
+  // A percent count-up with an eased tail: the last step arrives 100+ ms after the previous one.
+  sim::Options o;
+  o.integers = true;
+  o.prop = "percent";
+  sim::Motion m{100, 900, 0, 62, sim::cubicOut()};
+  Json a = tr::analyze(sim::run({m}, o));
+  const Json &segs = *sim::series(a, "style:box.percent")->get("segments");
+  CHECK_EQ(segs.a.size(), size_t(1));
+  if (!segs.a.empty()) CHECK_EQ(segs.a[0].get("to")->n, 62);
+}
+
+TEST(motion_rotation_unwraps) {
+  sim::Options o;
+  o.kind = tr::KSample;
+  o.prop = "rotate";
+  o.wrapAngles = true;
+  // 0 -> 270 crosses 180, where a decomposed angle wraps to -180.
+  sim::Motion m{100, 280, 0, 270, sim::quadInOut()};
+  Json a = tr::analyze(sim::run({m}, o));
+  const Json &segs = *sim::series(a, "view:box.rotate")->get("segments");
+  CHECK_EQ(segs.a.size(), size_t(1));
+  if (!segs.a.empty()) CHECK(std::fabs(segs.a[0].get("to")->n - 270) < 0.01);
+}
+
+TEST(motion_stalls_only_for_real_hitches) {
+  // A slow bar on a 1/3 pt grid updates every few frames: not a stall.
+  sim::Options px;
+  px.kind = tr::KSample;
+  px.pixel = 1.0 / 3;
+  px.prop = "width";
+  Json slow = tr::analyze(sim::run({{100, 400, 266, 255.33, sim::quadInOut()}}, px));
+  CHECK(!hasFinding(slow, "stall"));
+  // Dropped frames mid-animation: reported as dropped, once.
+  sim::Options drop;
+  drop.drop = {15, 16, 17, 18};
+  Json d = tr::analyze(sim::run({{100, 400, 0, 300, sim::linear()}}, drop));
+  CHECK(hasFinding(d, "dropped-frames"));
+  int n = 0;
+  for (auto &f : d.get("findings")->a) n += f.get("kind")->s == "dropped-frames";
+  CHECK_EQ(n, 1);
+}
+
+TEST(motion_stalls_and_hitches_from_ground_truth) {
+  // A worklet that skips 4 frames mid-animation (frames keep coming) and then catches up: a stall.
+  sim::Options o;
+  tr::Decoded d = sim::run({{100, 400, 0, 300, sim::linear()}}, o);
+  std::vector<tr::Event> kept;
+  for (auto &e : d.events) if (!(e.t > 250 && e.t < 320)) kept.push_back(e);
+  d.events = kept;
+  Json a = tr::analyze(d);
+  if (!hasFinding(a, "stall")) std::fprintf(stderr, "  findings: %s\n  segments: %s\n", a.get("findings")->dump().c_str(), sim::series(a, "style:box.translateY")->get("segments")->dump().c_str());
+  CHECK(hasFinding(a, "stall"));
+  // Staggered bars (row N starts N x 60 ms later), each its own series: no stall, no drops.
+  tr::Decoded st;
+  for (int n = 0; n < 4; n++) {
+    sim::Options so;
+    so.name = "bar-" + std::to_string(n);
+    so.prop = "width";
+    tr::Decoded one = sim::run({{100 + n * 60.0, 500, 0, 180, sim::cubicOut()}}, so);
+    if (n == 0) st = one;
+    else st.events.insert(st.events.end(), one.events.begin(), one.events.end());
+  }
+  std::stable_sort(st.events.begin(), st.events.end(), [](const tr::Event &x, const tr::Event &y) { return x.t < y.t; });
+  Json b = tr::analyze(st);
+  CHECK(!hasFinding(b, "stall"));
+  CHECK(!hasFinding(b, "dropped-frames"));
+  // One hitch seen by three values of one view: reported once.
+  tr::Decoded h;
+  for (const char *prop : {"x", "y", "originY"}) {
+    sim::Options ho;
+    ho.kind = tr::KSample;
+    ho.prop = prop;
+    ho.drop = {18, 19, 20};
+    tr::Decoded one = sim::run({{100, 400, 0, 200, sim::linear()}}, ho);
+    if (h.events.empty()) h = one;
+    else h.events.insert(h.events.end(), one.events.begin(), one.events.end());
+  }
+  std::stable_sort(h.events.begin(), h.events.end(), [](const tr::Event &x, const tr::Event &y) { return x.t < y.t; });
+  Json c = tr::analyze(h);
+  int drops = 0;
+  for (auto &f : c.get("findings")->a) drops += f.get("kind")->s == "dropped-frames";
+  CHECK_EQ(drops, 1);
+}
+
+TEST(motion_declared_vs_rendered_lag_and_applied) {
+  // The screen follows the worklet two frames late; the worklet also logs one extra early step that
+  // never renders (a value set before layout). Lag must read ~2 frames, not the stray step.
+  sim::Options dec;
+  dec.name = "sheet";
+  sim::Options ren = dec;
+  ren.kind = tr::KSample;
+  double iv = 1000.0 / 60;
+  tr::Decoded d = sim::run({{100, 450, 392, 0, sim::cubicOut()}}, dec);
+  tr::Decoded r = sim::run({{100 + 2 * iv, 450, 392, 0, sim::cubicOut()}}, ren);
+  tr::Event stray = d.events.front();
+  stray.t = 40;
+  stray.fields[0].second.num = 844;
+  d.events.insert(d.events.begin() + 1, stray);
+  d.events.insert(d.events.end(), r.events.begin(), r.events.end());
+  std::stable_sort(d.events.begin(), d.events.end(), [](const tr::Event &x, const tr::Event &y) { return x.t < y.t; });
+  d.watched = {"sheet"};
+  Json a = tr::analyze(d);
+  const Json *j = nullptr;
+  for (auto &x : a.get("joins")->a) if (x.get("target")->s == "sheet") j = &x;
+  CHECK(j != nullptr);
+  if (j) {
+    double lag = j->get("lag")->a.at(0).get("lagFrames")->n;
+    if (!(lag > 1.5 && lag < 2.5)) std::fprintf(stderr, "  lag %g frames\n", lag);
+    CHECK(lag > 1.5 && lag < 2.5);
+    CHECK(j->get("applied")->b);
+  }
+  CHECK(!hasFinding(a, "render-lag"));
+  // Stopped mid-motion: declared still moving at the end, rendered behind it: not "not-applied".
+  tr::Decoded m = sim::run({{100, 450, 392, 0, sim::cubicOut()}}, dec);
+  tr::Decoded mr = sim::run({{100 + 2 * iv, 450, 392, 0, sim::cubicOut()}}, ren);
+  m.events.insert(m.events.end(), mr.events.begin(), mr.events.end());
+  std::stable_sort(m.events.begin(), m.events.end(), [](const tr::Event &x, const tr::Event &y) { return x.t < y.t; });
+  m.events.erase(std::remove_if(m.events.begin(), m.events.end(), [](const tr::Event &e) { return e.t > 300; }), m.events.end());
+  m.durationMs = 300;
+  m.watched = {"sheet"};
+  CHECK(!hasFinding(tr::analyze(m), "not-applied"));
+  // The view unmounts before the declared value finishes: not "not-applied" either.
+  tr::Decoded u = sim::run({{100, 450, 392, 0, sim::cubicOut()}}, dec);
+  tr::Decoded ur = sim::run({{100 + 2 * iv, 450, 392, 0, sim::cubicOut()}}, ren);
+  ur.events.erase(std::remove_if(ur.events.begin(), ur.events.end(), [](const tr::Event &e) { return e.t > 250; }), ur.events.end());
+  tr::Event gone;
+  gone.t = 260;
+  gone.kind = tr::KNative;
+  gone.name = "sheet";
+  tr::Value ev;
+  ev.type = tr::FStr;
+  ev.str = "unmounted";
+  gone.fields.emplace_back("event", ev);
+  u.events.insert(u.events.end(), ur.events.begin(), ur.events.end());
+  u.events.push_back(gone);
+  std::stable_sort(u.events.begin(), u.events.end(), [](const tr::Event &x, const tr::Event &y) { return x.t < y.t; });
+  u.watched = {"sheet"};
+  CHECK(!hasFinding(tr::analyze(u), "not-applied"));
+  // A real shortfall: the screen stops at 40 while the worklet settles at 0.
+  tr::Decoded f = sim::run({{100, 450, 392, 0, sim::cubicOut()}}, dec);
+  tr::Decoded fr = sim::run({{100 + 2 * iv, 450, 392, 40, sim::cubicOut()}}, ren);
+  f.events.insert(f.events.end(), fr.events.begin(), fr.events.end());
+  std::stable_sort(f.events.begin(), f.events.end(), [](const tr::Event &x, const tr::Event &y) { return x.t < y.t; });
+  f.watched = {"sheet"};
+  CHECK(hasFinding(tr::analyze(f), "not-applied"));
+}
+
+TEST(motion_values_with_units_are_numbers) {
+  tr::Decoded d;
+  d.durationMs = 1000;
+  d.refreshHz = 60;
+  for (int i = 0; i <= 10; i++) {
+    tr::Event e;
+    e.t = 100 + i * 1000.0 / 60;
+    e.kind = tr::KStyle;
+    e.name = "bar";
+    tr::Value w, r;
+    w.type = tr::FStr;
+    w.str = std::to_string(i * 6.8) + "%";
+    r.type = tr::FStr;
+    r.str = std::to_string(i * 18) + "deg";
+    e.fields.emplace_back("width", w);
+    e.fields.emplace_back("rotate", r);
+    d.events.push_back(e);
+  }
+  Json a = tr::analyze(d);
+  const Json *w = sim::series(a, "style:bar.width");
+  const Json *r = sim::series(a, "style:bar.rotate");
+  CHECK(w && std::fabs(w->get("last")->n - 68) < 0.01);
+  CHECK(r && std::fabs(r->get("last")->n - 180) < 0.01);
+}
+
+TEST(motion_recycled_view_starts_fresh_at_mount) {
+  // The old view sat at translateY 0; a recycled view mounts at 200 and animates 392 -> 0. The
+  // mount boundary keeps the old value out: one segment 392 -> 0, not a jump from 0.
+  sim::Options o;
+  o.kind = tr::KSample;
+  o.name = "sheet";
+  tr::Decoded d = sim::run({{220, 400, 392, 0, sim::cubicOut()}}, o);
+  // Before the mount: the old view's value 0 at t = 100 (the simulator's first frame shows 392).
+  d.events.erase(d.events.begin());
+  tr::Event old = d.events.front();
+  old.t = 100;
+  old.fields[0].second.num = 0;
+  d.events.insert(d.events.begin(), old);
+  tr::Event mount;
+  mount.t = 200;
+  mount.kind = tr::KNative;
+  mount.name = "sheet";
+  tr::Value ev;
+  ev.type = tr::FStr;
+  ev.str = "mounted";
+  mount.fields.emplace_back("event", ev);
+  d.events.push_back(mount);
+  tr::Event first = d.events[1];
+  first.t = 216.67;
+  first.fields[0].second.num = 392;
+  d.events.push_back(first);
+  std::stable_sort(d.events.begin(), d.events.end(), [](const tr::Event &x, const tr::Event &y) { return x.t < y.t; });
+  Json a = tr::analyze(d);
+  const Json &segs = *sim::series(a, "view:sheet.translateY")->get("segments");
+  CHECK_EQ(segs.a.size(), size_t(1));
+  if (!segs.a.empty()) {
+    CHECK_EQ(segs.a[0].get("from")->n, 392);
+    CHECK(segs.a[0].get("overshoot")->n < 0.01);
+  }
+}
+
+TEST(trace_lifetime_events_reset_the_sampler) {
+  tr::reset();
+  traceCmd(R"J({"action":"start","tag":"life","watch":{"ids":["card"],"props":["shadow"]}})J");
+  unsigned props = 0;
+  int idx = UiTreeQueryTraceResolve("card", &props);
+  CHECK_EQ(props, unsigned(tr::PShadow));
+  double v[tr::SCount];
+  for (double &x : v) x = std::nan("");
+  v[tr::SShadowOpacity] = 0.12;
+  v[tr::SShadowRadius] = 12;
+  UiTreeQueryTraceSample(idx, v);
+  UiTreeQueryTraceSample(idx, v);  // unchanged: skipped
+  UiTreeQueryTraceMounted(idx);    // a recycled view: the same values are stored again
+  UiTreeQueryTraceSample(idx, v);
+  UiTreeQueryTraceUnmounted(idx);
+  Json d = traceCmd(R"J({"action":"dump","tag":"life","raw":true})J");
+  int samples = 0, mounted = 0, unmounted = 0;
+  for (auto &e : d.get("events")->a) {
+    if (e.get("kind")->s == "view") samples++;
+    if (e.get("kind")->s == "native" && e.get("data")->get("event")->s == "mounted") mounted++;
+    if (e.get("kind")->s == "native" && e.get("data")->get("event")->s == "unmounted") unmounted++;
+  }
+  CHECK_EQ(samples, 2);
+  CHECK_EQ(mounted, 1);
+  CHECK_EQ(unmounted, 1);
+  CHECK(sim::series(d, "view:card.shadowRadius") != nullptr);
+  tr::reset();
+}
+
+TEST(motion_randomized_programs_are_recovered) {
+  // Random sequences of 1-4 motions with random curves, gaps (or jumps) and rates; each motion must
+  // come back as one segment with its from, to and duration.
+  std::vector<sim::Curve> curves = {sim::linear(), sim::cssEaseOut(), sim::cssEaseInOut(), sim::quadIn(), sim::cubicOut(), sim::quadInOut()};
+  unsigned seed = 12345;
+  auto rnd = [&]() { seed = seed * 1103515245 + 12345; return (seed >> 8) % 10000 / 10000.0; };
+  int missed = 0, cases = 0;
+  for (int k = 0; k < 1200; k++) {
+    sim::Options o;
+    o.hz = rnd() < 0.5 ? 60 : 120;
+    // Half the programs as rendered views on a 1/3 pt pixel grid, a third with dropped frames.
+    if (rnd() < 0.5) {
+      o.kind = tr::KSample;
+      o.pixel = 1.0 / 3;
+    }
+    if (rnd() < 0.33) {
+      int at = 10 + int(rnd() * 60), n = 1 + int(rnd() * 3);
+      for (int i = 0; i < n; i++) o.drop.push_back(at + i);
+    }
+    std::vector<sim::Motion> ms;
+    double t = 50, v = std::round(rnd() * 400 - 200);
+    int n = 1 + int(rnd() * 4);
+    for (int i = 0; i < n; i++) {
+      double dur = 150 + std::round(rnd() * 500);
+      double to = v + (rnd() < 0.5 ? -1 : 1) * (40 + std::round(rnd() * 300));
+      ms.push_back({t, dur, v, to, curves[size_t(rnd() * curves.size()) % curves.size()]});
+      // Next motion: after a rest of 150-400 ms, or back to back with a jump.
+      // A jump must be distinguishable in principle: well above the next motion's first frame step
+      // (an ease-out that starts at full speed right after a rest looks the same as a smaller jump).
+      bool jump = rnd() < 0.3;
+      // An animation shows its end value on the first frame at or after its end; the next one starts on
+      // the frame after that, which shows its start value (set, then animated).
+      double iv = 1000.0 / o.hz;
+      t = std::ceil((t + dur) / iv - 1e-9) * iv + iv + (jump ? 0 : std::round((150 + rnd() * 250) / iv) * iv);
+      v = jump ? to + (rnd() < 0.5 ? -1 : 1) * (50 + std::round(rnd() * 100)) : to;
+    }
+    // Frames dropped right at a motion's start or end hide what no analysis could know: skip those.
+    // So are jumps no larger than the next motion's own first frame step (an ease-out that starts at
+    // full speed right after the previous one looks the same as a jump of that size).
+    bool hidden = false;
+    for (size_t i = 0; i + 1 < ms.size(); i++) {
+      double iv = 1000.0 / o.hz;
+      bool backToBack = ms[i + 1].start - (ms[i].start + ms[i].duration) < 2.5 * iv;
+      double firstStep = std::fabs(ms[i + 1].to - ms[i + 1].from) * ms[i + 1].curve.f(std::min(1.0, iv / ms[i + 1].duration));
+      if (backToBack && std::fabs(ms[i + 1].from - ms[i].to) < 2.5 * firstStep) hidden = true;
+    }
+    for (int f : o.drop) {
+      double ft = f * 1000.0 / o.hz;
+      for (auto &m : ms) hidden = hidden || std::fabs(ft - m.start) < 3.5 * 1000.0 / o.hz || std::fabs(ft - (m.start + m.duration)) < 3.5 * 1000.0 / o.hz;
+    }
+    if (hidden) continue;
+    Json a = tr::analyze(sim::run(ms, o));
+    const Json *s = sim::series(a, o.kind == tr::KSample ? "view:box.translateY" : "style:box.translateY");
+    cases++;
+    bool ok = s && s->get("segments")->a.size() == ms.size();
+    std::string why;
+    for (size_t i = 0; ok && i < ms.size(); i++) {
+      // Dropped frames can hide a motion's first or last frames: allow 3 % of its amplitude then.
+      double tol = o.drop.empty() ? 1.0 : std::max(1.0, 0.03 * std::fabs(ms[i].to - ms[i].from));
+      why = sim::mismatch(s->get("segments")->a[i], ms[i], o.hz, tol, 3 + double(o.drop.size()), o.pixel);
+      ok = why.empty();
+    }
+    if (!ok) {
+      if (missed < 6) {
+        if (!why.empty()) std::fprintf(stderr, "  %s\n", why.c_str());
+        std::fprintf(stderr, "  case %d (%g Hz%s, %zu dropped):", k, o.hz, o.pixel > 0 ? ", 1/3 pt" : "", o.drop.size());
+        for (auto &m : ms) std::fprintf(stderr, " [%g+%g %g->%g %s]", m.start, m.duration, m.from, m.to, m.curve.family.c_str());
+        std::fprintf(stderr, " got %zu segments\n", s ? s->get("segments")->a.size() : 0);
+        if (s) for (auto &x : s->get("segments")->a) std::fprintf(stderr, "    [%g-%g %g->%g]\n", x.get("start")->n, x.get("end")->n, x.get("from")->n, x.get("to")->n);
+      }
+      missed++;
+    }
+  }
+  if (missed) std::fprintf(stderr, "  %d of %d random programs not recovered\n", missed, cases);
+  std::fprintf(stderr, "  %d of 1200 random programs were observable and checked\n", cases);
+  CHECK(cases >= 900);  // the ambiguity filters must not hide most of the programs
+  CHECK_EQ(missed, 0);
+}
 
 int main() {
   for (auto &[name, fn] : tests()) {

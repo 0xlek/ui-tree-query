@@ -127,8 +127,22 @@ Without a running "uitq serve", query commands start a temporary server on the
 port and wait for the app to reconnect, which takes about two seconds.
 Devices are remembered in ~/.uitq/devices.json (set UITQ_HOME to move it).`;
 
+// "--y -150": a negative number after an option is its value, not another option.
+function joinNegativeValues(argv) {
+  const out = [];
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i], next = argv[i + 1];
+    if (/^--?[A-Za-z][\w-]*$/.test(a) && next !== undefined && /^-\d*\.?\d+(,-?\d*\.?\d+)*$/.test(next)) {
+      out.push(`${a}=${next}`);
+      i++;
+    } else out.push(a);
+  }
+  return out;
+}
+
 async function main() {
   const { values: o, positionals } = parseArgs({
+    args: joinNegativeValues(process.argv.slice(2)),
     allowPositionals: true,
     options: {
       port: { type: 'string', short: 'p', default: process.env.UI_TREE_QUERY_PORT || '8347' },
@@ -301,6 +315,7 @@ async function main() {
       return;
     }
     if (o.json) return console.log(JSON.stringify(res, null, 2));
+    if (action === 'dump' && o.raw) return console.log(traceFmt.events(result, format.c));
     if (action === 'dump') return console.log(traceFmt.summary(result, format.c, { all: o.all }));
     if (action === 'stop') {
       const stopped = result.stopped || [];
@@ -326,8 +341,12 @@ async function main() {
       const m = await ask('measure', { visibleOnly: false, match: { testID: id } });
       const j = ((m.result && m.result.joined) || []).find((x) => x.native && (x.native.screenVisibleRect || x.native.screenFrame));
       if (!j) throw new Error(`No element with testID "${id}" and a native view`);
-      const r = j.native.screenVisibleRect && j.native.screenVisibleRect.w > 0 ? j.native.screenVisibleRect : j.native.screenFrame;
-      if (!(r.w > 0 && r.h > 0)) throw new Error(`"${id}" is ${j.status}: nothing of it is on screen`);
+      // Only the visible part can be touched: a finger cannot reach an element below the fold.
+      const r = j.native.screenVisibleRect;
+      if (!(r && r.w > 0 && r.h > 0)) {
+        const f = j.native.screenFrame;
+        throw new Error(`"${id}" is ${j.status || 'not visible'}${f ? ` (at y ${Math.round(f.y * 10) / 10}, height ${Math.round(f.h * 10) / 10})` : ''}: nothing of it is on screen to touch. Scroll it into view first (uitq scroll <scroll view testID> --y <offset>).`);
+      }
       return { at: { x: r.x + r.w / 2, y: r.y + r.h / 2 }, node: j, device: m.device };
     };
 
@@ -361,6 +380,16 @@ async function main() {
     const pressOnce = async (id, { at, hold, drag, steps, cancel, quiet }) => {
       const dev = device;
       const layer = await ask('layers', { at }, dev);
+      if (layer.result && layer.result.screen) {
+        const sc = layer.result.screen;
+        if (at.x < 0 || at.y < 0 || at.x >= sc.w || at.y >= sc.h) throw new Error(`${at.x},${at.y} is outside the ${sc.w}×${sc.h} screen`);
+      }
+      // Reading every style takes the UI thread for a few frames. While a trace records, the press
+      // reads none (the trace has the values), so the press does not cause the drops it measures.
+      const traces = await ask('trace', { action: 'list' }, layer.device).catch(() => null);
+      const recording = ((traces && traces.result && traces.result.recordings) || []).filter((t) => t.status === 'recording').map((t) => t.tag);
+      const light = recording.length > 0;
+      const stylesNow = (d) => (light ? Promise.resolve(null) : ask('styles', { visibleOnly: false }, d));
       const prediction = layer.result && layer.result.touch;
       const all = await ask('measure', { visibleOnly: false }, layer.device);
       const nodes = (all.result && all.result.joined) || [];
@@ -368,12 +397,16 @@ async function main() {
       const targetTag = targetNode && targetNode.tag;
       const related = { self: new Set(targetTag !== undefined ? [targetTag] : []), ancestors: new Set((targetNode && targetNode.ancestors) || []), inside: new Set() };
       for (const n of nodes) if (targetTag !== undefined && (n.ancestors || []).includes(targetTag)) related.inside.add(n.tag);
-      const before = await ask('styles', { visibleOnly: false }, layer.device);
+      const before = await stylesNow(layer.device);
       const down = await ask('touch', { phase: 'down', x: at.x, y: at.y }, layer.device);
       if (!down.result || down.result.ok !== true) throw new Error((down.result && down.result.error) || 'touch down failed');
+      // Whatever fails from here on, the finger is lifted (cancel), never left down.
+      let lifted = false;
+      const lift = async () => { if (!lifted) { lifted = true; await ask('touch', { phase: 'cancel', x: at.x, y: at.y }, layer.device).catch(() => {}); } };
+      try {
       const settle = Math.min(hold, 180);
       await sleepMs(settle);
-      const during = await ask('styles', { visibleOnly: false }, layer.device);
+      const during = await stylesNow(layer.device);
       const duringTouch = await ask('touchmap', {}, layer.device);
       const pressing = ((duringTouch.result && duringTouch.result.nodes) || []).filter((n) => n.pressState).map((n) => ({ tag: n.tag, testID: n.testID, type: n.type, pressState: n.pressState }));
       if (drag) {
@@ -386,12 +419,17 @@ async function main() {
       await sleepMs(Math.max(0, hold - settle));
       const end = drag || at;
       const up = await ask('touch', { phase: cancel ? 'cancel' : 'up', x: end.x, y: end.y }, layer.device);
+      lifted = up.result && up.result.ok === true;
       await sleepMs(cancel ? 150 : 350);
-      const after = await ask('styles', { visibleOnly: false }, layer.device);
+      const after = await stylesNow(layer.device);
       const held = layersFmt.styleChanges(before, during);
       const released = layersFmt.styleChanges(before, after);
-      const v = layersFmt.verdict({ target: id || `${at.x},${at.y}`, prediction, held, related, pressing });
-      return { device: layer.device, at, prediction, down: down.result, up: up.result, held, released, verdict: v, quiet };
+      const targetEntry = ((duringTouch.result && duringTouch.result.nodes) || []).find((n) => n.tag === targetTag);
+      const v = layersFmt.verdict({ target: id || `${at.x},${at.y}`, prediction, held, related, pressing, drag: !!drag, disabled: !!(targetEntry && targetEntry.disabled) || !!(targetNode && targetNode.disabled) });
+      return { device: layer.device, at, prediction, down: down.result, up: up.result, held, released, verdict: v, quiet, stylesSkipped: light ? recording : null };
+      } finally {
+        await lift();
+      }
     };
 
     if (cmd === 'press') {
@@ -408,10 +446,14 @@ async function main() {
       const lines = [`${r.device} · ${o.cancel ? 'pressed and cancelled' : 'pressed'} ${c.cyan(id || '')} at ${Math.round(at.x * 10) / 10},${Math.round(at.y * 10) / 10} for ${r.up && r.up.heldMs} ms${drag ? `, dragged to ${drag.x},${drag.y}` : ''} · native touch on ${r.down.view || r.down.window}`];
       lines.push(...layersFmt.touchLines(r.prediction, c));
       if (r.verdict.responders.length) lines.push(`Responder while held: ${c.bold(r.verdict.responders.join(', '))}`);
-      lines.push(r.held.length ? 'While held (pressed state):' : c.dim('While held: no element changed its rendered style.'));
-      lines.push(...layersFmt.changeLines(r.held, c));
-      lines.push(r.released.length ? `After ${o.cancel ? 'cancel' : 'release'}:` : c.dim(`After ${o.cancel ? 'cancel' : 'release'}: no rendered style changed.`));
-      lines.push(...layersFmt.changeLines(r.released, c));
+      if (r.stylesSkipped) lines.push(c.dim(`Styles not read: trace ${r.stylesSkipped.join(', ')} is recording (reads would take the UI thread); read the changes from its dump.`));
+      else {
+        lines.push(r.held.length ? 'While held (pressed state):' : c.dim('While held: no element changed its rendered style.'));
+        lines.push(...layersFmt.changeLines(r.held, c));
+        lines.push(r.released.length ? `After ${o.cancel ? 'cancel' : 'release'}:` : c.dim(`After ${o.cancel ? 'cancel' : 'release'}: no rendered style changed.`));
+        lines.push(...layersFmt.changeLines(r.released, c));
+      }
+      if (r.verdict.note) lines.push(c.yellow(r.verdict.note));
       if (r.verdict.conflict) {
         lines.push(c.red(`CONFLICT: ${r.verdict.conflict}`));
         process.exitCode = 1;
@@ -426,13 +468,19 @@ async function main() {
     for (const n of list) {
       const t = n.touch || {};
       const receiver = t.receiver;
-      let problem = null;
-      if (!t.hit) problem = 'nothing takes a touch at its middle';
+      let problem = null, note = null;
+      if (n.disabled) note = 'disabled: refuses touches';
+      else if (n.coveredBy) note = `under ${layersFmt.who(n.coveredBy)}, which takes the touch (a sheet, scrim or overlay drawn over it)`;
+      else if (!t.hit) problem = 'nothing takes a touch at its middle';
       else if (!receiver) problem = `the touch lands on ${layersFmt.who(t.hit)}, which has no handlers`;
       else if (receiver.tag !== n.tag && !(t.mayCapture || []).some((m) => m.tag === n.tag)) problem = `${layersFmt.who(receiver)} takes it (${receiver.decidedIn})`;
       else if (t.mayCapture && t.mayCapture.some((m) => m.tag !== n.tag) && !o.verify) problem = `may be captured by ${t.mayCapture.filter((m) => m.tag !== n.tag).map(layersFmt.who).join(', ')}; run with --verify to press it`;
-      const row = { testID: n.testID, type: n.type, owner: n.owner, at: n.at, hit: t.hit, receiver, problem };
-      if (o.verify && n.testID) {
+      // Screen readers announce the role and the label (visible text is the fallback label).
+      const a11y = [];
+      if (!n.role) a11y.push('no accessibilityRole');
+      if (!n.label && !(typeof n.text === 'string' && n.text.trim())) a11y.push('no accessibilityLabel and no text');
+      const row = { testID: n.testID, type: n.type, owner: n.owner, at: n.at, hit: t.hit, receiver, role: n.role, label: n.label, disabled: !!n.disabled, coveredBy: n.coveredBy, problem, note, a11y };
+      if (o.verify && n.testID && !note) {
         const r = await pressOnce(n.testID, { at: n.at, hold: 150, cancel: true });
         row.verified = { reacted: r.verdict.reacted, responders: r.verdict.responders, conflict: r.verdict.conflict };
         if (r.verdict.conflict) row.problem = r.verdict.conflict;
@@ -442,11 +490,16 @@ async function main() {
     if (o.json) return console.log(JSON.stringify({ device: map.device, rows }, null, 2));
     const { c } = format;
     const bad = rows.filter((r) => r.problem);
-    console.log(`${map.device} · ${rows.length} touchable element${rows.length === 1 ? '' : 's'} · ${bad.length ? c.red(`${bad.length} conflict${bad.length === 1 ? '' : 's'}`) : c.green('no conflicts')}${o.verify ? ' · each pressed and cancelled natively' : ''}`);
+    const unlabeled = rows.filter((r) => r.a11y.length).length;
+    console.log(`${map.device} · ${rows.length} touchable element${rows.length === 1 ? '' : 's'} · ${bad.length ? c.red(`${bad.length} conflict${bad.length === 1 ? '' : 's'}`) : c.green('no conflicts')}${unlabeled ? ` · ${c.yellow(`${unlabeled} missing accessibility info`)}` : ''}${o.verify ? ' · each pressed and cancelled natively' : ''}`);
     for (const r of rows) {
       const name = c.cyan(r.testID || r.type);
       const verified = r.verified ? c.dim(` · responder while held: ${r.verified.responders.join(', ') || 'none seen'}`) : '';
-      console.log(r.problem ? `  ${c.red('✗')} ${name}${r.owner ? c.dim(` (${r.owner})`) : ''}: ${r.problem}${verified}` : `  ${c.green('✓')} ${name}${r.owner ? c.dim(` (${r.owner})`) : ''}${verified}`);
+      const a11y = r.a11y.length ? c.yellow(` · a11y: ${r.a11y.join(', ')}`) : c.dim(` · ${[r.role, r.label && `"${r.label}"`].filter(Boolean).join(' ')}`);
+      const owner = r.owner ? c.dim(` (${r.owner})`) : '';
+      if (r.problem) console.log(`  ${c.red('✗')} ${name}${owner}: ${r.problem}${verified}${a11y}`);
+      else if (r.note) console.log(`  ${c.dim('-')} ${name}${owner}: ${c.dim(r.note)}${a11y}`);
+      else console.log(`  ${c.green('✓')} ${name}${owner}${verified}${a11y}`);
     }
     if (bad.length) process.exitCode = 1;
     return;

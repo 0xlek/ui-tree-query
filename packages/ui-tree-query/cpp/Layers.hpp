@@ -32,6 +32,7 @@ struct Painted {
   long parent = -1;       // index into Model::nodes
   long long tag = -1;
   std::optional<Box> vis;  // on-screen visible rect (screen coordinates), absent when not visible
+  std::optional<Box> hit;  // where it takes touches when that differs from vis (hitSlop)
   double alpha = 1;        // effective alpha (own x ancestors)
   double background = 0;   // background alpha x effective alpha
   bool contents = false;   // text, image, vector or effect content of its own
@@ -75,5 +76,7 @@ Coverage coverage(const Model &m, size_t i, int grid = 10, const std::function<b
 
 /// Views whose visible rect contains the point, topmost first.
 std::vector<size_t> stackAt(const Model &m, double x, double y);
+/// Views that would take a touch at the point (their hit rect, hitSlop included), topmost first.
+std::vector<size_t> touchStackAt(const Model &m, double x, double y);
 
 } // namespace uitq::layers

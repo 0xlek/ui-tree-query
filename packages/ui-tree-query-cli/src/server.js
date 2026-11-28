@@ -124,7 +124,7 @@ function validateTextInput(params, cmd) {
 }
 
 const TRACE_ACTIONS = ['start', 'stop', 'list', 'dump', 'clear', 'watch'];
-const TRACE_PROPS = ['frame', 'opacity', 'transform', 'backgroundColor', 'radius', 'all'];
+const TRACE_PROPS = ['frame', 'opacity', 'transform', 'backgroundColor', 'radius', 'shadow', 'elevation', 'all'];
 
 function traceIds(v, field) {
   if (!Array.isArray(v) || !v.length || v.length > 64 || !v.every((x) => typeof x === 'string' && x.length > 0 && x.length <= 200)) {

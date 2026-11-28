@@ -7,8 +7,13 @@ import { Pressable, StyleSheet, Text, View } from 'react-native';
 // - z-scrim is a translucent overlay that lets touches through (pointerEvents="none").
 // - press-card / press-card-button: nested Pressables; the button gets its own presses.
 // - steal-card captures every touch (onStartShouldSetResponderCapture), so its button never gets one.
+// - slop-dot is 24 pt with hitSlop 16: touches just outside it still reach it, not slop-row.
+// - press-disabled is disabled: it refuses touches, which is not a conflict.
+// - mount-late mounts late-box, for traces that must pick up views mounted after they start.
 export function LayerFixtures() {
   const [counts, setCounts] = useState({ card: 0, button: 0, steal: 0, stealButton: 0 });
+  const [slop, setSlop] = useState({ row: 0, dot: 0 });
+  const [late, setLate] = useState(false);
   const bump = (k: keyof typeof counts) => () => setCounts((c) => ({ ...c, [k]: c[k] + 1 }));
   return (
     <View style={styles.wrap}>
@@ -40,6 +45,20 @@ export function LayerFixtures() {
           <Text style={styles.buttonText}>Button</Text>
         </Pressable>
       </View>
+      <Pressable testID="slop-row" onPress={() => setSlop((c) => ({ ...c, row: c.row + 1 }))} style={styles.slopRow}>
+        <Text>Row</Text>
+        <Pressable testID="slop-dot" hitSlop={16} onPress={() => setSlop((c) => ({ ...c, dot: c.dot + 1 }))} style={styles.dot} />
+      </Pressable>
+      <View style={styles.inline}>
+        <Pressable testID="press-disabled" disabled onPress={() => {}} style={styles.button}>
+          <Text style={styles.buttonText}>Disabled</Text>
+        </Pressable>
+        <Pressable testID="mount-late" onPress={() => setLate((v) => !v)} style={styles.button}>
+          <Text style={styles.buttonText}>{late ? 'Unmount' : 'Mount'}</Text>
+        </Pressable>
+        {late ? <View testID="late-box" style={styles.lateBox} /> : null}
+      </View>
+      <Text testID="slop-counts">{`row ${slop.row} dot ${slop.dot}`}</Text>
       <Text testID="press-counts">{`card ${counts.card} button ${counts.button} steal ${counts.steal} steal-button ${counts.stealButton}`}</Text>
     </View>
   );
@@ -61,4 +80,8 @@ const styles = StyleSheet.create({
   button: { alignSelf: 'flex-start', paddingHorizontal: 16, paddingVertical: 10, borderRadius: 10, backgroundColor: '#3B5BFD' },
   buttonPressed: { backgroundColor: '#2A44D0' },
   buttonText: { color: '#FFFFFF', fontWeight: '600' },
+  slopRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', padding: 16, borderRadius: 16, backgroundColor: '#FFFFFF' },
+  dot: { width: 24, height: 24, borderRadius: 12, backgroundColor: '#12A150' },
+  inline: { flexDirection: 'row', gap: 12, alignItems: 'center' },
+  lateBox: { width: 40, height: 40, borderRadius: 8, backgroundColor: '#D93A3A' },
 });

@@ -216,4 +216,16 @@ function list(result, paint) {
     `${r.slots}/${r.capacity} slots · ${r.frames} frames${r.lost ? c.yellow(` · ${r.lost} lost`) : ''}${r.watch ? ` · watch ${r.watch.join(', ')}` : ''}`).join('\n');
 }
 
-module.exports = { findSeries, parseExpectation, evaluate, check, summary, list, GRAMMAR };
+/** `trace dump --raw`: one line per recorded event, in time order. */
+function events(result, c) {
+  const evs = result.events || [];
+  const val = (v) => (typeof v === 'number' ? String(Math.round(v * 1000) / 1000) : typeof v === 'string' ? v : JSON.stringify(v));
+  const lines = [`${result.tag || ''} · ${evs.length} event${evs.length === 1 ? '' : 's'}${result.eventsTruncated ? c.yellow(` (${result.eventsTruncated} more not shown; raise --limit)`) : ''}`];
+  for (const e of evs) {
+    const data = Object.entries(e.data || {}).map(([k, v]) => `${k}=${val(v)}`).join(' ');
+    lines.push(`${String(e.t).padStart(9)}ms ${c.dim(String(e.frame ?? '').padStart(5))} ${(e.thread || '').padEnd(4)} ${(e.kind || '').padEnd(6)} ${c.cyan(e.name || '')} ${data}`);
+  }
+  return lines.join('\n');
+}
+
+module.exports = { findSeries, parseExpectation, evaluate, check, summary, list, events, GRAMMAR };

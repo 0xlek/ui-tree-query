@@ -21,6 +21,9 @@ import java.lang.ref.WeakReference
 object TraceSampler {
   private class Entry(val index: Int, view: View, val props: Int) {
     val view = WeakReference(view)
+    val identity = System.identityHashCode(view)
+    var skip = 1  // a new or recycled view's first frame may still show its old values
+    var gone = false
   }
 
   // Field indices: keep in sync with SampleField in cpp/Trace.hpp.
@@ -29,16 +32,21 @@ object TraceSampler {
   private const val SY = 8; private const val ROT = 9; private const val OX = 10; private const val OY = 11
   private const val BG_R = 12; private const val BG_G = 13; private const val BG_B = 14; private const val BG_A = 15
   private const val RADIUS = 16; private const val HIDDEN = 17
+  private const val SHADOW_OPACITY = 18; private const val SHADOW_RADIUS = 19; private const val ELEVATION = 20
 
   private const val P_FRAME = 1; private const val P_OPACITY = 2; private const val P_TRANSFORM = 4
-  private const val P_BACKGROUND = 8; private const val P_RADIUS = 16
+  private const val P_BACKGROUND = 8; private const val P_RADIUS = 16; private const val P_SHADOW = 32
 
   private val main = Handler(Looper.getMainLooper())
   private var entries: List<Entry> = emptyList()
   private var version = 0
   private var patternCount = 0
   private var framesSinceResolve = 0
-  private val values = DoubleArray(18)
+  private val values = DoubleArray(21)
+  // Set by a global layout pass while recording (views mounted, moved, re-laid out): re-resolve soon.
+  private var dirty = false
+  private var listening: WeakReference<View> = WeakReference(null)
+  private val layoutListener = android.view.ViewTreeObserver.OnGlobalLayoutListener { dirty = true }
   private val rect = RectF()
   private val loc = IntArray(2)
 
@@ -63,15 +71,34 @@ object TraceSampler {
   private fun tickInner() {
     val v = UiTreeQueryCore.traceWatchVersion()
     framesSinceResolve++
-    if (v != version || (entries.size < patternCount && framesSinceResolve >= 30)) {
+    val activity = FpsMeter.activityProvider()
+    activity?.window?.decorView?.let { decor ->
+      if (listening.get() !== decor) {
+        decor.viewTreeObserver.addOnGlobalLayoutListener(layoutListener)
+        listening = WeakReference(decor)
+      }
+    }
+    if (v != version || (dirty && framesSinceResolve >= 3) || (entries.size < patternCount && framesSinceResolve >= 30)) {
       version = v
+      dirty = false
       resolve()
     }
-    if (entries.isEmpty()) return
-    val activity = FpsMeter.activityProvider() ?: return
+    if (entries.isEmpty() || activity == null) return
     val d = activity.resources.displayMetrics.density.takeIf { it > 0f } ?: 1f
     for (e in entries) {
-      val view = e.view.get() ?: continue
+      val view = e.view.get()
+      if (view == null || !view.isAttachedToWindow) {
+        if (!e.gone) {
+          e.gone = true
+          UiTreeQueryCore.traceUnmounted(e.index)
+          dirty = true
+        }
+        continue
+      }
+      if (e.skip > 0) {
+        e.skip--
+        continue
+      }
       sample(e, view, d)
     }
   }
@@ -85,8 +112,20 @@ object TraceSampler {
       val activity = FpsMeter.activityProvider() ?: return
       val dm = activity.resources.displayMetrics
       UiTreeQueryCore.traceSetScreen(dm.widthPixels / dm.density.toDouble(), dm.heightPixels / dm.density.toDouble())
+      UiTreeQueryCore.traceSetPixel(1.0 / dm.density.coerceAtLeast(1f))
       activity.window?.decorView?.let { walk(it, found) }
     }
+    // Same view as before keeps its state; a new or recycled view for an index is reported as mounted;
+    // indexes no longer found are unmounted.
+    val previous = HashMap<Int, Entry>()
+    for (e in entries) if (!previous.containsKey(e.index)) previous[e.index] = e
+    for (e in found) {
+      val old = previous[e.index]
+      if (old != null && old.identity == e.identity && !old.gone) e.skip = old.skip
+      else UiTreeQueryCore.traceMounted(e.index)
+    }
+    val now = found.map { it.index }.toSet()
+    for ((index, old) in previous) if (index !in now && !old.gone) UiTreeQueryCore.traceUnmounted(index)
     entries = found
   }
 
@@ -137,6 +176,7 @@ object TraceSampler {
         values[RADIUS] = minOf(it, reference / 2f).toDouble()
       }
     }
+    if (e.props and P_SHADOW != 0) values[ELEVATION] = v.elevation / d.toDouble()
     values[HIDDEN] = if (v.visibility != View.VISIBLE || !v.isAttachedToWindow) 1.0 else 0.0
     UiTreeQueryCore.traceSample(e.index, values)
   }

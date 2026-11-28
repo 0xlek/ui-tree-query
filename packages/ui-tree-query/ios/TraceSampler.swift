@@ -2,35 +2,56 @@ import UIKit
 
 /// Reads what is actually on screen for the views a trace recording watches, once per vsync, from
 /// each view's presentation layer (so Core Animation, Reanimated, the Animated native driver and
-/// LayoutAnimation are all seen the same way). Views are resolved by testID only when the watch set
-/// changes, or every 30 frames while some pattern has no view yet; the per-frame work is a handful
-/// of layer reads per watched view, and the C++ side stores a sample only when a value changed.
+/// LayoutAnimation are all seen the same way). The per-frame work is a handful of layer reads per
+/// watched view, and the C++ side stores a sample only when a value changed.
+///
+/// Views are found by testID. React Native sets accessibilityIdentifier when a view gets its test id
+/// (mount or recycle), so that setter (and didMoveToWindow) marks the tree dirty while recording: views
+/// mounted after the recording started are picked up within a few frames, without polling the tree.
+/// Each view's lifetime is reported: "mounted" (its first frame is skipped, a recycled view may still
+/// show its old values) and "unmounted".
 final class TraceSampler {
   static let shared = TraceSampler()
 
   private struct Entry {
     let index: Int32
     weak var view: UIView?
+    let identity: ObjectIdentifier
     let props: UInt32
     var animationKeys: [String]
+    var skip: Int
+    var gone = false
   }
 
   private var entries: [Entry] = []
   private var version: UInt32 = 0
   private var patternCount = 0
   private var framesSinceResolve = 0
-  private var values = [Double](repeating: .nan, count: 18)
+  fileprivate var dirty = false
+  private var values = [Double](repeating: .nan, count: 21)
 
   // Field indices: keep in sync with SampleField in cpp/Trace.hpp.
-  private enum F: Int { case x = 0, y, w, h, opacity, tx, ty, sx, sy, rot, ox, oy, bgR, bgG, bgB, bgA, radius, hidden }
-  private enum P: UInt32 { case frame = 1, opacity = 2, transform = 4, background = 8, radius = 16 }
+  private enum F: Int { case x = 0, y, w, h, opacity, tx, ty, sx, sy, rot, ox, oy, bgR, bgG, bgB, bgA, radius, hidden, shadowOpacity, shadowRadius, elevation }
+  private enum P: UInt32 { case frame = 1, opacity = 2, transform = 4, background = 8, radius = 16, shadow = 32 }
 
   static func install() {
-    DispatchQueue.main.async { UiTreeQueryTraceSetMainThread() }
+    DispatchQueue.main.async {
+      UiTreeQueryTraceSetMainThread()
+      swizzleOnce
+    }
     UiTreeQueryTraceSetWake {
       DispatchQueue.main.async { FpsMeter.shared.ensureFrameSource() }
     }
   }
+
+  private static let swizzleOnce: Void = {
+    for (original, replacement) in [(#selector(setter: UIView.accessibilityIdentifier), #selector(UIView.uitq_setAccessibilityIdentifier(_:))),
+                                    (#selector(UIView.didMoveToWindow), #selector(UIView.uitq_didMoveToWindow))] {
+      if let a = class_getInstanceMethod(UIView.self, original), let b = class_getInstanceMethod(UIView.self, replacement) {
+        method_exchangeImplementations(a, b)
+      }
+    }
+  }()
 
   /// Main thread, from the display link tick, only while a recording runs.
   func tick() {
@@ -38,13 +59,27 @@ final class TraceSampler {
     defer { UiTreeQueryTraceSamplerCost(Double(DispatchTime.now().uptimeNanoseconds - start)) }
     let v = UiTreeQueryTraceWatchVersion()
     framesSinceResolve += 1
-    if v != version || (entries.count < patternCount && framesSinceResolve >= 30) {
+    // Re-resolve when the watch set changed, a few frames after the tree changed (Fabric may set the
+    // id before the view is in its window), or as a fallback while some pattern has no view yet.
+    if v != version || (dirty && framesSinceResolve >= 3) || (entries.count < patternCount && framesSinceResolve >= 30) {
       version = v
+      dirty = false
       resolve()
     }
     guard !entries.isEmpty else { return }
     for i in entries.indices {
-      guard let view = entries[i].view else { continue }
+      guard let view = entries[i].view, view.window != nil else {
+        if !entries[i].gone {
+          entries[i].gone = true
+          UiTreeQueryTraceUnmounted(entries[i].index)
+          dirty = true
+        }
+        continue
+      }
+      if entries[i].skip > 0 {
+        entries[i].skip -= 1
+        continue
+      }
       sample(&entries[i], view)
     }
   }
@@ -59,23 +94,35 @@ final class TraceSampler {
     var found: [Entry] = []
     if !patterns.isEmpty {
       let (windows, screen) = NativeTree.visibleWindows()
-      if let s = screen { UiTreeQueryTraceSetScreen(Double(s.bounds.width), Double(s.bounds.height)) }
+      if let s = screen {
+        UiTreeQueryTraceSetScreen(Double(s.bounds.width), Double(s.bounds.height))
+        UiTreeQueryTraceSetPixel(1 / Double(max(s.scale, 1)))
+      }
       for (window, _) in windows where !Screenshot.isKeyboardHost(window) { walk(window, &found) }
     }
-    // Keep the Core Animation keys already reported for views that stay watched.
-    let previous = Dictionary(entries.map { ($0.index, $0.animationKeys) }, uniquingKeysWith: { a, _ in a })
+    // Same view as before: keep its state. A new view for an index (mounted, or a recycled view now
+    // carrying the id): report it and skip its first frame. Indexes no longer found: unmounted.
+    var previous: [Int32: Entry] = [:]
+    for e in entries where previous[e.index] == nil { previous[e.index] = e }
     entries = found.map { e in
       var e = e
-      e.animationKeys = previous[e.index] ?? []
+      if let old = previous[e.index], old.identity == e.identity, !old.gone {
+        e.animationKeys = old.animationKeys
+        e.skip = old.skip
+      } else {
+        UiTreeQueryTraceMounted(e.index)
+      }
       return e
     }
+    let now = Set(entries.map { $0.index })
+    for (index, old) in previous where !now.contains(index) && !old.gone { UiTreeQueryTraceUnmounted(index) }
   }
 
   private func walk(_ v: UIView, _ out: inout [Entry]) {
     if let id = v.accessibilityIdentifier, !id.isEmpty {
       var props: UInt32 = 0
       let index = UiTreeQueryTraceResolve(id, &props)
-      if index >= 0 { out.append(Entry(index: index, view: v, props: props, animationKeys: [])) }
+      if index >= 0 { out.append(Entry(index: index, view: v, identity: ObjectIdentifier(v), props: props, animationKeys: [], skip: 1)) }
     }
     for s in v.subviews { walk(s, &out) }
   }
@@ -112,6 +159,10 @@ final class TraceSampler {
       values[F.bgA.rawValue] = Double(comps[3])
     }
     if e.props & P.radius.rawValue != 0 { values[F.radius.rawValue] = Double(layer.cornerRadius) }
+    if e.props & P.shadow.rawValue != 0 {
+      values[F.shadowOpacity.rawValue] = Double(layer.shadowOpacity)
+      values[F.shadowRadius.rawValue] = Double(layer.shadowRadius)
+    }
     values[F.hidden.rawValue] = view.isHidden || view.window == nil ? 1 : 0
     values.withUnsafeBufferPointer { UiTreeQueryTraceSample(e.index, $0.baseAddress) }
     reportAnimations(&e, view.layer)
@@ -152,5 +203,19 @@ final class TraceSampler {
       }
     }
     e.animationKeys = keys
+  }
+}
+
+extension UIView {
+  // Swapped with UIKit's own implementations (see TraceSampler.swizzleOnce): calling the uitq_ name
+  // here runs the original. The added work is one integer read while no recording runs.
+  @objc fileprivate func uitq_setAccessibilityIdentifier(_ id: String?) {
+    uitq_setAccessibilityIdentifier(id)
+    if id != nil, UiTreeQueryTraceRunning() != 0 { TraceSampler.shared.dirty = true }
+  }
+
+  @objc fileprivate func uitq_didMoveToWindow() {
+    uitq_didMoveToWindow()
+    if UiTreeQueryTraceRunning() != 0, accessibilityIdentifier != nil { TraceSampler.shared.dirty = true }
   }
 }
