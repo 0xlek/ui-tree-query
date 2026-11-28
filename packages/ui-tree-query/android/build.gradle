@@ -22,7 +22,8 @@ android {
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     externalNativeBuild {
       cmake {
-        arguments += ["-DANDROID_STL=c++_static"]
+        // c++_shared: JSI types (std::string, std::shared_ptr) cross into react-android's libjsi.so.
+        arguments += ["-DANDROID_STL=c++_shared"]
         abiFilters += reactNativeArchitectures()
       }
     }
@@ -31,6 +32,13 @@ android {
     cmake {
       path = file("CMakeLists.txt")
     }
+  }
+  buildFeatures {
+    prefab true
+  }
+  packagingOptions {
+    // react-android ships these too; keep one copy.
+    pickFirsts += ["**/libc++_shared.so", "**/libjsi.so"]
   }
   sourceSets {
     main {

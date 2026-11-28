@@ -1,6 +1,7 @@
 // Unit tests for the shared C++ core: JSON codec and the query/join/fit logic.
 #include "Json.hpp"
 #include "Styles.hpp"
+#include "Trace.hpp"
 #include "UiTreeQueryCore.h"
 
 #include <chrono>
@@ -12,6 +13,7 @@
 #include <limits>
 #include <initializer_list>
 #include <string>
+#include <thread>
 #include <vector>
 
 using uitq::Json;
@@ -858,6 +860,388 @@ TEST(fps_rejects_bad_commands_and_input) {
 }
 
 } // namespace
+
+// ---- trace recorder ---------------------------------------------------------------------------------
+
+namespace tr = uitq::trace;
+
+Json traceCmd(const std::string &json) {
+  char *out = UiTreeQueryTraceCommand(json.c_str(), 1e12);
+  Json j = Json::parse(out ? out : "null");
+  UiTreeQueryFree(out);
+  return j;
+}
+
+const Json *findSeries(const Json &dump, const std::string &name) {
+  const Json *list = dump.get("series");
+  if (!list) return nullptr;
+  for (auto &s : list->a) if (s.get("name") && s.get("name")->s == name) return &s;
+  return nullptr;
+}
+
+bool hasFinding(const Json &dump, const std::string &kind) {
+  const Json *f = dump.get("findings");
+  if (!f) return false;
+  for (auto &x : f->a) if (x.get("kind") && x.get("kind")->s == kind) return true;
+  return false;
+}
+
+tr::Event ev(double t, uint8_t kind, const std::string &name, std::vector<std::pair<std::string, double>> nums, uint8_t thread = tr::TMain) {
+  tr::Event e;
+  e.t = t;
+  e.kind = kind;
+  e.name = name;
+  e.thread = thread;
+  for (auto &[k, v] : nums) {
+    tr::Value val;
+    val.type = tr::FNum;
+    val.num = v;
+    e.fields.emplace_back(k, val);
+  }
+  return e;
+}
+
+tr::Value str(const std::string &s) {
+  tr::Value v;
+  v.type = tr::FStr;
+  v.str = s;
+  return v;
+}
+
+std::vector<double> vsyncs(double from, double to, double interval, std::vector<double> skip = {}) {
+  std::vector<double> v;
+  for (double t = from; t <= to + 1e-9; t += interval) {
+    bool s = false;
+    for (double k : skip) if (std::fabs(k - t) < interval / 2) s = true;
+    if (!s) v.push_back(t);
+  }
+  return v;
+}
+
+TEST(trace_append_decode_and_keep_first_overflow) {
+  tr::reset();
+  int h = tr::start("t1", Json::parse(R"J({"capacity":256})J"));
+  CHECK(h >= 0);
+  CHECK_EQ(tr::find("t1", 2), h);
+  CHECK_EQ(tr::find("nope", 4), -1);
+  CHECK_EQ(tr::start("t1", Json::object()), h);  // idempotent while running
+  uint32_t k = tr::intern("y", 1);
+  for (int i = 0; i < 300; i++) {
+    tr::Payload p;
+    p.num(k, i);
+    tr::append(h, tr::KLog, tr::intern("sheet", 5), p);
+  }
+  Json d = traceCmd(R"J({"action":"dump","tag":"t1","raw":true,"limit":3})J");
+  CHECK_EQ(d.get("entries")->n, 256);
+  CHECK_EQ(d.get("lost")->n, 44);
+  CHECK_EQ(d.get("events")->a.size(), size_t(3));
+  CHECK_EQ(d.get("events")->a[0].get("data")->get("y")->n, 0);
+  CHECK_EQ(d.get("events")->a[0].get("kind")->s, "log");
+  CHECK(hasFinding(d, "lost-entries"));
+  const Json *s = findSeries(d, "log:sheet.y");
+  CHECK(s && s->get("last")->n == 255);
+}
+
+TEST(trace_keep_last_ring_and_long_payloads) {
+  tr::reset();
+  int h = tr::start("ring", Json::parse(R"J({"capacity":256,"keep":"last"})J"));
+  uint32_t k = tr::intern("v", 1);
+  for (int i = 0; i < 1000; i++) {
+    tr::Payload p;
+    p.num(k, i);
+    tr::append(h, tr::KLog, tr::intern("n", 1), p);
+  }
+  // 30 fields span three slots and stay one event.
+  tr::Payload big;
+  std::vector<std::string> keys;
+  for (int i = 0; i < 30; i++) keys.push_back("f" + std::to_string(i));
+  for (int i = 0; i < 30; i++) big.num(tr::intern(keys[i].data(), keys[i].size()), i);
+  const char *colour = "rgba(255, 0, 0, 0.5)";
+  big.string(tr::intern("c", 1), colour, std::strlen(colour));
+  tr::append(h, tr::KLog, tr::intern("big", 3), big);
+  Json d = traceCmd(R"J({"action":"dump","tag":"ring","raw":true,"limit":1000})J");
+  const auto &events = d.get("events")->a;
+  CHECK(!events.empty());
+  CHECK_EQ(events.back().get("name")->s, "big");
+  CHECK_EQ(events.back().get("data")->o.size(), size_t(31));
+  CHECK_EQ(events.back().get("data")->get("c")->s, colour);
+  // Oldest kept log entry is newer than the first ones written.
+  CHECK(events.front().get("data")->get("v")->n > 700);
+}
+
+TEST(trace_stop_clear_list_and_errors) {
+  tr::reset();
+  CHECK_EQ(traceCmd(R"J({"action":"start"})J").get("ok")->b, false);
+  Json st = traceCmd(R"J({"action":"start","tag":"a","max":5000})J");
+  CHECK(st.get("ok")->b);
+  int h = tr::find("a", 1);
+  CHECK(tr::anyRunning());
+  traceCmd(R"J({"action":"stop","tag":"a"})J");
+  CHECK(!tr::anyRunning());
+  tr::Payload p;
+  CHECK(!tr::append(h, tr::KMark, 1, p));  // stopped
+  Json l = traceCmd(R"J({"action":"list"})J");
+  CHECK_EQ(l.get("recordings")->a.size(), size_t(1));
+  CHECK_EQ(l.get("recordings")->a[0].get("stopReason")->s, "stopped");
+  // Restarting the same tag gives a new generation; the old handle no longer writes.
+  int h2 = tr::start("a", Json::object());
+  CHECK(h2 != h);
+  CHECK(!tr::append(h, tr::KMark, 1, p));
+  CHECK(tr::append(h2, tr::KMark, 1, p));
+  CHECK_EQ(traceCmd(R"J({"action":"clear"})J").get("cleared")->n, 1);
+  CHECK_EQ(traceCmd(R"J({"action":"dump","tag":"a"})J").get("ok")->b, false);
+  CHECK_EQ(traceCmd(R"J({"action":"watch","tag":"zzz","ids":["x"]})J").get("ok")->b, false);
+}
+
+TEST(trace_max_duration_stops_recording) {
+  tr::reset();
+  int h = tr::start("short", Json::parse(R"J({"max":50})J"));
+  std::this_thread::sleep_for(std::chrono::milliseconds(70));
+  tr::Payload p;
+  CHECK(!tr::append(h, tr::KMark, 1, p));
+  Json l = traceCmd(R"J({"action":"list"})J");
+  CHECK_EQ(l.get("recordings")->a[0].get("stopReason")->s, "max-duration");
+}
+
+TEST(trace_concurrent_writers) {
+  tr::reset();
+  int h = tr::start("mt", Json::parse(R"J({"capacity":65536})J"));
+  std::vector<std::thread> ts;
+  for (int t = 0; t < 4; t++) {
+    ts.emplace_back([h, t] {
+      uint32_t k = tr::intern("i", 1), n = tr::intern(("w" + std::to_string(t)).c_str(), 2);
+      for (int i = 0; i < 5000; i++) {
+        tr::Payload p;
+        p.num(k, i);
+        tr::append(h, tr::KLog, n, p);
+      }
+    });
+  }
+  for (auto &t : ts) t.join();
+  Json d = traceCmd(R"J({"action":"dump","tag":"mt"})J");
+  CHECK_EQ(d.get("entries")->n, 20000);
+  CHECK_EQ(d.get("lost")->n, 0);
+  for (int t = 0; t < 4; t++) {
+    const Json *s = findSeries(d, "log:w" + std::to_string(t) + ".i");
+    CHECK(s && s->get("samples")->n == 5000 && s->get("last")->n == 4999);
+  }
+}
+
+TEST(trace_watch_resolve_samples_only_changes) {
+  tr::reset();
+  traceCmd(R"J({"action":"start","tag":"w","watch":{"ids":["box*"],"props":["opacity","transform"]}})J");
+  unsigned props = 0;
+  CHECK_EQ(UiTreeQueryTraceResolve("other", &props), -1);
+  int idx = UiTreeQueryTraceResolve("box-1", &props);
+  CHECK(idx >= 0);
+  CHECK_EQ(props, unsigned(tr::POpacity | tr::PTransform));
+  double v[tr::SCount];
+  for (double &x : v) x = std::nan("");
+  v[tr::SOpacity] = 0.5;
+  v[tr::STy] = 10;
+  v[tr::SX] = 99;  // frame not requested: not stored
+  UiTreeQueryTraceSample(idx, v);
+  UiTreeQueryTraceSample(idx, v);  // unchanged: skipped
+  v[tr::SOpacity] = 0.6;
+  UiTreeQueryTraceSample(idx, v);
+  UiTreeQueryTraceNativeEvent(idx, "ca-animation", R"J({"keyPath":"opacity","duration":0.25})J");
+  Json d = traceCmd(R"J({"action":"dump","tag":"w","raw":true})J");
+  CHECK_EQ(d.get("entries")->n, 3);
+  const Json *s = findSeries(d, "view:box-1.opacity");
+  CHECK(s && s->get("samples")->n == 2);
+  CHECK(findSeries(d, "view:box-1.x") == nullptr);
+  CHECK_EQ(d.get("nativeEvents")->a[0].get("data")->get("keyPath")->s, "opacity");
+  char *pat = UiTreeQueryTracePatterns();
+  CHECK(std::string(pat).find("box*") != std::string::npos);
+  UiTreeQueryFree(pat);
+  unsigned before = UiTreeQueryTraceWatchVersion();
+  traceCmd(R"J({"action":"stop"})J");
+  CHECK(UiTreeQueryTraceWatchVersion() != before);
+}
+
+TEST(trace_analysis_linear_and_pacing) {
+  tr::Decoded d;
+  d.refreshHz = 60;
+  double iv = 1000.0 / 60;
+  d.vsyncMs = vsyncs(0, 600, iv);
+  d.durationMs = 600;
+  d.events.push_back(ev(0, tr::KStyle, "box", {{"opacity", 0}}));
+  for (int i = 1; i <= 18; i++) d.events.push_back(ev(100 + i * iv, tr::KStyle, "box", {{"opacity", i / 18.0}}));
+  Json a = tr::analyze(d);
+  const Json *s = findSeries(a, "style:box.opacity");
+  CHECK(s != nullptr);
+  const Json &seg = s->get("segments")->a.at(0);
+  CHECK_EQ(seg.get("curve")->s, "linear");
+  CHECK_EQ(seg.get("dropped")->n, 0);
+  CHECK(std::fabs(seg.get("fps")->n - 60) < 0.5);
+  CHECK(std::fabs(seg.get("durationMs")->n - 300) < 0.5);
+  CHECK_EQ(seg.get("from")->n, 0);
+  CHECK_EQ(seg.get("to")->n, 1);
+  CHECK_EQ(seg.get("overshoot")->n, 0);
+  CHECK(seg.get("stalls") == nullptr);
+  CHECK(seg.get("settled") == nullptr);
+  CHECK(!hasFinding(a, "still-moving"));
+  CHECK(std::fabs(a.get("frames")->get("avgFps")->n - 60) < 0.5);
+  // Cut off mid-motion: flagged as unsettled.
+  d.durationMs = 420;
+  Json cut = tr::analyze(d);
+  CHECK(findSeries(cut, "style:box.opacity")->get("segments")->a.at(0).get("settled") != nullptr);
+  CHECK(hasFinding(cut, "still-moving"));
+}
+
+TEST(trace_analysis_spring_stall_and_drops) {
+  tr::Decoded d;
+  d.refreshHz = 120;
+  double iv = 1000.0 / 120;
+  // A vsync gap of 50 ms (dropped frames) around t=200.
+  d.vsyncMs = vsyncs(0, 1000, iv, {191.6, 200, 208.3, 216.6, 225});
+  for (int i = 0; i <= 80; i++) {
+    double t = i * iv;
+    double x = t / 1000.0;
+    double v = 1 - std::exp(-6 * x) * std::cos(18 * x);  // underdamped spring 0 -> 1
+    bool skipped = t > 400 && t < 450;                    // frames delivered, value not updated
+    bool dropped = t > 190 && t < 230;
+    if (!skipped && !dropped) d.events.push_back(ev(t, tr::KStyle, "sheet", {{"translateY", v * 300}}));
+  }
+  Json a = tr::analyze(d);
+  const Json *s = findSeries(a, "style:sheet.translateY");
+  CHECK(s != nullptr);
+  const Json &seg = s->get("segments")->a.at(0);
+  CHECK(seg.get("curve")->s.rfind("spring", 0) == 0);
+  CHECK(seg.get("overshoot")->n > 0.05);
+  CHECK(seg.get("dropped")->n >= 4);
+  const Json *stalls = seg.get("stalls");
+  CHECK(stalls && stalls->get("causes")->get("ui-update-skipped") && stalls->get("causes")->get("frame-dropped"));
+  CHECK(hasFinding(a, "dropped-frames"));
+  CHECK(hasFinding(a, "stall"));
+}
+
+TEST(trace_analysis_declared_vs_rendered) {
+  tr::Decoded d;
+  d.refreshHz = 60;
+  double iv = 1000.0 / 60;
+  d.vsyncMs = vsyncs(0, 800, iv);
+  d.watched = {"card", "ghost"};
+  d.events.push_back(ev(0, tr::KSample, "card", {{"opacity", 0}}));
+  d.events.push_back(ev(0, tr::KStyle, "card", {{"opacity", 0}}));
+  for (int i = 1; i <= 12; i++) {
+    d.events.push_back(ev(100 + i * iv, tr::KStyle, "card", {{"opacity", i / 12.0}}));
+    d.events.push_back(ev(100 + (i + 2) * iv, tr::KSample, "card", {{"opacity", i / 12.0}}));  // 2 frames late
+  }
+  // ghost: declared change never reaches the screen.
+  d.events.push_back(ev(0, tr::KStyle, "ghost", {{"opacity", 1}}));
+  for (int i = 1; i <= 6; i++) d.events.push_back(ev(100 + i * iv, tr::KStyle, "ghost", {{"opacity", 1 - i / 12.0}}));
+  Json a = tr::analyze(d);
+  const Json *joins = a.get("joins");
+  CHECK(joins && joins->a.size() == 1);
+  const Json &j = joins->a[0];
+  CHECK(j.get("applied")->b);
+  double lag = j.get("lag")->a.at(0).get("lagFrames")->n;
+  CHECK(lag > 1.5 && lag < 2.5);
+  CHECK(hasFinding(a, "no-visible-change"));
+  // Rendered stops short of the declared value.
+  d.events.push_back(ev(400, tr::KSample, "card", {{"opacity", 0.5}}));
+  CHECK(hasFinding(tr::analyze(d), "not-applied"));
+}
+
+TEST(trace_analysis_motion_underway_at_first_sample) {
+  tr::Decoded d;
+  d.refreshHz = 60;
+  d.durationMs = 1000;
+  double iv = 1000.0 / 60;
+  d.vsyncMs = vsyncs(0, 1000, iv);
+  d.events.push_back(ev(0, tr::KSample, "box", {{"translateX", 0}}));
+  for (int i = 1; i <= 10; i++) {
+    d.events.push_back(ev(200 + i * iv, tr::KStyle, "box", {{"translateX", i * 10.0}}));
+    d.events.push_back(ev(200 + i * iv, tr::KLog, "p", {{"value", i * 10.0}}));
+  }
+  Json a = tr::analyze(d);
+  const Json &style = findSeries(a, "style:box.translateX")->get("segments")->a.at(0);
+  CHECK_EQ(style.get("from")->n, 0);  // from the rendered view, not the first worklet value (10)
+  CHECK_EQ(style.get("fromSource")->s, "view");
+  const Json &log = findSeries(a, "log:p")->get("segments")->a.at(0);
+  CHECK_EQ(log.get("from")->n, 10);
+  CHECK(log.get("startedBeforeFirstSample") && log.get("startedBeforeFirstSample")->b);
+}
+
+TEST(trace_analysis_transform_compose_and_order) {
+  tr::Decoded d;
+  tr::Event e = ev(0, tr::KStyle, "a", {{"transform.0.translateX", 10}});
+  e.fields.emplace_back("transform.1.rotate", str("90deg"));
+  d.events.push_back(e);
+  tr::Event f = ev(0, tr::KStyle, "b", {});
+  f.fields.emplace_back("transform.0.rotate", str("90deg"));
+  tr::Value ten;
+  ten.type = tr::FNum;
+  ten.num = 10;
+  f.fields.emplace_back("transform.1.translateX", ten);
+  d.events.push_back(f);
+  Json a = tr::analyze(d);
+  CHECK(std::fabs(findSeries(a, "style:a.translateX")->get("last")->n - 10) < 1e-6);
+  CHECK(std::fabs(findSeries(a, "style:a.rotate")->get("last")->n - 90) < 1e-6);
+  // Rotate first: the translation runs along the rotated x axis, i.e. down.
+  CHECK(std::fabs(findSeries(a, "style:b.translateX")->get("last")->n) < 1e-6);
+  CHECK(std::fabs(findSeries(a, "style:b.translateY")->get("last")->n - 10) < 1e-6);
+  bool orderOnB = false;
+  for (auto &x : a.get("findings")->a) if (x.get("kind")->s == "transform-order") orderOnB = x.get("target")->s == "b";
+  CHECK(orderOnB);
+}
+
+TEST(trace_analysis_interpolations) {
+  tr::Decoded d;
+  auto call = [&](double t, const std::string &label, double x, std::vector<double> in, std::vector<tr::Value> out, tr::Value y,
+                  const std::string &ext, bool color = false) {
+    tr::Event e = ev(t, tr::KInterp, label, {{"x", x}});
+    for (size_t i = 0; i < in.size(); i++) {
+      tr::Value v;
+      v.type = tr::FNum;
+      v.num = in[i];
+      e.fields.emplace_back("in." + std::to_string(i), v);
+    }
+    for (size_t i = 0; i < out.size(); i++) e.fields.emplace_back("out." + std::to_string(i), out[i]);
+    e.fields.emplace_back("y", y);
+    e.fields.emplace_back("extrapolateLeft", str(ext));
+    e.fields.emplace_back("extrapolateRight", str(ext));
+    tr::Value c;
+    c.type = tr::FBool;
+    c.num = color ? 1 : 0;
+    e.fields.emplace_back("color", c);
+    d.events.push_back(e);
+  };
+  auto num = [](double v) { tr::Value x; x.type = tr::FNum; x.num = v; return x; };
+  // Extend past the range: output 1.5 for an opacity range [0, 1].
+  call(0, "fade", 0.5, {0, 1}, {num(0), num(1)}, num(0.5), "extend");
+  call(16, "fade", 1.5, {0, 1}, {num(0), num(1)}, num(1.5), "extend");
+  // Clamp pinned for 200 ms.
+  for (int i = 0; i <= 12; i++) call(i * 16.7, "slide", 2 + i, {0, 1}, {num(0), num(100)}, num(100), "clamp");
+  // Unsorted input range.
+  call(0, "bad", 0.5, {1, 0}, {num(0), num(1)}, num(0.5), "extend");
+  // Red -> cyan in RGB passes through gray.
+  call(0, "tint", 0.5, {0, 1}, {str("#FF0000"), str("#00FFFF")}, str("rgba(128, 128, 128, 1)"), "clamp", true);
+  Json a = tr::analyze(d);
+  CHECK(hasFinding(a, "extrapolated"));
+  CHECK(hasFinding(a, "clamped"));
+  CHECK(hasFinding(a, "input-range-not-increasing"));
+  CHECK(hasFinding(a, "gray-midpoint"));
+  for (auto &i : a.get("interpolations")->a) {
+    if (i.get("label")->s == "fade") CHECK(std::fabs(i.get("extrapolated")->get("maxBeyondOutput")->n - 0.5) < 1e-9);
+    if (i.get("label")->s == "slide") CHECK(i.get("clamped")->get("longestPinnedMs")->n > 190);
+  }
+}
+
+TEST(trace_vsync_feeds_running_recordings) {
+  tr::reset();
+  tr::start("v", Json::object());
+  CHECK(UiTreeQueryFpsNeedsFrames() == 1);
+  double base = double(tr::nowNs()) / 1e9;
+  for (int i = 0; i < 20; i++) UiTreeQueryFpsFrame(base + i / 60.0, 1e12 + i * 16.7);
+  Json d = traceCmd(R"J({"action":"dump","tag":"v"})J");
+  CHECK_EQ(d.get("frames")->get("count")->n, 20);
+  CHECK_EQ(d.get("refreshHz")->n, 60);
+  tr::reset();
+  UiTreeQueryFpsReset();
+}
+
 
 int main() {
   for (auto &[name, fn] : tests()) {

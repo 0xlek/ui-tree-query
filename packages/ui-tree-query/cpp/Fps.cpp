@@ -2,6 +2,7 @@
 // hardware vsync (CADisplayLink / Choreographer timestamps) from the main thread; everything
 // else — the live value, dropped frames, sampled recordings and their expiry — lives here.
 #include "Json.hpp"
+#include "Trace.hpp"
 #include "UiTreeQueryCore.h"
 
 #include <algorithm>
@@ -224,6 +225,7 @@ char *copy(const std::string &s) {
 extern "C" void UiTreeQueryFpsFrame(double vsyncSeconds, double nowEpochMs) {
   // Vsync timestamps are monotonic time since boot; negative values are invalid (and -1 is a sentinel below).
   if (!std::isfinite(vsyncSeconds) || !std::isfinite(nowEpochMs) || vsyncSeconds < 0) return;
+  uitq::trace::onVsync(vsyncSeconds);
   State &s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   // Out-of-order or repeated timestamps (e.g. after the link restarts) start a fresh window.
@@ -273,6 +275,7 @@ extern "C" void UiTreeQueryFpsSetRefreshRate(double hz) {
   State &s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   s.refreshHz = hz;
+  uitq::trace::setRefreshHz(hz);
 }
 
 extern "C" double UiTreeQueryFpsCurrent(void) {
@@ -282,6 +285,7 @@ extern "C" double UiTreeQueryFpsCurrent(void) {
 }
 
 extern "C" int UiTreeQueryFpsNeedsFrames(void) {
+  if (uitq::trace::needsFrames()) return 1;
   State &s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   for (auto &r : s.recordings) {

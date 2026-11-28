@@ -8,7 +8,7 @@ PKG="$(cd "$HERE/../.." && pwd)"
 OUT="${OUT:-$PKG/build/cpp-test}"
 CXX="${CXX:-clang++}"
 SAN="-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer"
-SRC="$PKG/cpp/Json.cpp $PKG/cpp/Query.cpp $PKG/cpp/Styles.cpp $PKG/cpp/Fps.cpp"
+SRC="$PKG/cpp/Json.cpp $PKG/cpp/Query.cpp $PKG/cpp/Styles.cpp $PKG/cpp/Fps.cpp $PKG/cpp/Trace.cpp $PKG/cpp/TraceAnalysis.cpp"
 mkdir -p "$OUT"
 
 echo "== unit tests"
@@ -19,7 +19,7 @@ if [ "${1:-}" = "fuzz" ]; then
   FUZZ_CXX="${FUZZ_CXX:-/opt/homebrew/opt/llvm/bin/clang++}"
   SDK=()
   if command -v xcrun >/dev/null; then SDK=(-isysroot "$(xcrun --show-sdk-path)"); fi
-  for target in json query fps; do
+  for target in json query fps trace; do
     echo "== fuzz $target (${FUZZ_SECONDS:-60}s)"
     $FUZZ_CXX "${SDK[@]}" -std=c++20 -g -O1 -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all \
       -I"$PKG/cpp" $SRC "$HERE/fuzz_$target.cpp" -o "$OUT/fuzz_$target"

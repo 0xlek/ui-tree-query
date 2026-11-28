@@ -4,6 +4,7 @@ import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import Svg, { Circle, Line, Rect } from 'react-native-svg';
 import { BlurView } from 'expo-blur';
 import { GlassView } from 'expo-glass-effect';
+import { AnimFixtures } from './AnimFixtures';
 
 export default function App() {
   const [presses, setPresses] = useState(0);
@@ -89,6 +90,7 @@ export default function App() {
           <View testID="rotated" style={styles.rotated} />
           <View testID="past-edge" style={styles.pastEdge} />
           <View testID="invisible" style={[styles.box, { opacity: 0 }]} />
+          <AnimFixtures />
           <View testID="offscreen" style={styles.offscreen} />
         </ScrollView>
         {/* Pinned to the bottom with no keyboard avoidance: the keyboard covers it. */}

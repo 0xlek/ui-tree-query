@@ -34,6 +34,9 @@ final class FpsMeter: NSObject {
     if shown { attachOverlay() } else { detachOverlay() }
   }
 
+  /// Starts or stops the display link to match what the overlay and recordings need.
+  func ensureFrameSource() { updateFrameSource() }
+
   private func updateFrameSource() {
     let needed = overlayShown || UiTreeQueryFpsNeedsFrames() != 0
     if needed && link == nil {
@@ -65,6 +68,7 @@ final class FpsMeter: NSObject {
 
   @objc private func tick(_ link: CADisplayLink) {
     UiTreeQueryFpsFrame(link.timestamp, Date().timeIntervalSince1970 * 1000)
+    if UiTreeQueryTraceRunning() != 0 { TraceSampler.shared.tick() }
     if overlayShown, link.timestamp - lastLabelUpdate >= 0.25 {
       lastLabelUpdate = link.timestamp
       label?.text = String(Int(UiTreeQueryFpsCurrent().rounded()))

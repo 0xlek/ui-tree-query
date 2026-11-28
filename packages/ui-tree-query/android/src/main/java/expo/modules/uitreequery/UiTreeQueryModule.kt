@@ -9,6 +9,17 @@ class UiTreeQueryModule : Module() {
 
     OnCreate {
       UiTreeQueryClient.attach(appContext)
+      TraceSampler.install()
+    }
+
+    // Installs `global.__uitqTrace` (the C++ trace recorder) into this JS runtime. Synchronous
+    // functions run on the JS thread, which is where JSI objects must be created.
+    Function("installTrace") {
+      val react = appContext.reactContext as? com.facebook.react.bridge.ReactContext
+      val runtime = react?.javaScriptContextHolder?.get() ?: 0L
+      if (runtime == 0L) return@Function false
+      UiTreeQueryCore.traceInstall(runtime)
+      true
     }
 
     OnDestroy {

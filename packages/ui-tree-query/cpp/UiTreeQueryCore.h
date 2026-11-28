@@ -28,6 +28,35 @@ char *UiTreeQueryFpsCommand(const char *params, double nowEpochMs);
 /// Clears all state (tests).
 void UiTreeQueryFpsReset(void);
 
+// Trace recorder (Trace.cpp). The JS API is installed into a JSI runtime on the JS thread;
+// the native sampler resolves watched views and feeds one sample per view per vsync.
+/// Installs `global.__uitqTrace` into the jsi::Runtime* (TraceJsi.cpp; only in builds with JSI).
+void UiTreeQueryTraceInstall(void *jsiRuntime);
+/// Call once on the main (UI) thread so entries are attributed to "ui".
+void UiTreeQueryTraceSetMainThread(void);
+/// {"action":"start"|"stop"|"list"|"dump"|"clear"|"watch", ...}; returns malloc'd JSON.
+char *UiTreeQueryTraceCommand(const char *params, double nowEpochMs);
+/// Changes whenever the set of watched patterns changes.
+unsigned UiTreeQueryTraceWatchVersion(void);
+/// JSON [{"pattern","props"}] of running recordings' watches; malloc'd.
+char *UiTreeQueryTracePatterns(void);
+/// Index of the watch entry for a view's testID (or -1); `propsOut` gets the union of requested props.
+int UiTreeQueryTraceResolve(const char *testID, unsigned *propsOut);
+/// One rendered sample (layout in Trace.hpp SampleField, NaN = not read); stored only when it changed.
+void UiTreeQueryTraceSample(int index, const double *values);
+void UiTreeQueryTraceSetScreen(double width, double height);
+/// A native animation event on a watched view (e.g. a Core Animation animation was added).
+void UiTreeQueryTraceNativeEvent(int index, const char *name, const char *json);
+void UiTreeQueryTraceReset(void);
+/// 1 while any trace recording runs (the platform samples watched views on each vsync).
+int UiTreeQueryTraceRunning(void);
+/// Reports how long one sampler tick took on the main thread (shown as "sampler" in trace dumps).
+void UiTreeQueryTraceSamplerCost(double nanoseconds);
+/// Called (on any thread) when a recording starts or its watches change, so the platform can start
+/// its vsync source; the callback must only schedule work on the main thread.
+typedef void (*UiTreeQueryTraceWakeFn)(void);
+void UiTreeQueryTraceSetWake(UiTreeQueryTraceWakeFn fn);
+
 #ifdef __cplusplus
 }
 #endif

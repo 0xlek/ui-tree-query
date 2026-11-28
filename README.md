@@ -28,6 +28,38 @@ npm install -g @0xlek/ui-tree-query-cli
 uitq serve
 ```
 
+## Tracing animations and values
+
+`trace` records values over time into a preallocated native buffer, read back with `uitq trace`. Every function is a JSI host function, so it works on the JS thread and inside worklets on the UI thread. A call only reads a clock and copies values; with no matching recording running it returns immediately. All analysis happens when the recording is dumped. In release builds every function is a no-op.
+
+```tsx
+import { trace } from '@0xlek/ui-tree-query';
+
+trace.start('open-sheet', { watch: { ids: ['sheet', 'backdrop'] } }); // or: uitq trace start open-sheet --watch sheet,backdrop
+trace.mark('open-sheet', 'press');
+trace.log('open-sheet', 'progress', p);           // numbers, strings, booleans or objects
+
+const style = useAnimatedStyle(() =>
+  trace.style('open-sheet', 'sheet', {             // records what the worklet returns, returns it unchanged
+    transform: [{ translateY: interpolate(y.value, [0, 1], [600, 0]) }],
+  })
+);
+```
+
+- `watch` samples the listed views on every frame from what is on screen (iOS presentation layer, Android view transform): frame, opacity, transform, and on request `backgroundColor` and `radius`. It sees every kind of animation: Reanimated, the Animated native driver, LayoutAnimation and Core Animation (whose animations are reported with key path, timing and spring parameters). It stores a sample only when a value changes.
+- To record every Reanimated `interpolate` / `interpolateColor` call with its call site, add the Babel plugin (dev builds only):
+
+  ```js
+  plugins: ['@0xlek/ui-tree-query/babel']
+  ```
+
+```sh
+uitq trace dump open-sheet       # animations: curve, overshoot, velocity, fps and dropped frames;
+                                 # declared vs rendered lag; interpolations; findings
+uitq trace check open-sheet 'sheet.translateY: 600 -> 0 in 200..400ms' 'no-overshoot backdrop.opacity' \
+  'fps sheet.translateY >= 55' 'lag sheet.translateY <= 2 frames' 'no-drops'
+```
+
 ## Release
 
 Publishing runs in GitHub Actions (`.github/workflows/ci.yml`) after the tests pass.

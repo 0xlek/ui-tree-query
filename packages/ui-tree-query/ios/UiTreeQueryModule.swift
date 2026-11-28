@@ -6,6 +6,15 @@ public class UiTreeQueryModule: Module {
 
     OnCreate {
       UiTreeQueryClient.shared.appContext = appContext
+      TraceSampler.install()
+    }
+
+    // Installs `global.__uitqTrace` (the C++ trace recorder) into this JS runtime. Synchronous
+    // functions run on the JS thread, which is where JSI objects must be created.
+    Function("installTrace") { () -> Bool in
+      guard let runtime = try? appContext?.runtime else { return false }
+      runtime.withUnsafePointee { UiTreeQueryTraceInstall($0) }
+      return true
     }
 
     OnDestroy {

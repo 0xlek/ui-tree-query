@@ -117,6 +117,14 @@ final class UiTreeQueryClient: NSObject {
       send(t, raw: "{\"type\":\"response\",\"id\":\(id),\"ok\":true,\"pong\":true}")
     case "fps":
       send(t, raw: "{\"type\":\"response\",\"id\":\(id),\"ok\":true,\"platform\":\"ios\",\"result\":\(FpsMeter.shared.command(params))}")
+    case "trace":
+      params.removeValue(forKey: "cmd")
+      let json = Self.json(params) ?? "{}"
+      let out = UiTreeQueryTraceCommand(json, Date().timeIntervalSince1970 * 1000)
+      let reply = out.map { String(cString: $0) } ?? "{}"
+      UiTreeQueryFree(out)
+      FpsMeter.shared.ensureFrameSource()
+      send(t, raw: "{\"type\":\"response\",\"id\":\(id),\"ok\":true,\"platform\":\"ios\",\"result\":\(reply)}")
     case "screenshot":
       let shot = Self.json(Screenshot.capture(Screenshot.Options(params))) ?? "null"
       send(t, raw: "{\"type\":\"response\",\"id\":\(id),\"ok\":true,\"platform\":\"ios\",\"result\":{\"screenshot\":\(shot)}}")

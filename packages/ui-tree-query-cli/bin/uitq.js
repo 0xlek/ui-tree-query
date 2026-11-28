@@ -11,6 +11,7 @@ const format = require('../src/format');
 const { parseReference, referenceScreen, referenceParents, appFrames, compare, allowNodes, glob } = require('../src/compare');
 const { compareStyles, deltaE, flatten: flattenStyle } = require('../src/styles');
 const { decodePng, pixelAt } = require('../src/png');
+const traceFmt = require('../src/trace');
 const { version } = require('../package.json');
 
 const QUERY_COMMANDS = ['ping', 'tree', 'measure', 'fits', 'squeezed', 'testids', 'styles'];
@@ -60,6 +61,21 @@ Commands
               --styles compares the reference's "styles" (colors as ΔE, borders, radii, text, SVG)
               with what the app renders instead of frames (--color-tolerance 2.3)
   screenshot  Save what is on screen: uitq screenshot -o screen.jpg [--scale 2] [--quality 0.8] [--png]
+  trace       Record values over time (animations, worklet styles, gestures, rendered views):
+                uitq trace start <tag> [--watch 'sheet,backdrop'] [--props frame,opacity,transform,backgroundColor,radius]
+                                 [--max ms] [--capacity slots] [--keep first|last] [--no-interpolations]
+                uitq trace watch <tag> <testID>...   also sample these views natively on every frame
+                uitq trace stop [tag]                stop one recording, or all
+                uitq trace dump [tag] [--all] [--raw [--limit n]] [--json]
+                                 animations with curve, overshoot, velocity and frame pacing; declared vs
+                                 rendered lag; interpolations; findings. Default tag: the latest recording.
+                uitq trace check <tag> '<expectation>'...   exits 1 when one fails, e.g.
+                                 'sheet.translateY: 600 -> 0 in 200..400ms'  'no-overshoot backdrop.opacity'
+                                 'fps sheet.translateY >= 55'  'lag sheet.translateY <= 2 frames'  'no-drops'
+                uitq trace list | clear [tag]
+              In the app: import { trace } from '@0xlek/ui-tree-query' — trace.start/log/mark/style/watch,
+              callable from worklets. Add '@0xlek/ui-tree-query/babel' to babel plugins to record every
+              Reanimated interpolate/interpolateColor call with its call site.
   fps         FPS from hardware vsync timestamps:
                 uitq fps show | hide         on-screen counter (numbers only)
                 uitq fps                     current fps, display refresh rate, recordings
@@ -144,6 +160,14 @@ async function main() {
       diffs: { type: 'boolean', default: false },
       styles: { type: 'boolean', default: false },
       'color-tolerance': { type: 'string', default: '2.3' },
+      watch: { type: 'string', multiple: true },
+      props: { type: 'string' },
+      max: { type: 'string' },
+      capacity: { type: 'string' },
+      keep: { type: 'string' },
+      'no-interpolations': { type: 'boolean', default: false },
+      raw: { type: 'boolean', default: false },
+      limit: { type: 'string' },
       help: { type: 'boolean', short: 'h', default: false },
       version: { type: 'boolean', short: 'v', default: false },
     },
@@ -212,6 +236,60 @@ async function main() {
     const out = format.fps(res, { csv: o.csv });
     if (res.result && res.result.error) throw new Error(res.result.error);
     return console.log(out);
+  }
+
+  if (cmd === 'trace') {
+    const action = positionals[1] || 'list';
+    const ACTIONS = ['start', 'stop', 'list', 'dump', 'check', 'clear', 'watch'];
+    if (!ACTIONS.includes(action)) throw new Error(`Unknown trace action "${action}". Use one of: ${ACTIONS.join(', ')}`);
+    const params = { action: action === 'check' ? 'dump' : action };
+    const tag = positionals[2];
+    if (tag) params.tag = tag;
+    const list = (v) => v.flatMap((x) => x.split(',')).map((x) => x.trim()).filter(Boolean);
+    const props = o.props ? list([o.props]) : undefined;
+    if (action === 'start') {
+      if (!tag) throw new Error('Usage: uitq trace start <tag> [--watch <testIDs>] [--props frame,opacity,transform] [--max ms] [--capacity n] [--keep last]');
+      if (o.max !== undefined) params.max = wholeNumber(o.max, '--max');
+      if (o.capacity !== undefined) params.capacity = wholeNumber(o.capacity, '--capacity');
+      if (o.keep !== undefined) params.keep = o.keep;
+      if (o['no-interpolations']) params.interpolations = false;
+      if (o.watch) params.watch = { ids: list(o.watch), ...(props ? { props } : {}) };
+    }
+    if (action === 'watch') {
+      const ids = list([...positionals.slice(3), ...(o.watch || [])]);
+      if (!tag || !ids.length) throw new Error('Usage: uitq trace watch <tag> <testID>... [--props frame,opacity,transform,backgroundColor,radius]');
+      params.ids = ids;
+      if (props) params.props = props;
+    }
+    if (action === 'dump' && o.raw) {
+      params.raw = true;
+      if (o.limit !== undefined) params.limit = wholeNumber(o.limit, '--limit');
+    }
+    const expectations = action === 'check' ? positionals.slice(3) : [];
+    if (action === 'check' && !expectations.length) {
+      throw new Error(`Usage: uitq trace check <tag> '<expectation>'...\nExpectations:\n  ${traceFmt.GRAMMAR.join('\n  ')}`);
+    }
+    const parsed = expectations.map((e) => traceFmt.parseExpectation(e));
+    const res = await query({ port, device, cmd, params, waitMs: Number(o.wait) * 1000 });
+    const result = res.result || {};
+    if (res.ok === false || result.ok === false) throw new Error(result.error || res.error || 'trace failed');
+    if (action === 'check') {
+      const rows = parsed.map((e) => traceFmt.evaluate(result, e));
+      if (o.json) console.log(JSON.stringify(rows, null, 2));
+      else for (const r of rows) console.log(`${r.ok ? format.c.green('pass') : format.c.red('FAIL')}  ${r.text}  ${format.c.dim(r.detail)}`);
+      if (rows.some((r) => !r.ok)) process.exitCode = 1;
+      return;
+    }
+    if (o.json) return console.log(JSON.stringify(res, null, 2));
+    if (action === 'dump') return console.log(traceFmt.summary(result, format.c, { all: o.all }));
+    if (action === 'stop') {
+      const stopped = result.stopped || [];
+      if (!stopped.length) return console.log('No running trace recording' + (tag ? ` "${tag}"` : '') + '.');
+      return console.log(traceFmt.list({ recordings: stopped }, format.c) + `\nRead it with: uitq trace dump ${stopped.length === 1 ? stopped[0].tag : '<tag>'}`);
+    }
+    if (action === 'clear') return console.log(`Cleared ${result.cleared} recording${result.cleared === 1 ? '' : 's'}.`);
+    if (action === 'start' || action === 'watch') return console.log(traceFmt.list({ recordings: [result] }, format.c));
+    return console.log(traceFmt.list(result, format.c));
   }
 
   if (cmd === 'tap' || cmd === 'scroll') {

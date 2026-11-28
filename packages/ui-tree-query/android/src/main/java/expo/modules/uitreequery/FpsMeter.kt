@@ -56,6 +56,9 @@ object FpsMeter : Choreographer.FrameCallback {
     return display?.refreshRate?.toDouble()?.takeIf { it.isFinite() && it > 0 } ?: 60.0
   }
 
+  /** Starts or stops frame callbacks to match what the overlay and recordings need. */
+  fun ensureFrameSource() = updateFrameSource()
+
   private fun updateFrameSource() {
     val needed = overlayShown || UiTreeQueryCore.fpsNeedsFrames()
     if (needed && !running) {
@@ -84,6 +87,7 @@ object FpsMeter : Choreographer.FrameCallback {
   override fun doFrame(frameTimeNanos: Long) {
     if (!running) return
     UiTreeQueryCore.fpsFrame(frameTimeNanos / 1e9, System.currentTimeMillis().toDouble())
+    if (UiTreeQueryCore.traceRunning()) TraceSampler.tick()
     if (overlayShown && frameTimeNanos - lastLabelUpdateNs >= 250_000_000L) {
       lastLabelUpdateNs = frameTimeNanos
       val view = overlay.get()

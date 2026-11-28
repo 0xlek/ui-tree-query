@@ -1,5 +1,6 @@
 #include <jni.h>
 
+#include <algorithm>
 #include <string>
 
 #include "UiTreeQueryCore.h"
@@ -67,4 +68,93 @@ extern "C" JNIEXPORT jbyteArray JNICALL Java_expo_modules_uitreequery_UiTreeQuer
   jbyteArray arr = env->NewByteArray(jsize(result.size()));
   env->SetByteArrayRegion(arr, 0, jsize(result.size()), reinterpret_cast<const jbyte *>(result.data()));
   return arr;
+}
+
+// ---- trace recorder ---------------------------------------------------------------------------------
+
+namespace {
+
+JavaVM *gVm = nullptr;
+jclass gCoreClass = nullptr;
+jmethodID gWakeMethod = nullptr;
+
+jbyteArray toBytes(JNIEnv *env, char *out) {
+  if (!out) return nullptr;
+  std::string result(out);
+  UiTreeQueryFree(out);
+  jbyteArray arr = env->NewByteArray(jsize(result.size()));
+  env->SetByteArrayRegion(arr, 0, jsize(result.size()), reinterpret_cast<const jbyte *>(result.data()));
+  return arr;
+}
+
+// Runs on whichever thread started the recording (the JS thread, a Java thread): it only posts to main.
+void wakeJava() {
+  if (!gVm || !gCoreClass || !gWakeMethod) return;
+  JNIEnv *env = nullptr;
+  bool attached = false;
+  if (gVm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6) != JNI_OK) {
+    if (gVm->AttachCurrentThread(&env, nullptr) != JNI_OK) return;
+    attached = true;
+  }
+  env->CallStaticVoidMethod(gCoreClass, gWakeMethod);
+  if (env->ExceptionCheck()) env->ExceptionClear();
+  if (attached) gVm->DetachCurrentThread();
+}
+
+} // namespace
+
+extern "C" JNIEXPORT void JNICALL Java_expo_modules_uitreequery_UiTreeQueryCore_traceInit(JNIEnv *env, jobject self) {
+  env->GetJavaVM(&gVm);
+  if (!gCoreClass) gCoreClass = static_cast<jclass>(env->NewGlobalRef(env->GetObjectClass(self)));
+  gWakeMethod = env->GetStaticMethodID(gCoreClass, "onTraceWake", "()V");
+  UiTreeQueryTraceSetWake(wakeJava);
+}
+
+extern "C" JNIEXPORT void JNICALL Java_expo_modules_uitreequery_UiTreeQueryCore_traceInstall(JNIEnv *, jobject, jlong runtime) {
+  UiTreeQueryTraceInstall(reinterpret_cast<void *>(runtime));
+}
+
+extern "C" JNIEXPORT void JNICALL Java_expo_modules_uitreequery_UiTreeQueryCore_traceSetMainThread(JNIEnv *, jobject) {
+  UiTreeQueryTraceSetMainThread();
+}
+
+extern "C" JNIEXPORT jboolean JNICALL Java_expo_modules_uitreequery_UiTreeQueryCore_traceRunning(JNIEnv *, jobject) {
+  return UiTreeQueryTraceRunning() != 0;
+}
+
+extern "C" JNIEXPORT jint JNICALL Java_expo_modules_uitreequery_UiTreeQueryCore_traceWatchVersion(JNIEnv *, jobject) {
+  return jint(UiTreeQueryTraceWatchVersion());
+}
+
+extern "C" JNIEXPORT jbyteArray JNICALL Java_expo_modules_uitreequery_UiTreeQueryCore_tracePatterns(JNIEnv *env, jobject) {
+  return toBytes(env, UiTreeQueryTracePatterns());
+}
+
+extern "C" JNIEXPORT jbyteArray JNICALL Java_expo_modules_uitreequery_UiTreeQueryCore_traceCommand(JNIEnv *env, jobject, jbyteArray params, jdouble now) {
+  std::string p = bytes(env, params);
+  return toBytes(env, UiTreeQueryTraceCommand(p.c_str(), now));
+}
+
+// Returns (props << 32) | index, or -1.
+extern "C" JNIEXPORT jlong JNICALL Java_expo_modules_uitreequery_UiTreeQueryCore_traceResolve(JNIEnv *env, jobject, jstring testID) {
+  const char *s = env->GetStringUTFChars(testID, nullptr);
+  unsigned props = 0;
+  int idx = UiTreeQueryTraceResolve(s, &props);
+  env->ReleaseStringUTFChars(testID, s);
+  return idx < 0 ? -1 : (jlong(props) << 32) | jlong(uint32_t(idx));
+}
+
+extern "C" JNIEXPORT void JNICALL Java_expo_modules_uitreequery_UiTreeQueryCore_traceSample(JNIEnv *env, jobject, jint index, jdoubleArray values) {
+  double v[32];
+  jsize n = std::min<jsize>(env->GetArrayLength(values), 32);
+  env->GetDoubleArrayRegion(values, 0, n, v);
+  UiTreeQueryTraceSample(index, v);
+}
+
+extern "C" JNIEXPORT void JNICALL Java_expo_modules_uitreequery_UiTreeQueryCore_traceSetScreen(JNIEnv *, jobject, jdouble w, jdouble h) {
+  UiTreeQueryTraceSetScreen(w, h);
+}
+
+extern "C" JNIEXPORT void JNICALL Java_expo_modules_uitreequery_UiTreeQueryCore_traceSamplerCost(JNIEnv *, jobject, jdouble ns) {
+  UiTreeQueryTraceSamplerCost(ns);
 }

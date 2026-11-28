@@ -1,0 +1,143 @@
+package expo.modules.uitreequery
+
+import android.graphics.RectF
+import android.os.Handler
+import android.os.Looper
+import android.view.View
+import android.view.ViewGroup
+import com.facebook.react.uimanager.BackgroundStyleApplicator
+import com.facebook.react.uimanager.style.BorderRadiusProp
+import org.json.JSONArray
+import java.lang.ref.WeakReference
+
+/**
+ * Reads what is on screen for the views a trace recording watches, once per vsync: the view's
+ * applied transform (translation, scale, rotation, pivot), alpha, transformed screen frame and,
+ * when asked, background colour and radius. Views are resolved by testID only when the watch set
+ * changes, or every 30 frames while a pattern has no view yet. The per-frame work is a few field
+ * reads per watched view into a reused array; C++ stores a sample only when a value changed.
+ * Main thread only.
+ */
+object TraceSampler {
+  private class Entry(val index: Int, view: View, val props: Int) {
+    val view = WeakReference(view)
+  }
+
+  // Field indices: keep in sync with SampleField in cpp/Trace.hpp.
+  private const val X = 0; private const val Y = 1; private const val W = 2; private const val H = 3
+  private const val OPACITY = 4; private const val TX = 5; private const val TY = 6; private const val SX = 7
+  private const val SY = 8; private const val ROT = 9; private const val OX = 10; private const val OY = 11
+  private const val BG_R = 12; private const val BG_G = 13; private const val BG_B = 14; private const val BG_A = 15
+  private const val RADIUS = 16; private const val HIDDEN = 17
+
+  private const val P_FRAME = 1; private const val P_OPACITY = 2; private const val P_TRANSFORM = 4
+  private const val P_BACKGROUND = 8; private const val P_RADIUS = 16
+
+  private val main = Handler(Looper.getMainLooper())
+  private var entries: List<Entry> = emptyList()
+  private var version = 0
+  private var patternCount = 0
+  private var framesSinceResolve = 0
+  private val values = DoubleArray(18)
+  private val rect = RectF()
+  private val loc = IntArray(2)
+
+  fun install() {
+    main.post { UiTreeQueryCore.traceSetMainThread() }
+  }
+
+  fun wake() {
+    main.post { FpsMeter.ensureFrameSource() }
+  }
+
+  /** From the Choreographer frame callback, only while a recording runs. */
+  fun tick() {
+    val start = System.nanoTime()
+    try {
+      tickInner()
+    } finally {
+      UiTreeQueryCore.traceSamplerCost((System.nanoTime() - start).toDouble())
+    }
+  }
+
+  private fun tickInner() {
+    val v = UiTreeQueryCore.traceWatchVersion()
+    framesSinceResolve++
+    if (v != version || (entries.size < patternCount && framesSinceResolve >= 30)) {
+      version = v
+      resolve()
+    }
+    if (entries.isEmpty()) return
+    val activity = FpsMeter.activityProvider() ?: return
+    val d = activity.resources.displayMetrics.density.takeIf { it > 0f } ?: 1f
+    for (e in entries) {
+      val view = e.view.get() ?: continue
+      sample(e, view, d)
+    }
+  }
+
+  private fun resolve() {
+    framesSinceResolve = 0
+    val patterns = JSONArray(UiTreeQueryCore.tracePatternsJson())
+    patternCount = patterns.length()
+    val found = ArrayList<Entry>()
+    if (patternCount > 0) {
+      val activity = FpsMeter.activityProvider() ?: return
+      val dm = activity.resources.displayMetrics
+      UiTreeQueryCore.traceSetScreen(dm.widthPixels / dm.density.toDouble(), dm.heightPixels / dm.density.toDouble())
+      activity.window?.decorView?.let { walk(it, found) }
+    }
+    entries = found
+  }
+
+  private fun walk(v: View, out: MutableList<Entry>) {
+    (v.getTag(com.facebook.react.R.id.react_test_id) as? String)?.takeIf { it.isNotEmpty() }?.let { id ->
+      val r = UiTreeQueryCore.traceResolve(id)
+      if (r >= 0) out.add(Entry((r and 0xffffffffL).toInt(), v, (r ushr 32).toInt()))
+    }
+    if (v is ViewGroup) for (i in 0 until v.childCount) walk(v.getChildAt(i), out)
+  }
+
+  private fun sample(e: Entry, v: View, d: Float) {
+    values.fill(Double.NaN)
+    if (e.props and P_FRAME != 0) {
+      // The view's transformed bounds in its parent, offset by the parent's position on screen.
+      rect.set(0f, 0f, v.width.toFloat(), v.height.toFloat())
+      v.matrix.mapRect(rect)
+      val parent = v.parent as? View
+      if (parent != null) parent.getLocationOnScreen(loc) else { loc[0] = 0; loc[1] = 0 }
+      val ox = loc[0] + v.left - (parent?.scrollX ?: 0)
+      val oy = loc[1] + v.top - (parent?.scrollY ?: 0)
+      values[X] = (rect.left + ox) / d.toDouble()
+      values[Y] = (rect.top + oy) / d.toDouble()
+      values[W] = rect.width() / d.toDouble()
+      values[H] = rect.height() / d.toDouble()
+    }
+    if (e.props and P_OPACITY != 0) values[OPACITY] = v.alpha.toDouble()
+    if (e.props and P_TRANSFORM != 0) {
+      values[TX] = v.translationX / d.toDouble()
+      values[TY] = v.translationY / d.toDouble()
+      values[SX] = v.scaleX.toDouble()
+      values[SY] = v.scaleY.toDouble()
+      values[ROT] = v.rotation.toDouble()
+      values[OX] = v.pivotX / d.toDouble()
+      values[OY] = v.pivotY / d.toDouble()
+    }
+    if (e.props and P_BACKGROUND != 0) {
+      BackgroundStyleApplicator.getBackgroundColor(v)?.let { c ->
+        values[BG_R] = ((c shr 16) and 0xff).toDouble()
+        values[BG_G] = ((c shr 8) and 0xff).toDouble()
+        values[BG_B] = (c and 0xff).toDouble()
+        values[BG_A] = ((c ushr 24) and 0xff) / 255.0
+      }
+    }
+    if (e.props and P_RADIUS != 0) {
+      val reference = minOf(v.width, v.height) / d
+      BackgroundStyleApplicator.getBorderRadius(v, BorderRadiusProp.BORDER_RADIUS)?.resolve(reference)?.let {
+        values[RADIUS] = minOf(it, reference / 2f).toDouble()
+      }
+    }
+    values[HIDDEN] = if (v.visibility != View.VISIBLE || !v.isAttachedToWindow) 1.0 else 0.0
+    UiTreeQueryCore.traceSample(e.index, values)
+  }
+}

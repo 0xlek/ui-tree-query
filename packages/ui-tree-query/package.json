@@ -2,6 +2,8 @@
   "name": "@0xlek/ui-tree-query",
   "version": "0.1.0",
   "description": "Expo native module that answers UI tree, layout and fit queries from a ui-tree-query server",
+  "main": "js/index.js",
+  "types": "js/index.d.ts",
   "keywords": [
     "react-native",
     "expo",
@@ -24,7 +26,8 @@
   "peerDependencies": {
     "expo": "*",
     "react": "*",
-    "react-native": "*"
+    "react-native": "*",
+    "react-native-reanimated": "*"
   },
   "files": [
     "android/build.gradle",
@@ -35,7 +38,8 @@
     "js",
     "UiTreeQuery.podspec",
     "app.plugin.js",
-    "expo-module.config.json"
+    "expo-module.config.json",
+    "babel.js"
   ],
   "scripts": {
     "test": "node --test \"test/js/*.test.js\" && test/cpp/run.sh",
@@ -43,5 +47,10 @@
   },
   "publishConfig": {
     "registry": "https://npm.pkg.github.com"
+  },
+  "peerDependenciesMeta": {
+    "react-native-reanimated": {
+      "optional": true
+    }
   }
 }

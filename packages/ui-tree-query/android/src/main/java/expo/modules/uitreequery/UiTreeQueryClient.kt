@@ -151,6 +151,12 @@ object UiTreeQueryClient {
     when (cmd) {
       "ping" -> socket.send("{\"type\":\"response\",\"id\":$id,\"ok\":true,\"pong\":true}")
       "fps" -> socket.send("{\"type\":\"response\",\"id\":$id,\"ok\":true,\"platform\":\"android\",\"result\":${FpsMeter.command(params)}}")
+      "trace" -> {
+        val payload = JSONObject(params.toString()).apply { remove("cmd") }
+        val reply = UiTreeQueryCore.traceCommand(payload.toString(), System.currentTimeMillis().toDouble())
+        FpsMeter.ensureFrameSource()
+        socket.send("{\"type\":\"response\",\"id\":$id,\"ok\":true,\"platform\":\"android\",\"result\":$reply}")
+      }
       "screenshot" -> Screenshot.capture(currentActivity(), Screenshot.Options(params)) { shot ->
         socket.send("{\"type\":\"response\",\"id\":$id,\"ok\":true,\"platform\":\"android\",\"result\":{\"screenshot\":$shot}}")
       }

@@ -22,5 +22,32 @@ object UiTreeQueryCore {
   fun fpsCommand(params: String, nowEpochMs: Double): String =
     fpsCommand(params.utf8(), nowEpochMs)?.toString(Charsets.UTF_8) ?: "{}"
 
+  // Trace recorder.
+  private external fun traceInit()
+  external fun traceInstall(runtime: Long)
+  external fun traceSetMainThread()
+  external fun traceRunning(): Boolean
+  external fun traceWatchVersion(): Int
+  private external fun tracePatterns(): ByteArray?
+  private external fun traceCommand(params: ByteArray, nowEpochMs: Double): ByteArray?
+  external fun traceResolve(testID: String): Long
+  external fun traceSample(index: Int, values: DoubleArray)
+  external fun traceSetScreen(width: Double, height: Double)
+  external fun traceSamplerCost(nanoseconds: Double)
+
+  fun tracePatternsJson(): String = tracePatterns()?.toString(Charsets.UTF_8) ?: "[]"
+  fun traceCommand(params: String, nowEpochMs: Double): String =
+    traceCommand(params.utf8(), nowEpochMs)?.toString(Charsets.UTF_8) ?: "{}"
+
+  /** Called from C++ when a recording starts or its watches change; starts the frame source on main. */
+  @JvmStatic
+  fun onTraceWake() {
+    TraceSampler.wake()
+  }
+
+  init {
+    traceInit()
+  }
+
   private fun String.utf8() = toByteArray(Charsets.UTF_8)
 }

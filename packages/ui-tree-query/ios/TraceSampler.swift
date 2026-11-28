@@ -1,0 +1,156 @@
+import UIKit
+
+/// Reads what is actually on screen for the views a trace recording watches, once per vsync, from
+/// each view's presentation layer (so Core Animation, Reanimated, the Animated native driver and
+/// LayoutAnimation are all seen the same way). Views are resolved by testID only when the watch set
+/// changes, or every 30 frames while some pattern has no view yet; the per-frame work is a handful
+/// of layer reads per watched view, and the C++ side stores a sample only when a value changed.
+final class TraceSampler {
+  static let shared = TraceSampler()
+
+  private struct Entry {
+    let index: Int32
+    weak var view: UIView?
+    let props: UInt32
+    var animationKeys: [String]
+  }
+
+  private var entries: [Entry] = []
+  private var version: UInt32 = 0
+  private var patternCount = 0
+  private var framesSinceResolve = 0
+  private var values = [Double](repeating: .nan, count: 18)
+
+  // Field indices: keep in sync with SampleField in cpp/Trace.hpp.
+  private enum F: Int { case x = 0, y, w, h, opacity, tx, ty, sx, sy, rot, ox, oy, bgR, bgG, bgB, bgA, radius, hidden }
+  private enum P: UInt32 { case frame = 1, opacity = 2, transform = 4, background = 8, radius = 16 }
+
+  static func install() {
+    DispatchQueue.main.async { UiTreeQueryTraceSetMainThread() }
+    UiTreeQueryTraceSetWake {
+      DispatchQueue.main.async { FpsMeter.shared.ensureFrameSource() }
+    }
+  }
+
+  /// Main thread, from the display link tick, only while a recording runs.
+  func tick() {
+    let start = DispatchTime.now().uptimeNanoseconds
+    defer { UiTreeQueryTraceSamplerCost(Double(DispatchTime.now().uptimeNanoseconds - start)) }
+    let v = UiTreeQueryTraceWatchVersion()
+    framesSinceResolve += 1
+    if v != version || (entries.count < patternCount && framesSinceResolve >= 30) {
+      version = v
+      resolve()
+    }
+    guard !entries.isEmpty else { return }
+    for i in entries.indices {
+      guard let view = entries[i].view else { continue }
+      sample(&entries[i], view)
+    }
+  }
+
+  private func resolve() {
+    framesSinceResolve = 0
+    guard let raw = UiTreeQueryTracePatterns() else { return }
+    let json = String(cString: raw)
+    UiTreeQueryFree(raw)
+    let patterns = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [[String: Any]] ?? []
+    patternCount = patterns.count
+    var found: [Entry] = []
+    if !patterns.isEmpty {
+      let (windows, screen) = NativeTree.visibleWindows()
+      if let s = screen { UiTreeQueryTraceSetScreen(Double(s.bounds.width), Double(s.bounds.height)) }
+      for (window, _) in windows where !Screenshot.isKeyboardHost(window) { walk(window, &found) }
+    }
+    // Keep the Core Animation keys already reported for views that stay watched.
+    let previous = Dictionary(entries.map { ($0.index, $0.animationKeys) }, uniquingKeysWith: { a, _ in a })
+    entries = found.map { e in
+      var e = e
+      e.animationKeys = previous[e.index] ?? []
+      return e
+    }
+  }
+
+  private func walk(_ v: UIView, _ out: inout [Entry]) {
+    if let id = v.accessibilityIdentifier, !id.isEmpty {
+      var props: UInt32 = 0
+      let index = UiTreeQueryTraceResolve(id, &props)
+      if index >= 0 { out.append(Entry(index: index, view: v, props: props, animationKeys: [])) }
+    }
+    for s in v.subviews { walk(s, &out) }
+  }
+
+  private func sample(_ e: inout Entry, _ view: UIView) {
+    let layer = view.layer.presentation() ?? view.layer
+    for i in 0..<values.count { values[i] = .nan }
+    if e.props & P.frame.rawValue != 0 {
+      let f = view.superview?.convert(layer.frame, to: nil) ?? layer.frame
+      values[F.x.rawValue] = Double(f.minX)
+      values[F.y.rawValue] = Double(f.minY)
+      values[F.w.rawValue] = Double(f.width)
+      values[F.h.rawValue] = Double(f.height)
+    }
+    if e.props & P.opacity.rawValue != 0 { values[F.opacity.rawValue] = Double(layer.opacity) }
+    if e.props & P.transform.rawValue != 0 {
+      let t = layer.transform
+      let a = Double(t.m11), b = Double(t.m12), c = Double(t.m21), d = Double(t.m22)
+      let sx = (a * a + b * b).squareRoot()
+      values[F.tx.rawValue] = Double(t.m41)
+      values[F.ty.rawValue] = Double(t.m42)
+      values[F.sx.rawValue] = sx
+      values[F.sy.rawValue] = sx > 1e-9 ? (a * d - b * c) / sx : 0
+      values[F.rot.rawValue] = atan2(b, a) * 180 / .pi
+      values[F.ox.rawValue] = Double(layer.anchorPoint.x * layer.bounds.width)
+      values[F.oy.rawValue] = Double(layer.anchorPoint.y * layer.bounds.height)
+    }
+    if e.props & P.background.rawValue != 0, let cg = layer.backgroundColor,
+       let srgb = cg.converted(to: CGColorSpace(name: CGColorSpace.sRGB)!, intent: .defaultIntent, options: nil),
+       let comps = srgb.components, comps.count >= 4 {
+      values[F.bgR.rawValue] = Double(comps[0] * 255).rounded()
+      values[F.bgG.rawValue] = Double(comps[1] * 255).rounded()
+      values[F.bgB.rawValue] = Double(comps[2] * 255).rounded()
+      values[F.bgA.rawValue] = Double(comps[3])
+    }
+    if e.props & P.radius.rawValue != 0 { values[F.radius.rawValue] = Double(layer.cornerRadius) }
+    values[F.hidden.rawValue] = view.isHidden || view.window == nil ? 1 : 0
+    values.withUnsafeBufferPointer { UiTreeQueryTraceSample(e.index, $0.baseAddress) }
+    reportAnimations(&e, view.layer)
+  }
+
+  /// Reports Core Animation animations added to a watched layer (UIKit transitions, LayoutAnimation,
+  /// implicit animations): key path, timing and spring parameters, once per animation.
+  private func reportAnimations(_ e: inout Entry, _ layer: CALayer) {
+    // Common case first: no animations, or the same ones as last frame.
+    guard let keys = layer.animationKeys(), !keys.isEmpty else {
+      if !e.animationKeys.isEmpty { e.animationKeys = [] }
+      return
+    }
+    if keys == e.animationKeys { return }
+    for key in keys where !e.animationKeys.contains(key) {
+      guard let anim = layer.animation(forKey: key) else { continue }
+      var info: [String: Any] = ["key": key, "class": String(describing: type(of: anim)), "duration": anim.duration]
+      if let p = anim as? CAPropertyAnimation, let path = p.keyPath { info["keyPath"] = path }
+      if let tf = anim.timingFunction {
+        var c1: [Float] = [0, 0], c2: [Float] = [0, 0]
+        tf.getControlPoint(at: 1, values: &c1)
+        tf.getControlPoint(at: 2, values: &c2)
+        info["timing"] = "cubic-bezier(\(c1[0]), \(c1[1]), \(c2[0]), \(c2[1]))"
+      }
+      if let s = anim as? CASpringAnimation {
+        info["damping"] = s.damping
+        info["stiffness"] = s.stiffness
+        info["mass"] = s.mass
+        info["initialVelocity"] = s.initialVelocity
+        info["settlingDuration"] = s.settlingDuration
+      }
+      if let b = anim as? CABasicAnimation {
+        if let f = b.fromValue { info["from"] = String(describing: f) }
+        if let t = b.toValue { info["to"] = String(describing: t) }
+      }
+      if let data = try? JSONSerialization.data(withJSONObject: info), let json = String(data: data, encoding: .utf8) {
+        UiTreeQueryTraceNativeEvent(e.index, "ca-animation", json)
+      }
+    }
+    e.animationKeys = keys
+  }
+}

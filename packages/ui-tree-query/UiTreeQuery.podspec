@@ -1,5 +1,11 @@
 require 'json'
 
+unless defined?(install_modules_dependencies)
+  # Defined by react_native_pods.rb when the Podfile loads; required manually for `pod ipc spec`.
+  rn = File.dirname(`node --print "require.resolve('react-native/package.json')"`)
+  require File.join(rn, 'scripts/react_native_pods')
+end
+
 package = JSON.parse(File.read(File.join(__dir__, 'package.json')))
 
 Pod::Spec.new do |s|
@@ -24,6 +30,9 @@ Pod::Spec.new do |s|
     'DEFINES_MODULE' => 'YES',
     'CLANG_CXX_LANGUAGE_STANDARD' => 'c++20',
   }
+  # React-jsi and its header paths for the trace recorder's JSI binding (prebuilt React included).
+  # Called after pod_target_xcconfig is set, because it merges into it.
+  install_modules_dependencies(s)
 
   s.source_files = "ios/**/*.swift", "cpp/**/*.{h,hpp,cpp}"
   s.public_header_files = "cpp/UiTreeQueryCore.h"

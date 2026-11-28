@@ -7,7 +7,7 @@ const { EventEmitter } = require('events');
 const { WebSocketServer } = require('ws');
 const { Registry, httpError } = require('./registry');
 
-const COMMANDS = new Set(['ping', 'tree', 'measure', 'fits', 'squeezed', 'testids', 'styles', 'screenshot', 'fps', 'tap', 'scroll', 'focus', 'type', 'blur']);
+const COMMANDS = new Set(['ping', 'tree', 'measure', 'fits', 'squeezed', 'testids', 'styles', 'screenshot', 'fps', 'trace', 'tap', 'scroll', 'focus', 'type', 'blur']);
 const WEB_ROOT = path.join(__dirname, '..', 'web');
 const STATIC = { '/': 'index.html', '/app.js': 'app.js', '/geometry.js': 'geometry.js', '/style.css': 'style.css' };
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8' };
@@ -123,11 +123,65 @@ function validateTextInput(params, cmd) {
   return out;
 }
 
+const TRACE_ACTIONS = ['start', 'stop', 'list', 'dump', 'clear', 'watch'];
+const TRACE_PROPS = ['frame', 'opacity', 'transform', 'backgroundColor', 'radius', 'all'];
+
+function traceIds(v, field) {
+  if (!Array.isArray(v) || !v.length || v.length > 64 || !v.every((x) => typeof x === 'string' && x.length > 0 && x.length <= 200)) {
+    throw httpError(400, `${field} must be a non-empty array of test ids (globs with *)`);
+  }
+  return v;
+}
+
+function traceProps(v, field) {
+  if (!Array.isArray(v) || !v.every((x) => TRACE_PROPS.includes(x))) throw httpError(400, `${field} must be an array of ${TRACE_PROPS.join(', ')}`);
+  return v;
+}
+
+/** trace: {action, tag?, max?, capacity?, keep?, interpolations?, watch?, ids?, props?, raw?, limit?}. */
+function validateTrace(params) {
+  const out = {};
+  const num = (k, lo, hi) => {
+    const v = params[k];
+    if (typeof v !== 'number' || !Number.isFinite(v) || v < lo || v > hi) throw httpError(400, `${k} must be a number from ${lo} to ${hi}`);
+    out[k] = v;
+  };
+  for (const [k, v] of Object.entries(params)) {
+    if (k === 'action') {
+      if (!TRACE_ACTIONS.includes(v)) throw httpError(400, `action must be one of ${TRACE_ACTIONS.join(', ')}`);
+      out.action = v;
+    } else if (k === 'tag') {
+      if (typeof v !== 'string' || !v || v.length > 63) throw httpError(400, 'tag must be a string of 1 to 63 characters');
+      out.tag = v;
+    } else if (k === 'max') num(k, 50, 300000);
+    else if (k === 'capacity') num(k, 256, 262144);
+    else if (k === 'limit') num(k, 1, 1000000);
+    else if (k === 'keep') {
+      if (v !== 'first' && v !== 'last') throw httpError(400, 'keep must be "first" or "last"');
+      out.keep = v;
+    } else if (k === 'interpolations' || k === 'raw') {
+      if (typeof v !== 'boolean') throw httpError(400, `${k} must be true or false`);
+      out[k] = v;
+    } else if (k === 'ids') out.ids = traceIds(v, 'ids');
+    else if (k === 'props') out.props = traceProps(v, 'props');
+    else if (k === 'watch') {
+      if (!v || typeof v !== 'object' || Array.isArray(v)) throw httpError(400, 'watch must be {ids, props?}');
+      out.watch = { ids: traceIds(v.ids, 'watch.ids') };
+      if (v.props !== undefined) out.watch.props = traceProps(v.props, 'watch.props');
+    } else throw httpError(400, `Unknown trace field "${k}"`);
+  }
+  if (!out.action) out.action = 'list';
+  if ((out.action === 'start' || out.action === 'watch') && !out.tag) throw httpError(400, `trace ${out.action} needs a tag`);
+  if (out.action === 'watch' && !out.ids) throw httpError(400, 'trace watch needs ids');
+  return out;
+}
+
 function validateParams(params, cmd) {
   if (params == null) params = {};
   if (typeof params !== 'object' || Array.isArray(params)) throw httpError(400, 'params must be a JSON object');
   if (cmd === 'screenshot') return validateScreenshot(params, 'params');
   if (cmd === 'fps') return validateFps(params);
+  if (cmd === 'trace') return validateTrace(params);
   if (cmd === 'tap' || cmd === 'scroll') return validateAction(params, cmd);
   if (cmd === 'focus' || cmd === 'type' || cmd === 'blur') return validateTextInput(params, cmd);
   const out = {};

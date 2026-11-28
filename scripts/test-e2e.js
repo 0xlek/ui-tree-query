@@ -12,6 +12,7 @@ const { decodePng, inkShare: ink } = require(path.join(__dirname, '../packages/u
 const inkShare = (png) => ink(decodePng(png));
 const { query, api, NoServer } = require(path.join(__dirname, '../packages/ui-tree-query-cli/src/client'));
 const { createServer } = require(path.join(__dirname, '../packages/ui-tree-query-cli/src/server'));
+const traceCheck = require(path.join(__dirname, '../packages/ui-tree-query-cli/src/trace'));
 
 const PORT = Number(process.env.PORT || 8347);
 // Other apps with the module may be connected too; select by app name and platform together.
@@ -315,6 +316,69 @@ async function main() {
         assert.ok(rec.avgFps <= status.result.refreshRate + 1, `${rec.avgFps} fps on a ${status.result.refreshRate} Hz display`);
         assert.ok(rec.samples.length >= 3);
         assert.ok(rec.expiresAt - rec.stoppedAt === 30 * 60 * 1000);
+      });
+
+      // Trace recorder: a Reanimated spring + timing recorded inside the worklet (trace.style), the
+      // rendered views sampled natively on every frame, interpolate calls captured by the Babel
+      // plugin, an Animated native-driver animation seen only on screen, and the cost per call.
+      await run(platform, 'trace', { action: 'clear' });
+      const started = await run(platform, 'trace', {
+        action: 'start', tag: 'anim', max: 6000, watch: { ids: ['anim-*'], props: ['frame', 'opacity', 'transform', 'backgroundColor'] },
+      });
+      await sleep(300);
+      await run(platform, 'tap', { testID: 'anim-run' });
+      await sleep(3000);
+      await run(platform, 'trace', { action: 'stop', tag: 'anim' });
+      const dump = (await run(platform, 'trace', { action: 'dump', tag: 'anim' })).result;
+      results[platform].trace = dump;
+      await run(platform, 'tap', { testID: 'anim-run' }); // back to rest for the next run
+      await sleep(2500);
+      const expect = (...texts) => {
+        const failed = traceCheck.check(dump, texts).filter((r) => !r.ok);
+        assert.equal(failed.length, 0, failed.map((r) => `${r.text}: ${r.detail}`).join('\n'));
+      };
+      check(`${platform}: trace records the worklet style, the rendered view and frame pacing`, () => {
+        assert.equal(started.result.ok, true, JSON.stringify(started.result));
+        assert.ok(dump.frames.count > 60, `${dump.frames.count} frames`);
+        assert.ok(dump.lost === 0);
+        expect('style:anim-box.translateX: 0 -> 120', 'anim-box.translateX: 0 -> 120', 'curve style:anim-box.translateX spring',
+          'style:anim-box.opacity: 0.4 -> 1 in 300..500ms', 'curve style:anim-box.opacity ease-in-out', 'applied anim-box.translateX', 'lag anim-box.translateX <= 4 frames');
+        const s = traceCheck.findSeries(dump, 'style:anim-box.translateX');
+        assert.equal(s.thread, 'ui', 'worklet styles are recorded on the UI thread');
+        assert.ok(s.segments[0].overshoot > 0.05, `spring overshoot ${s.segments[0].overshoot}`);
+        assert.ok(dump.marks.some((m) => m.name === 'run' && m.thread === 'js'), 'mark from the JS thread');
+        assert.ok(dump.sampler && dump.sampler.ticks > 60, 'the sampler measured itself');
+        console.log(`      sampler ${dump.sampler.avgUs} µs avg, ${dump.sampler.maxUs} µs max per frame, ${dump.sampler.ticks} frames`);
+        assert.ok(dump.sampler.avgUs < 500, `sampler costs ${dump.sampler.avgUs} µs per frame`);
+      });
+      check(`${platform}: trace sees a native-driver animation only on screen`, () => {
+        expect('view:anim-native.translateX: 0 -> 120 in 200..450ms', 'view:anim-native.opacity: 1 -> 0.3');
+        assert.equal(traceCheck.findSeries(dump, 'style:anim-native.translateX'), null);
+      });
+      check(`${platform}: trace captures interpolations with call sites and extrapolation`, () => {
+        const labels = dump.interpolations.map((i) => i.label);
+        assert.ok(labels.length >= 3 && labels.every((l) => /^AnimFixtures\.tsx:\d+:\d+$/.test(l)), labels.join(', '));
+        const rotate = dump.interpolations.find((i) => i.outputRange.length === 2 && i.outputRange[1] === 15);
+        assert.ok(rotate && rotate.extrapolated && rotate.extrapolated.maxBeyondOutput > 0, JSON.stringify(rotate));
+        assert.ok(dump.findings.some((f) => f.kind === 'extrapolated' && f.target === rotate.label));
+        const color = dump.interpolations.find((i) => typeof i.outputRange[0] === 'string');
+        assert.ok(color && color.calls > 10, 'interpolateColor recorded');
+      });
+
+      await run(platform, 'tap', { testID: 'trace-bench' });
+      let bench = null;
+      for (let i = 0; i < 40 && !bench; i++) {
+        await sleep(500);
+        const m = await run(platform, 'measure', { visibleOnly: false, match: { testID: 'bench-result' } });
+        const text = m.result.joined[0] && m.result.joined[0].text;
+        if (text && text.startsWith('{')) bench = JSON.parse(text);
+      }
+      results[platform].bench = bench;
+      check(`${platform}: trace calls are cheap on the JS and UI threads`, () => {
+        assert.ok(bench, 'bench finished');
+        console.log(`      ns/call ${JSON.stringify(bench)}`);
+        assert.ok(bench.jsNotRecording < 1000, `idle call ${bench.jsNotRecording} ns`);
+        assert.ok(bench.jsNumberByHandle < 2000 && bench.uiNumberByHandle < 2000, 'numeric log under 2 µs');
       });
     }
     if (results.ios && results.android) {
