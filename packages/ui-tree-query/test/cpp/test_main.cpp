@@ -517,6 +517,21 @@ TEST(touchmap_disabled_pointer_events_hit_slop_and_sheets) {
   CHECK(find(*nodes, "chevron") && !find(*nodes, "chevron")->get("coveredBy"));
 }
 
+TEST(query_malformed_parent_cycles_and_huge_numbers_terminate) {
+  // Fiber 1 claims fiber 2 as its parent and 2 claims 1: a walk up from 3 must not loop. Tags and
+  // paint orders far outside integer range must not overflow.
+  std::string native = "{\"screen\":{\"w\":400,\"h\":800},\"windows\":[" +
+                       nv(1, 0, 0, 400, 800, R"(,"order":-1.7e308)", nv(10, 0, 0, 100, 40, R"(,"order":1e300)")) + "," +
+                       "{\"tag\":-1.79769e308,\"cls\":\"V\",\"children\":[]}]}";
+  std::string r = react({fiber(-1, 3, nullptr, 0, "null"),
+                         fiber(2, 1, "A", 0, "{}"),
+                         fiber(1, 1, "B", 0, "{}"),
+                         fiber(2, 5, "RCTView", 10, R"({"testID":"t","hitSlop":1e308})", arr4(0, 0, 100, 40))});
+  for (const char *cmd : {"measure", "touchmap", "covered", "styles"}) query(cmd, "{}", native, r);
+  Json l = query("layers", R"({"at":{"x":50,"y":20}})", native, r);
+  CHECK(l.get("stack") != nullptr);
+}
+
 TEST(layers_fully_hidden_element_is_covered) {
   // A badge (31) entirely under an opaque header (20) drawn after it; a label (32) beside it is free.
   std::string native = window(nv(10, 0, 0, 400, 800, R"(,"order":2)", nv(31, 20, 20, 40, 20, R"(,"order":3,"backgroundColor":"#FF0000FF")") + "," +

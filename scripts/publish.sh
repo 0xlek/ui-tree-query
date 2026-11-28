@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Publishes both packages to GitHub Packages. Runs in the CI workflow.
+# Publishes the packages to GitHub Packages. Runs in the CI workflow. uitq-noop goes first: the
+# module depends on the exact noop version published in the same run.
 # Usage: NODE_AUTH_TOKEN=<token with write:packages> scripts/publish.sh <canary|prod> [--dry-run]
 #   canary: <next>-canary.<run>.<sha> under the "canary" dist-tag, where <next> is the package.json
 #           version, or its next patch once that version is already released.
@@ -20,9 +21,13 @@ export NPM_CONFIG_USERCONFIG="$NPMRC"
 
 published() { npm view "$1@$2" version --registry "$REGISTRY" >/dev/null 2>&1; }
 
-for ws in packages/ui-tree-query packages/ui-tree-query-cli; do
+NOOP_VERSION=""
+for ws in packages/uitq-noop packages/ui-tree-query packages/ui-tree-query-cli; do
   NAME="$(node -p "require('./$ws/package.json').name")"
   VERSION="$(node -p "require('./$ws/package.json').version")"
+  if [ "$ws" = packages/ui-tree-query ] && [ -n "$NOOP_VERSION" ]; then
+    node -e "const f='./$ws/package.json',p=require(f);p.dependencies['@0xlek/uitq-noop']='$NOOP_VERSION';require('fs').writeFileSync(f,JSON.stringify(p,null,2)+'\n')"
+  fi
   if [ "$CHANNEL" = canary ]; then
     BASE="$VERSION"
     if published "$NAME" "$VERSION"; then BASE="$(node -p "const [a,b,c]='$VERSION'.split('.').map(Number);[a,b,c+1].join('.')")"; fi
@@ -30,8 +35,13 @@ for ws in packages/ui-tree-query packages/ui-tree-query-cli; do
     npm version "$VERSION" -w "$ws" --no-git-tag-version --allow-same-version >/dev/null
     npm publish -w "$ws" --tag canary "$@"
   else
-    if published "$NAME" "$VERSION"; then echo "$NAME@$VERSION already published, skipping"; continue; fi
+    if published "$NAME" "$VERSION"; then
+      echo "$NAME@$VERSION already published, skipping"
+      if [ "$ws" = packages/uitq-noop ]; then NOOP_VERSION="$VERSION"; fi
+      continue
+    fi
     npm publish -w "$ws" --tag latest "$@"
   fi
+  if [ "$ws" = packages/uitq-noop ]; then NOOP_VERSION="$VERSION"; fi
   echo "published $NAME@$VERSION ($CHANNEL)"
 done

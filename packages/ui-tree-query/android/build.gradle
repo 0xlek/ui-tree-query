@@ -22,6 +22,7 @@ android {
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     externalNativeBuild {
       cmake {
+        targets "uitreequery"
         // c++_shared: JSI types (std::string, std::shared_ptr) cross into react-android's libjsi.so.
         arguments += ["-DANDROID_STL=c++_shared"]
         abiFilters += reactNativeArchitectures()
@@ -33,6 +34,17 @@ android {
       path = file("CMakeLists.txt")
     }
   }
+  buildTypes {
+    // Release builds (and app build types that fall back to release) get the no-op module: no
+    // native library, no client, no walker asset. Only debug builds carry the real module.
+    release {
+      externalNativeBuild {
+        cmake {
+          arguments += ["-DUITQ_NOOP=ON"]
+        }
+      }
+    }
+  }
   buildFeatures {
     prefab true
   }
@@ -42,7 +54,14 @@ android {
   }
   sourceSets {
     main {
+      java.srcDirs = []
+    }
+    debug {
+      java.srcDirs = ["src/main/java"]
       assets.srcDirs += "${projectDir}/../js"
+    }
+    release {
+      java.srcDirs = ["src/noop/java"]
     }
     // Kept outside android/src so the tests are not published with the package.
     androidTest {

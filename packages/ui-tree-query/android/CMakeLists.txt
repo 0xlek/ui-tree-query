@@ -4,6 +4,13 @@ project(uitreequery CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+# Release builds carry the no-op module (src/noop), which loads no native code: build nothing but
+# an empty target, so the release APK has no libuitreequery.so.
+if(UITQ_NOOP)
+  add_custom_target(uitreequery)
+  return()
+endif()
+
 # JSI from react-android's prefab, for the trace recorder's `global.__uitqTrace` binding.
 find_package(ReactAndroid REQUIRED CONFIG)
 

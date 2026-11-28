@@ -46,7 +46,7 @@ void visit(const Json &n, long parent, double parentAlpha, Model &m, int &counte
   if (auto t = n.get("touch"); t && t->t == Json::T::Bool) p.touch = t->b;
   p.z = numOr(n.get("z"), 0);
   if (auto c = n.get("cls"); c && c->isStr()) p.cls = c->s;
-  if (auto tag = n.get("tag"); tag && tag->isNum()) p.tag = (long long)tag->n;
+  if (auto tag = n.get("tag"); tag && tag->isNum() && tag->n >= 0 && tag->n < 9e15) p.tag = (long long)tag->n;
   size_t index = m.nodes.size();
   m.nodes.push_back(p);
   if (m.nodes[index].tag >= 0) m.byTag.emplace(m.nodes[index].tag, index);
@@ -55,7 +55,8 @@ void visit(const Json &n, long parent, double parentAlpha, Model &m, int &counte
   }
   m.nodes[index].post = counter++;
   // Snapshots without paint order (older builds, tests): pre-order is the paint order.
-  m.nodes[index].order = (int)numOr(n.get("order"), m.nodes[index].pre);
+  double order = numOr(n.get("order"), m.nodes[index].pre);
+  m.nodes[index].order = order >= -2e9 && order <= 2e9 ? (int)order : m.nodes[index].pre;
 }
 
 } // namespace

@@ -22,7 +22,9 @@
   "author": "0xlek <s.gamidinov@gmail.com> (https://github.com/0xlek)",
   "license": "MIT",
   "homepage": "https://github.com/0xlek/ui-tree-query#readme",
-  "dependencies": {},
+  "dependencies": {
+    "@0xlek/uitq-noop": "0.1.0"
+  },
   "peerDependencies": {
     "expo": "*",
     "react": "*",

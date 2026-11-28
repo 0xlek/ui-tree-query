@@ -4,7 +4,7 @@ UI tree query native module
 
 ## Install (GitHub Packages)
 
-Both packages are published to the private GitHub npm registry. Point the `@0xlek` scope at it and authenticate with a token that has `read:packages`:
+The packages are published to the private GitHub npm registry. Point the `@0xlek` scope at it and authenticate with a token that has `read:packages`:
 
 ```sh
 echo "@0xlek:registry=https://npm.pkg.github.com" >> .npmrc
@@ -20,6 +20,19 @@ npx expo install @0xlek/ui-tree-query          # or @0xlek/ui-tree-query@canary
 ```json
 { "expo": { "plugins": [["@0xlek/ui-tree-query", { "url": "ws://192.168.1.10:8347", "label": "my-app" }]] } }
 ```
+
+Production builds carry almost nothing of it, with no change to app code:
+
+- iOS: the pod is linked into the Debug configuration only.
+- Android: release builds (and app build types that fall back to release) get an empty module class instead: no native library, no client, no walker scripts.
+- JS: add the Babel plugin. In production bundles it points every import of `@0xlek/ui-tree-query` at `@0xlek/uitq-noop` (installed with it), which has the same API and does nothing, so `trace.*` calls can stay in the code.
+
+  ```js
+  // babel.config.js
+  plugins: ['@0xlek/ui-tree-query/babel']
+  ```
+
+  Production means Metro bundles with dev off (release builds, `expo export`); `['@0xlek/ui-tree-query/babel', { enabled: true }]` forces the real module.
 
 CLI and server:
 
@@ -47,11 +60,7 @@ const style = useAnimatedStyle(() =>
 ```
 
 - `watch` samples the listed views on every frame from what is on screen (iOS presentation layer, Android view transform): frame, opacity, transform, and on request `backgroundColor` and `radius`. It sees every kind of animation: Reanimated, the Animated native driver, LayoutAnimation and Core Animation (whose animations are reported with key path, timing and spring parameters). It stores a sample only when a value changes.
-- To record every Reanimated `interpolate` / `interpolateColor` call with its call site, add the Babel plugin (dev builds only):
-
-  ```js
-  plugins: ['@0xlek/ui-tree-query/babel']
-  ```
+- The Babel plugin (see Install) also records every Reanimated `interpolate` / `interpolateColor` call with its call site in development.
 
 ```sh
 uitq trace dump open-sheet       # animations: curve, overshoot, velocity, fps and dropped frames;
@@ -81,7 +90,7 @@ Publishing runs in GitHub Actions (`.github/workflows/ci.yml`) after the tests p
 - Prod: pushing a `v*` tag publishes the package.json version under `latest`.
 
 ```sh
-npm run release -- patch     # prod: bump both packages, commit, tag, push
+npm run release -- patch     # prod: bump the packages, commit, tag, push
 npm run release -- --current # prod: tag and push the current version
 gh workflow run CI --ref <branch>  # canary from any branch
 ```

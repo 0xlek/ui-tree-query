@@ -1,0 +1,35 @@
+{
+  "name": "@0xlek/uitq-noop",
+  "version": "0.1.0",
+  "description": "No-op stand-in for @0xlek/ui-tree-query in production bundles: the same API, doing nothing",
+  "main": "js/index.js",
+  "types": "js/index.d.ts",
+  "keywords": [
+    "react-native",
+    "expo",
+    "ui-tree-query"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/0xlek/ui-tree-query.git",
+    "directory": "packages/uitq-noop"
+  },
+  "bugs": {
+    "url": "https://github.com/0xlek/ui-tree-query/issues"
+  },
+  "author": "0xlek <s.gamidinov@gmail.com> (https://github.com/0xlek)",
+  "license": "MIT",
+  "homepage": "https://github.com/0xlek/ui-tree-query#readme",
+  "peerDependencies": {
+    "react-native-reanimated": "*"
+  },
+  "peerDependenciesMeta": {
+    "react-native-reanimated": {
+      "optional": true
+    }
+  },
+  "files": [
+    "js",
+    "LICENSE"
+  ]
+}

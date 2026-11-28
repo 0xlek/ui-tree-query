@@ -2,8 +2,14 @@
 
 // Babel plugin: in development, rewrites calls to Reanimated's `interpolate` and `interpolateColor`
 // in app code to traced copies that record input, output, ranges and extrapolation into running
-// trace recordings, labelled with the call site (file:line:column). Production builds and files in
-// node_modules are left untouched. Add it before the presets' plugins run:
+// trace recordings, labelled with the call site (file:line:column); files in node_modules are left
+// untouched.
+//
+// In production bundles it points every import of @0xlek/ui-tree-query (in app code and in
+// dependencies) at @0xlek/uitq-noop, which has the same API and does nothing, so tracing calls can
+// stay in the code. Production means Metro's caller says isDev: false (expo export, release
+// builds); without a caller, NODE_ENV or BABEL_ENV "production". `enabled: true|false` overrides.
+// Add it before the presets' plugins run:
 //
 //   plugins: ['@0xlek/ui-tree-query/babel']
 
@@ -12,11 +18,43 @@ const path = require('path');
 const TRACED = { interpolate: '__uitqInterpolate', interpolateColor: '__uitqInterpolateColor' };
 const SOURCE = 'react-native-reanimated';
 const TARGET = '@0xlek/ui-tree-query/js/reanimated';
+const PACKAGE = '@0xlek/ui-tree-query';
+
+// Module specifiers of the real package that app code can import, and their no-op stand-ins.
+function noopFor(spec) {
+  if (spec !== PACKAGE && !spec.startsWith(PACKAGE + '/')) return null;
+  const sub = spec.slice(PACKAGE.length).replace(/\.js$/, '');
+  const file = sub === '' || sub === '/js' || sub === '/js/index' ? 'index.js' : sub === '/js/reanimated' ? 'reanimated.js' : null;
+  if (!file) return null;
+  return require.resolve(`@0xlek/uitq-noop/js/${file}`, { paths: [__dirname] });
+}
 
 module.exports = function uitqTraceBabel(api, options = {}) {
   const t = api.types;
   const env = typeof api.env === 'function' ? api.env() : process.env.NODE_ENV;
-  const enabled = options.enabled !== undefined ? !!options.enabled : env !== 'production' && process.env.NODE_ENV !== 'production';
+  const callerDev = typeof api.caller === 'function' ? api.caller((c) => (c && typeof c.isDev === 'boolean' ? c.isDev : undefined)) : undefined;
+  const production = callerDev !== undefined ? !callerDev : env === 'production' || process.env.NODE_ENV === 'production';
+  const enabled = options.enabled !== undefined ? !!options.enabled : !production;
+  if (!enabled) {
+    const swap = (source) => {
+      if (!source || !t.isStringLiteral(source.node)) return;
+      const to = noopFor(source.node.value);
+      if (to) source.replaceWith(t.stringLiteral(to));
+    };
+    return {
+      name: 'uitq-noop',
+      visitor: {
+        ImportDeclaration: (p) => swap(p.get('source')),
+        ExportNamedDeclaration: (p) => p.node.source && swap(p.get('source')),
+        ExportAllDeclaration: (p) => swap(p.get('source')),
+        CallExpression(p) {
+          const callee = p.node.callee;
+          const isRequire = t.isIdentifier(callee, { name: 'require' }) && !p.scope.hasBinding('require');
+          if ((isRequire || t.isImport(callee)) && p.node.arguments.length >= 1) swap(p.get('arguments.0'));
+        },
+      },
+    };
+  }
   return {
     name: 'uitq-trace',
     visitor: {

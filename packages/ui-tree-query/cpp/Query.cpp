@@ -559,9 +559,12 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
     if (auto s = str(props.get("nativeID"))) node.set("nativeID", Json::string(*s));
     // The Pressability state of the component that renders this host (Pressable, Touchable*):
     // RESPONDER_ACTIVE_PRESS_IN while it holds a touch, NOT_RESPONDER otherwise.
-    for (auto pj = asInt(f.get("parent")); pj && *pj >= 0 && *pj < (long long)i; pj = asInt(fibers[(size_t)*pj].get("parent"))) {
-      if (kindOf((size_t)*pj) == kHost) break;
-      if (auto ps = str(fibers[(size_t)*pj].get("pressState"))) {
+    // Parents always come before their children; a chain that does not strictly decrease is
+    // malformed and would loop.
+    for (long long cur = (long long)i, pj = asInt(f.get("parent")).value_or(-1); pj >= 0 && pj < cur;
+         cur = pj, pj = asInt(fibers[(size_t)pj].get("parent")).value_or(-1)) {
+      if (kindOf((size_t)pj) == kHost) break;
+      if (auto ps = str(fibers[(size_t)pj].get("pressState"))) {
         node.set("pressState", Json::string(*ps));
         break;
       }
@@ -697,9 +700,10 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
     const Json *hs = at(reactNodes[i], "props", "hitSlop");
     if (!hs) continue;
     double top = 0, left = 0, bottom = 0, right = 0;
-    if (hs->isNum()) top = left = bottom = right = hs->n;
+    auto clampSlop = [](double v) { return std::isfinite(v) ? std::clamp(v, 0.0, 200.0) : 0.0; };
+    if (hs->isNum()) top = left = bottom = right = clampSlop(hs->n);
     else if (hs->isObj()) {
-      auto side = [&](const char *k) { auto v = hs->get(k); return v && v->isNum() ? v->n : 0.0; };
+      auto side = [&](const char *k) { auto v = hs->get(k); return v && v->isNum() ? clampSlop(v->n) : 0.0; };
       top = side("top"), left = side("left"), bottom = side("bottom"), right = side("right");
     }
     if (top == 0 && left == 0 && bottom == 0 && right == 0) continue;
