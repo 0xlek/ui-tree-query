@@ -155,7 +155,9 @@ test('fuzz: arbitrary arguments exit cleanly', async () => {
   await fc.assert(
     fc.asyncProperty(fc.array(arg, { maxLength: 6 }), async (args) => {
       if (args.includes('serve')) return;
-      const withPort = args.includes('--port') ? args : [...args, '--port', String(port), '--wait', '0'];
+      // Our port and wait come first: after a generated "--" they would be positional arguments and the
+      // command would wait 15 s for an app on the default port.
+      const withPort = ['--port', String(port), '--wait', '0', ...args];
       const r = await uitq(withPort, { timeout: 10000 });
       assert.ok(r.code === 0 || r.code === 1, `exit ${r.code} for ${JSON.stringify(withPort)}`);
       assert.ok(!/\n\s+at /.test(r.stderr), `stack trace for ${JSON.stringify(withPort)}: ${r.stderr}`);
