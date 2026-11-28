@@ -164,19 +164,23 @@ enum Styles {
       guard a > 0 else { return (0, 0, 0, 0) }
       return (min(255, Int(px[i]) * 255 / a), min(255, Int(px[i + 1]) * 255 / a), min(255, Int(px[i + 2]) * 255 / a), a)
     }
-    func run(_ x0: Int, _ y0: Int, _ dx: Int, _ dy: Int, _ steps: Int) -> (CGFloat, String)? {
+    // Width of the opaque run from the edge inward, and its most opaque pixel as the color: dash ends
+    // and curved corners are anti-aliased, the dash body is not.
+    func run(_ x0: Int, _ y0: Int, _ dx: Int, _ dy: Int, _ steps: Int) -> (width: CGFloat, color: String, alpha: Int)? {
       let first = pixel(x0, y0)
       guard first.3 > 8 else { return nil }
       var n = 0
       var x = x0, y = y0
+      var best = first
       while n < steps {
         let p = pixel(x, y)
         if p.3 < first.3 / 2 || abs(p.0 - first.0) > 12 || abs(p.1 - first.1) > 12 || abs(p.2 - first.2) > 12 { break }
+        if p.3 > best.3 { best = p }
         n += 1
         x += dx
         y += dy
       }
-      return (r2(CGFloat(n) / scale), String(format: "#%02X%02X%02X%02X", first.0, first.1, first.2, first.3))
+      return (r2(CGFloat(n) / scale), String(format: "#%02X%02X%02X%02X", best.0, best.1, best.2, best.3), best.3)
     }
     var widths: [String: CGFloat] = [:]
     var colors: [String: String] = [:]
@@ -191,9 +195,9 @@ enum Styles {
       ("left", ys.map { (0, $0, 1, 0, w / 2) }), ("right", ys.map { (w - 1, $0, -1, 0, w / 2) }),
     ]
     for (name, samples) in edges {
-      let best = samples.compactMap { run($0.0, $0.1, $0.2, $0.3, $0.4) }.max(by: { $0.0 < $1.0 })
-      widths[name] = best?.0 ?? 0
-      if let c = best?.1 { colors[name] = c }
+      let best = samples.compactMap { run($0.0, $0.1, $0.2, $0.3, $0.4) }.max(by: { ($0.width, $0.alpha) < ($1.width, $1.alpha) })
+      widths[name] = best?.width ?? 0
+      if let c = best?.color { colors[name] = c }
     }
     return widths.values.contains(where: { $0 > 0 }) ? (widths, colors) : nil
   }
