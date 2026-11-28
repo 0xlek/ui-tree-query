@@ -12,9 +12,21 @@ cd "$(dirname "$0")/.."
 npm test
 
 if [ "$1" != "--current" ]; then
-  for ws in packages/uitq-noop packages/ui-tree-query packages/ui-tree-query-cli; do npm version "$1" -w "$ws" --no-git-tag-version >/dev/null; done
-  # The module depends on the noop package of the same version.
-  node -e "const f='./packages/ui-tree-query/package.json',p=require(f);p.dependencies['@0xlek/uitq-noop']=require('./packages/uitq-noop/package.json').version;require('fs').writeFileSync(f,JSON.stringify(p,null,2)+'\n')"
+  # Versions are written straight into package.json, all at once: the module pins the noop package
+  # at the same version, and `npm version` would re-resolve the workspace in between.
+  node -e "
+    const fs = require('fs'), bump = '$1';
+    const cur = require('./packages/ui-tree-query/package.json').version.split('-')[0].split('.').map(Number);
+    const next = bump === 'major' ? [cur[0] + 1, 0, 0] : bump === 'minor' ? [cur[0], cur[1] + 1, 0] : bump === 'patch' ? [cur[0], cur[1], cur[2] + 1] : null;
+    const v = next ? next.join('.') : bump;
+    if (!/^\d+\.\d+\.\d+$/.test(v)) { console.error('version must be major, minor, patch or x.y.z'); process.exit(1); }
+    for (const ws of ['uitq-noop', 'ui-tree-query', 'ui-tree-query-cli']) {
+      const f = './packages/' + ws + '/package.json', p = require(f);
+      p.version = v;
+      if (p.dependencies && p.dependencies['@0xlek/uitq-noop']) p.dependencies['@0xlek/uitq-noop'] = v;
+      fs.writeFileSync(f, JSON.stringify(p, null, 2) + '\n');
+    }"
+  npm install --package-lock-only --ignore-scripts >/dev/null
   npm install --package-lock-only --silent
 fi
 VERSION="$(node -p "require('./packages/ui-tree-query/package.json').version")"

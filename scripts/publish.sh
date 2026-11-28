@@ -20,6 +20,9 @@ printf '@0xlek:registry=%s\n//npm.pkg.github.com/:_authToken=%s\n' "$REGISTRY" "
 export NPM_CONFIG_USERCONFIG="$NPMRC"
 
 published() { npm view "$1@$2" version --registry "$REGISTRY" >/dev/null 2>&1; }
+# Writes the version straight into package.json. `npm version` would re-resolve the workspace and
+# look up the module's pinned noop dependency in the registry before it is published.
+setver() { node -e "const f='./$1/package.json',p=require(f);p.version='$2';require('fs').writeFileSync(f,JSON.stringify(p,null,2)+'\n')"; }
 
 NOOP_VERSION=""
 for ws in packages/uitq-noop packages/ui-tree-query packages/ui-tree-query-cli; do
@@ -32,7 +35,7 @@ for ws in packages/uitq-noop packages/ui-tree-query packages/ui-tree-query-cli; 
     BASE="$VERSION"
     if published "$NAME" "$VERSION"; then BASE="$(node -p "const [a,b,c]='$VERSION'.split('.').map(Number);[a,b,c+1].join('.')")"; fi
     VERSION="$BASE-canary.${GITHUB_RUN_NUMBER:-0}.$(git rev-parse --short=7 HEAD)"
-    npm version "$VERSION" -w "$ws" --no-git-tag-version --allow-same-version >/dev/null
+    setver "$ws" "$VERSION"
     npm publish -w "$ws" --tag canary "$@"
   else
     if published "$NAME" "$VERSION"; then
