@@ -364,6 +364,8 @@ TEST(query_fit_verdicts) {
   };
   CHECK_EQ(verdict("cut-native"), "truncated");
   CHECK_EQ(str(at(firstIssue("cut-native"), {"ellipsisSource"})), "native-layout");
+  CHECK_EQ(num(at(firstIssue("cut-native"), {"needsWidth"})), 400);  // one rendered line: the width it needs
+  CHECK_EQ(num(at(firstIssue("cut-native"), {"hasWidth"})), 120);
   CHECK(at(firstIssue("cut-native"), {"ellipsized"})->b);
   CHECK_EQ(str(at(firstIssue("cut-lines"), {"ellipsisSource"})), "rn-rule");
   CHECK(at(firstIssue("cut-lines"), {"ellipsized"})->b);
@@ -429,6 +431,13 @@ TEST(query_scroll_svg_and_nested_text_are_not_false_positives) {
 
   Json sq = query("squeezed", R"({"visibleOnly":false})", native, r);
   CHECK(find(*sq.get("nodes"), "too-wide") && !find(*sq.get("nodes"), "para"));
+
+  // measure exposes scroll position; an iOS-style wrapper (no scroll flag) takes it from its scroll child.
+  std::string wrapped = window(nv(100, 0, 0, 400, 300, "", nv(0, 0, 0, 400, 300, ",\"scroll\":true,\"contentSize\":{\"w\":400,\"h\":900},\"contentOffset\":{\"x\":0,\"y\":250}")));
+  Json m = query("measure", R"({"visibleOnly":false})", wrapped, react({fiber(-1, 3, nullptr, 0, "null"), fiber(0, 5, "RCTScrollView", 100, R"({"testID":"w"})", arr4(0, 0, 400, 300))}));
+  CHECK_EQ(num(at(find(*m.get("joined"), "w"), {"native", "contentOffset", "y"})), 250);
+  CHECK_EQ(num(at(find(*m.get("joined"), "w"), {"native", "contentSize", "h"})), 900);
+  CHECK(at(find(*m.get("joined"), "w"), {"native", "scroll"})->b);
   Json sqw = query("squeezed", R"({"visibleOnly":false,"wraps":true})", native, r);
   CHECK(find(*sqw.get("nodes"), "para"));
 }

@@ -19,6 +19,17 @@ function parseReference(data) {
   return out;
 }
 
+/** Optional {screen:{w,h}} in the reference file: the design's screen size, used by anchor "any". */
+function referenceScreen(data) {
+  const s = data && typeof data === 'object' ? data.screen : null;
+  return s && fin(s.w) && s.w > 0 && fin(s.h) && s.h > 0 ? { w: s.w, h: s.h } : null;
+}
+
+/** Glob with * only, case-sensitive, like the testID filter. */
+function glob(pattern) {
+  return new RegExp(`^${pattern.split('*').map((p) => p.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('.*')}$`);
+}
+
 /** The first frame per testID from a measure result: native screen frame, else React's on-screen box. */
 function appFrames(measureResult) {
   const frames = new Map();
@@ -35,7 +46,12 @@ function appFrames(measureResult) {
  * Rows of {id, ref, app, delta, status: ok|off|missing}. `align` shifts the reference so that element's
  * origin matches the app (absorbs safe-area and header offsets); `check` limits the compared fields.
  */
-function compare(reference, frames, { tolerance = 1, align, check = 'xywh' } = {}) {
+function compare(reference, frames, { tolerance = 1, align, check = 'xywh', ignore = [], anchor = 'left', refScreen, appScreen } = {}) {
+  const skip = ignore.map(glob);
+  // anchor "any": x also passes when the element keeps its distance from the right edge or its centre
+  // offset, so a wider device does not flag right-aligned and centred elements.
+  const anyAnchor = anchor === 'any' && refScreen && appScreen;
+  if (anchor === 'any' && !anyAnchor) throw new Error('--anchor any needs the screen size of the reference ({"screen":{"w":390,"h":844}} or --ref-width) and of the app');
   let dx = 0;
   let dy = 0;
   if (align) {
@@ -46,7 +62,12 @@ function compare(reference, frames, { tolerance = 1, align, check = 'xywh' } = {
     dy = a.rect.y - r.y;
   }
   const rows = [];
+  let ignored = 0;
   for (const [id, r0] of reference) {
+    if (skip.some((re) => re.test(id))) {
+      ignored++;
+      continue;
+    }
     const ref = { x: r0.x + dx, y: r0.y + dy, w: r0.w, h: r0.h };
     const a = frames.get(id);
     if (!a) {
@@ -57,11 +78,17 @@ function compare(reference, frames, { tolerance = 1, align, check = 'xywh' } = {
     let off = false;
     for (const k of ['x', 'y', 'w', 'h']) {
       delta[k] = Math.round((a.rect[k] - ref[k]) * 10) / 10;
-      if (check.includes(k) && Math.abs(a.rect[k] - ref[k]) > tolerance) off = true;
+      let bad = Math.abs(a.rect[k] - ref[k]) > tolerance;
+      if (bad && k === 'x' && anyAnchor) {
+        const right = (appScreen.w - a.rect.x - a.rect.w) - (refScreen.w - ref.x - ref.w);
+        const centre = (a.rect.x + a.rect.w / 2 - appScreen.w / 2) - (ref.x + ref.w / 2 - refScreen.w / 2);
+        bad = Math.abs(right) > tolerance && Math.abs(centre) > tolerance;
+      }
+      if (check.includes(k) && bad) off = true;
     }
     rows.push({ id, ref, app: a.rect, appStatus: a.status, delta, status: off ? 'off' : 'ok' });
   }
-  return { rows, offset: { x: dx, y: dy }, tolerance, check };
+  return { rows, offset: { x: dx, y: dy }, tolerance, check, anchor, ignored };
 }
 
-module.exports = { parseReference, appFrames, compare };
+module.exports = { parseReference, referenceScreen, appFrames, compare, glob };

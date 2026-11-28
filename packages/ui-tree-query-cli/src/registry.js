@@ -156,7 +156,8 @@ class Registry {
       const r = matches[0];
       throw httpError(409, `${r.id} (${r.appName || r.bundleId}) is disconnected, last seen ${r.lastSeenAt}`);
     }
-    throw httpError(404, `No device matches "${s}". Run: uitq devices`);
+    const hint = /\s/.test(s) ? ` It contains spaces: was "${s}" meant to be several options? (zsh does not split "$VAR" into words.)` : '';
+    throw httpError(404, `No device matches all of: ${terms.map((t) => `"${t}"`).join(', ')}.${hint} Run: uitq devices`);
   }
 
   forget(id) {

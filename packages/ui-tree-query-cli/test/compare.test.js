@@ -3,7 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fc = require('fast-check');
-const { parseReference, appFrames, compare } = require('../src/compare');
+const { parseReference, referenceScreen, appFrames, compare, glob } = require('../src/compare');
 const { FUZZ } = require('./helpers');
 
 const measured = {
@@ -54,4 +54,23 @@ test('fuzz: compare accepts any measure result', () => {
     }),
     { numRuns: FUZZ ? 5000 : 300 },
   );
+});
+
+test('ignore globs and anchor "any" for wider screens', () => {
+  const ref = parseReference({ screen: { w: 390, h: 844 }, ids: { 'home-screen': [0, 0, 390, 844], badge: [351, 65, 8, 8], title: [52, 62, 286, 22], left: [20, 10, 50, 10] } });
+  const wide = appFrames({ joined: [
+    { testID: 'home-screen', native: { screenFrame: { x: 0, y: 0, w: 426.7, h: 952 } } },
+    { testID: 'badge', native: { screenFrame: { x: 387.7, y: 65, w: 8, h: 8 } } },
+    { testID: 'title', native: { screenFrame: { x: 70.35, y: 62, w: 286, h: 22 } } },
+    { testID: 'left', native: { screenFrame: { x: 25, y: 10, w: 50, h: 10 } } },
+  ] });
+  const opts = { refScreen: referenceScreen({ screen: { w: 390, h: 844 } }), appScreen: { w: 426.7, h: 952 }, check: 'x' };
+  const left = compare(ref, wide, { ...opts, ignore: ['*-screen'] });
+  assert.equal(left.ignored, 1);
+  assert.deepEqual(left.rows.filter((r) => r.status === 'off').map((r) => r.id), ['badge', 'title', 'left']);
+  const any = compare(ref, wide, { ...opts, ignore: ['*-screen'], anchor: 'any' });
+  assert.deepEqual(any.rows.filter((r) => r.status === 'off').map((r) => r.id), ['left'], 'right-anchored and centred pass; a real shift does not');
+  assert.throws(() => compare(ref, wide, { anchor: 'any' }), /screen size/);
+  assert.equal(referenceScreen({ screen: { w: -1, h: 2 } }), null);
+  assert.ok(glob('txn-*').test('txn-10') && !glob('txn-*').test('xtxn-1') && glob('a.b').test('a.b') && !glob('a.b').test('axb'));
 });

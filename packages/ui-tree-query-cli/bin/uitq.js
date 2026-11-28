@@ -8,7 +8,7 @@ const { spawn } = require('child_process');
 const { createServer } = require('../src/server');
 const { query, api } = require('../src/client');
 const format = require('../src/format');
-const { parseReference, appFrames, compare } = require('../src/compare');
+const { parseReference, referenceScreen, appFrames, compare } = require('../src/compare');
 const { version } = require('../package.json');
 
 const QUERY_COMMANDS = ['ping', 'tree', 'measure', 'fits', 'squeezed', 'testids'];
@@ -34,8 +34,10 @@ Commands
               (calls the onPress of the element or its nearest pressable ancestor)
   scroll      Scroll a ScrollView: uitq scroll <testID> [--to end|start] [--x n] [--y n] [--animated]
   compare     Compare frames with reference rectangles: uitq compare ref.json [--tolerance 1]
-              [--align <testID>] [--check xywh] [--verbose]; exits 1 when anything is off or missing.
-              ref.json maps testID to [x, y, w, h] (e.g. from getBoundingClientRect in an HTML design)
+              [--align <testID>] [--check xywh] [--ignore 'glob,glob'] [--anchor left|any] [--verbose];
+              exits 1 when anything is off or missing. ref.json maps testID to [x, y, w, h] (e.g. from
+              getBoundingClientRect in an HTML design), optionally with "screen": {"w": 390, "h": 844}.
+              --anchor any accepts x when the left edge, right edge or centre keeps its distance.
   screenshot  Save what is on screen: uitq screenshot -o screen.jpg [--scale 2] [--quality 0.8] [--png]
   fps         FPS from hardware vsync timestamps:
                 uitq fps show | hide         on-screen counter (numbers only)
@@ -65,7 +67,8 @@ Options
       --scale <n>      screenshot: pixels per pt/dp, 0.1 to 4 (default 1; the device scale gives full resolution)
       --quality <n>    screenshot: JPEG quality, 0.1 to 1 (default 0.7)
       --png            screenshot: save a PNG instead of a JPEG
-      --settle <ms>    tap, scroll: wait this long for the app to re-render before returning (default 300)
+      --settle <ms>    tap, scroll: wait this long for the app to re-render before returning (default 300);
+                       screenshot: wait this long before capturing (default 0)
   -h, --help           Show this help
   -v, --version        Show the version
 
@@ -109,6 +112,9 @@ async function main() {
       align: { type: 'string' },
       check: { type: 'string', default: 'xywh' },
       verbose: { type: 'boolean', default: false },
+      ignore: { type: 'string', multiple: true },
+      anchor: { type: 'string', default: 'left' },
+      'ref-width': { type: 'string' },
       help: { type: 'boolean', short: 'h', default: false },
       version: { type: 'boolean', short: 'v', default: false },
     },
@@ -147,6 +153,10 @@ async function main() {
       params[k] = Number(o[k]);
     }
     if (o.png) params.format = 'png';
+    // --settle defaults to 300 for tap/scroll; for screenshot only an explicit value waits.
+    if (process.argv.some((a) => a === '--settle' || a.startsWith('--settle='))) {
+      await new Promise((r) => setTimeout(r, Math.min(wholeNumber(o.settle, '--settle'), 10000)));
+    }
     const res = await query({ port, device, cmd, params, waitMs: Number(o.wait) * 1000 });
     if (o.json) return console.log(JSON.stringify(res, null, 2));
     const shot = res && res.result && res.result.screenshot;
@@ -198,7 +208,23 @@ async function main() {
     if (res.ok === false) throw new Error(res.error || 'The app returned an error');
     if (!res.result || res.result.ok !== true) throw new Error((res.result && res.result.error) || `${cmd} failed`);
     if (settle) await new Promise((r) => setTimeout(r, Math.min(settle, 10000)));
-    return console.log(format.action(res));
+    let position;
+    if (cmd === 'scroll') {
+      // Read back where the ScrollView really is: requests past the content are clamped by the platform.
+      const m = await query({ port, device: res.device, cmd: 'measure', params: { visibleOnly: false, match: { testID } }, waitMs: Number(o.wait) * 1000 });
+      const j = m.result && Array.isArray(m.result.joined) ? m.result.joined.find((e) => e.native && e.native.scroll) : null;
+      if (j) {
+        const n = j.native;
+        const f = n.frame || {};
+        const size = n.contentSize || {};
+        position = {
+          offset: n.contentOffset || { x: 0, y: 0 },
+          max: { x: Math.max(0, (size.w || 0) - (f.w || 0)), y: Math.max(0, (size.h || 0) - (f.h || 0)) },
+          requested: params.to ? undefined : { x: params.x, y: params.y },
+        };
+      }
+    }
+    return console.log(format.action(res, position));
   }
 
   if (cmd === 'compare') {
@@ -214,7 +240,16 @@ async function main() {
     if (!/^[xywh]+$/.test(o.check)) throw new Error('--check takes any of the letters x, y, w, h');
     const res = await query({ port, device, cmd: 'measure', params: { visibleOnly: false }, waitMs: Number(o.wait) * 1000 });
     if (res.ok === false) throw new Error(res.error || 'The app returned an error');
-    const report = compare(reference, appFrames(res.result), { tolerance: Number(o.tolerance), align: o.align, check: o.check });
+    if (o.anchor !== 'left' && o.anchor !== 'any') throw new Error('--anchor must be "left" or "any"');
+    let refScreen = referenceScreen(data);
+    if (o['ref-width'] !== undefined) {
+      if (!/^\d*\.?\d+$/.test(o['ref-width'])) throw new Error('--ref-width must be a number');
+      refScreen = { w: Number(o['ref-width']), h: refScreen ? refScreen.h : 0 };
+    }
+    const ignore = (o.ignore || []).flatMap((s) => s.split(',')).map((s) => s.trim()).filter(Boolean);
+    const report = compare(reference, appFrames(res.result), {
+      tolerance: Number(o.tolerance), align: o.align, check: o.check, ignore, anchor: o.anchor, refScreen, appScreen: res.result && res.result.screen,
+    });
     if (o.json) console.log(JSON.stringify({ device: res.device, ...report }, null, 2));
     else console.log(format.compare(res, report, { all: o.verbose }));
     if (report.rows.some((r) => r.status !== 'ok')) process.exitCode = 1;

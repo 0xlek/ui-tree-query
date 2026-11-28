@@ -153,6 +153,22 @@ async function main() {
       await run(platform, 'scroll', { testID: 'chips', to: 'start' });
       await sleep(400);
       const x2 = await chipX();
+      await run(platform, 'scroll', { testID: 'chips', to: 'end' });
+      await sleep(400);
+      const chipsEnd = (await run(platform, 'measure', { visibleOnly: false, match: { testID: 'chips' } })).result.joined.find((j) => j.native && j.native.scroll);
+      await run(platform, 'scroll', { testID: 'chips', to: 'start' });
+      await sleep(400);
+      check(`${platform}: measure reports a scroll view's offset and content size`, () => {
+        const n = chipsEnd.native;
+        const max = n.contentSize.w - n.frame.w;
+        assert.ok(max > 100, `content ${n.contentSize.w} in ${n.frame.w}`);
+        assert.ok(n.contentOffset && Math.abs(n.contentOffset.x - max) < 1, `offset ${JSON.stringify(n.contentOffset)}, max ${max}`);
+      });
+      check(`${platform}: a cut single line reports the width it needs`, () => {
+        const issue = byId.squeezed.issues.find((i) => i.kind === 'truncated');
+        assert.ok(issue.needsWidth > issue.hasWidth, JSON.stringify(issue));
+        assert.equal(byId['truncated-2'].issues.find((i) => i.kind === 'truncated').needsWidth, null);
+      });
       check(`${platform}: scroll moves a horizontal ScrollView to its end and back`, () => {
         assert.equal(scrolled.result.ok, true, JSON.stringify(scrolled.result));
         assert.ok(x1 < x0 - 100, `chip-7 x ${x0} -> ${x1}`);

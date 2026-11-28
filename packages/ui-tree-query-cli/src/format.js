@@ -21,10 +21,12 @@ const VERDICT_COLOR = {
 const visibleLen = (s) => String(s).replace(/\x1b\[[0-9;]*m/g, '').length;
 const pad = (s, n) => String(s) + ' '.repeat(Math.max(0, n - visibleLen(s)));
 
+const r1 = (v) => Math.round(v * 10) / 10;
+
 function rect(r) {
   const o = obj(r);
   const [x, y, w, h] = [num(o.x), num(o.y), num(o.w), num(o.h)];
-  return x === null || y === null || w === null || h === null ? '-' : `${x},${y} ${w}×${h}`;
+  return x === null || y === null || w === null || h === null ? '-' : `${r1(x)},${r1(y)} ${r1(w)}×${r1(h)}`;
 }
 
 function size(r) {
@@ -51,7 +53,10 @@ function label(e) {
 function issueText(i) {
   const o = obj(i);
   switch (o.kind) {
-    case 'truncated': return `needs h ${str(o.needsHeight) || '?'}, has ${str(o.hasHeight) || '?'}, ellipsis ${o.ellipsized === true ? clean(o.ellipsizeMode) || 'yes' : 'none'}`;
+    case 'truncated': {
+      const need = num(o.needsWidth) !== null ? `needs w ${str(o.needsWidth)}, has ${str(o.hasWidth) || '?'}` : `needs h ${str(o.needsHeight) || '?'}, has ${str(o.hasHeight) || '?'}`;
+      return `${need}, ellipsis ${o.ellipsized === true ? clean(o.ellipsizeMode) || 'yes' : 'none'}`;
+    }
     case 'squeezed': return `${clean(o.axis) || '?'} ${str(o.declared) || '?'} → ${str(o.assigned) || '?'}`;
     case 'overflowing': case 'clipping-content': return Object.entries(obj(o.by)).filter(([, v]) => num(v) > 0).map(([k, v]) => `${clean(k)} +${v}`).join(' ') || clean(o.kind);
     case 'exceeds-screen': return `at ${rect(o.screenFrame)}`;
@@ -238,11 +243,20 @@ function ping(res) {
   return r.ok === false ? c.red(clean(r.error) || 'The app returned an error') : `${c.green('pong')}  ${c.cyan(clean(r.device))}  ${clean(r.app)}  ${num(r.ms) === null ? '?' : r.ms} ms`;
 }
 
-function action(res) {
+/** `position`: for scroll, { offset, max, requested } read back from the app after it settled. */
+function action(res, position) {
   const r = obj(obj(res).result);
-  const what = r.action === 'scroll' ? `scrolled ${c.cyan(clean(r.testID))}${r.type ? c.dim(` (${clean(r.type)})`) : ''}`
-    : `tapped ${c.cyan(clean(r.testID))}${r.handler ? c.dim(` (onPress of ${clean(r.handler)})`) : ''}`;
-  return `${header(res)} · ${what}`;
+  if (r.action !== 'scroll') return `${header(res)} · tapped ${c.cyan(clean(r.testID))}${r.handler ? c.dim(` (onPress of ${clean(r.handler)})`) : ''}`;
+  const p = obj(position);
+  const at = (o) => `${r1(num(obj(o).x) ?? 0)},${r1(num(obj(o).y) ?? 0)}`;
+  let where = '';
+  if (p.offset) {
+    where = ` · now at ${at(p.offset)} of max ${at(p.max)}`;
+    const q = obj(p.requested);
+    const clamped = ['x', 'y'].filter((k) => num(q[k]) !== null && Math.abs(num(q[k]) - (num(obj(p.offset)[k]) ?? 0)) > 0.5);
+    if (clamped.length) where += c.yellow(` (requested ${clamped.map((k) => `${k} ${num(q[k])}`).join(', ')}; clamped to the scroll range)`);
+  }
+  return `${header(res)} · scrolled ${c.cyan(clean(r.testID))}${r.type ? c.dim(` (${clean(r.type)})`) : ''}${where}`;
 }
 
 /** Rows from compare(): only problems unless `all`, then a one-line summary. */
@@ -261,8 +275,9 @@ function compare(res, report, { all = false } = {}) {
     ]), ['', 'TEST ID', 'REFERENCE', 'APP', 'DELTA'])
     : '';
   const o = obj(report.offset);
+  const ignored = num(report.ignored) ? ` · ${num(report.ignored)} ignored` : '';
   const shift = num(o.x) || num(o.y) ? c.dim(` · reference shifted by ${num(o.x)},${num(o.y)}`) : '';
-  const summary = `${rows.length} compared · ${n('ok')} ok · ${n('off')} off by more than ${num(report.tolerance)} (${clean(report.check)}) · ${n('missing')} missing${shift}`;
+  const summary = `${rows.length} compared · ${n('ok')} ok · ${n('off')} off by more than ${num(report.tolerance)} (${clean(report.check)}) · ${n('missing')} missing${ignored}${shift}`;
   return `${header(res)} · ${summary}${body ? `\n${body}` : ''}`;
 }
 

@@ -240,6 +240,9 @@ Json analyzeFit(const Json *nv, const Json &style, const Json &props, const std:
         issues.push(issue("truncated", {{"needsHeight", Json::number(wrapped ? round1(wrapped->h) : 0)},
                                         {"hasHeight", Json::number(round1(frame->h))},
                                         {"ellipsized", Json::boolean(ellipsized)},
+                                        // a single rendered line is cut along its width: the width it would need
+                                        {"needsWidth", num(tm->get("renderedLines")) == 1 && natural ? Json::number(round1(natural->w)) : Json()},
+                                        {"hasWidth", Json::number(round1(frame->w))},
                                         {"ellipsizeMode", ellipsized ? Json::string(mode ? *mode : "tail") : Json()},
                                         {"ellipsisSource", Json::string(source)}}));
       } else if (natural && natural->w > frame->w + kEps) {
@@ -586,8 +589,21 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
 
     if (nv) {
       Json nat = Json::object();
-      for (const char *k : {"cls", "frame", "screenFrame", "visibleRect", "screenVisibleRect", "clips", "scroll"}) {
+      for (const char *k : {"cls", "frame", "screenFrame", "visibleRect", "screenVisibleRect", "clips", "scroll", "contentSize", "contentOffset"}) {
         if (auto v = nv->get(k)) nat.set(k, *v);
+      }
+      // iOS tags a wrapper component view; the UIScrollView with the offset is its direct child.
+      if (!truthy(nv->get("scroll"))) {
+        if (auto kids = nv->get("children"); kids && kids->isArr()) {
+          for (auto &c : kids->a) {
+            if (!truthy(c.get("scroll"))) continue;
+            nat.set("scroll", Json::boolean(true));
+            for (const char *k : {"contentSize", "contentOffset"}) {
+              if (auto v = c.get(k)) nat.set(k, *v);
+            }
+            break;
+          }
+        }
       }
       j.set("native", std::move(nat));
 

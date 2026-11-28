@@ -114,3 +114,15 @@ test('fuzz: every formatter accepts any response shape', () => {
     { numRuns: FUZZ ? 20000 : 500 },
   );
 });
+
+test('rects are rounded, cut single lines report width, scroll reports where it landed', () => {
+  assert.equal(format.rect({ x: 320.3333435058594, y: 398.66666662693024, w: 49.66666793823242, h: 20 }), '320.3,398.7 49.7×20');
+  assert.equal(format.issueText({ kind: 'truncated', needsWidth: 312.4, hasWidth: 238, needsHeight: 44, hasHeight: 22, ellipsized: true, ellipsizeMode: 'tail' }), 'needs w 312.4, has 238, ellipsis tail');
+  assert.equal(format.issueText({ kind: 'truncated', needsWidth: null, needsHeight: 44, hasHeight: 22, ellipsized: false }), 'needs h 44, has 22, ellipsis none');
+  const res = { device: 'ios-1', app: 'A', ms: 3, result: { ok: true, action: 'scroll', testID: 'list', type: 'RCTScrollView' } };
+  const out = format.action(res, { offset: { x: 0, y: 1120.5 }, max: { x: 0, y: 1120.5 }, requested: { y: 99999 } });
+  assert.match(out, /now at 0,1120\.5 of max 0,1120\.5/);
+  assert.match(out, /requested y 99999; clamped/);
+  assert.doesNotMatch(format.action(res, { offset: { x: 0, y: 400 }, max: { x: 0, y: 900 }, requested: { y: 400 } }), /clamped/);
+  assert.match(format.action({ ...res, result: { ok: true, action: 'tap', testID: 'go', handler: 'Pressable' } }), /tapped go/);
+});
