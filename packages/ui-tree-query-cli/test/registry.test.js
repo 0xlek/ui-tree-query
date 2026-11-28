@@ -71,6 +71,20 @@ test('resolve picks devices by id, prefix, bundle id, label, platform and platfo
   assert.throws(() => new Registry({ persist: false }).resolve(), (e) => e.status === 404);
 });
 
+test('several selector terms must all match', () => {
+  const r = new Registry({ persist: false });
+  const appIos = r.connect(hello({ label: 'finance' }), socket()).record;
+  const appAndroid = r.connect(hello({ platform: 'android', deviceId: 'A1', label: 'finance' }), socket()).record;
+  r.connect(hello({ deviceId: 'D2', bundleId: 'com.example.other', appName: 'Other' }), socket());
+  assert.throws(() => r.resolve('ios'), (e) => e.status === 409 && /matches 2/.test(e.message));
+  assert.throws(() => r.resolve('finance'), (e) => e.status === 409);
+  assert.equal(r.resolve('finance,ios').id, appIos.id);
+  assert.equal(r.resolve(' finance , android ').id, appAndroid.id);
+  assert.equal(r.resolve('Other').bundleId, 'com.example.other');
+  assert.throws(() => r.resolve('finance,Other'), (e) => e.status === 404);
+  assert.throws(() => r.resolve(','), (e) => e.status === 400);
+});
+
 test('forget and prune only remove disconnected devices', () => {
   const r = new Registry({ persist: false });
   const s = socket();

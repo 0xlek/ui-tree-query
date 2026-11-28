@@ -8,6 +8,7 @@ const { spawn } = require('child_process');
 const { createServer } = require('../src/server');
 const { query, api } = require('../src/client');
 const format = require('../src/format');
+const { parseReference, appFrames, compare } = require('../src/compare');
 const { version } = require('../package.json');
 
 const QUERY_COMMANDS = ['ping', 'tree', 'measure', 'fits', 'squeezed', 'testids'];
@@ -27,8 +28,14 @@ Commands
   tree        React host tree with status and fit verdicts
   measure     React vs native rects, visibility and fit, per node
   fits        Fit verdict for every node
-  squeezed    Only nodes that do not fit
+  squeezed    Only nodes that do not fit (--wraps also lists text that wraps)
   testids     Every test id on screen (React and native), top to bottom; --plain prints one id per line
+  tap         Press an element like a user would: uitq tap <testID> [--index n]
+              (calls the onPress of the element or its nearest pressable ancestor)
+  scroll      Scroll a ScrollView: uitq scroll <testID> [--to end|start] [--x n] [--y n] [--animated]
+  compare     Compare frames with reference rectangles: uitq compare ref.json [--tolerance 1]
+              [--align <testID>] [--check xywh] [--verbose]; exits 1 when anything is off or missing.
+              ref.json maps testID to [x, y, w, h] (e.g. from getBoundingClientRect in an HTML design)
   screenshot  Save what is on screen: uitq screenshot -o screen.jpg [--scale 2] [--quality 0.8] [--png]
   fps         FPS from hardware vsync timestamps:
                 uitq fps show | hide         on-screen counter (numbers only)
@@ -42,7 +49,8 @@ Options
   -p, --port <n>       Port for apps, web UI and API (default 8347)
       --host <addr>    serve: address to bind (default 127.0.0.1, use 0.0.0.0 for devices on your network)
       --open           serve: open the web UI in a browser
-  -d, --device <sel>   App to query: id or id prefix (ios-3fa9c1), bundle id, label or platform.
+  -d, --device <sel>   App to query: id or id prefix (ios-3fa9c1), bundle id, app name, label or
+                       platform. Repeat it (or use commas) to narrow: -d finance-sample -d ios.
                        Optional when exactly one app is connected
       --all            Include hidden and off-screen nodes
       --testID <id>    Only nodes with this testID
@@ -57,6 +65,7 @@ Options
       --scale <n>      screenshot: pixels per pt/dp, 0.1 to 4 (default 1; the device scale gives full resolution)
       --quality <n>    screenshot: JPEG quality, 0.1 to 1 (default 0.7)
       --png            screenshot: save a PNG instead of a JPEG
+      --settle <ms>    tap, scroll: wait this long for the app to re-render before returning (default 300)
   -h, --help           Show this help
   -v, --version        Show the version
 
@@ -71,7 +80,7 @@ async function main() {
       port: { type: 'string', short: 'p', default: process.env.UI_TREE_QUERY_PORT || '8347' },
       host: { type: 'string', default: '127.0.0.1' },
       open: { type: 'boolean', default: false },
-      device: { type: 'string', short: 'd' },
+      device: { type: 'string', short: 'd', multiple: true },
       all: { type: 'boolean', default: false },
       testID: { type: 'string' },
       type: { type: 'string' },
@@ -89,11 +98,23 @@ async function main() {
       csv: { type: 'boolean', default: false },
       id: { type: 'string' },
       interval: { type: 'string' },
+      wraps: { type: 'boolean', default: false },
+      index: { type: 'string' },
+      to: { type: 'string' },
+      x: { type: 'string' },
+      y: { type: 'string' },
+      animated: { type: 'boolean', default: false },
+      settle: { type: 'string', default: '300' },
+      tolerance: { type: 'string', default: '1' },
+      align: { type: 'string' },
+      check: { type: 'string', default: 'xywh' },
+      verbose: { type: 'boolean', default: false },
       help: { type: 'boolean', short: 'h', default: false },
       version: { type: 'boolean', short: 'v', default: false },
     },
   });
   const cmd = positionals[0];
+  const device = o.device && o.device.length ? o.device.join(',') : undefined;
   if (!/^\d+$/.test(o.port) || Number(o.port) < 1 || Number(o.port) > 65535) throw new Error('--port must be a number from 1 to 65535');
   const port = Number(o.port);
   if (o.version) return console.log(version);
@@ -126,7 +147,7 @@ async function main() {
       params[k] = Number(o[k]);
     }
     if (o.png) params.format = 'png';
-    const res = await query({ port, device: o.device, cmd, params, waitMs: Number(o.wait) * 1000 });
+    const res = await query({ port, device, cmd, params, waitMs: Number(o.wait) * 1000 });
     if (o.json) return console.log(JSON.stringify(res, null, 2));
     const shot = res && res.result && res.result.screenshot;
     if (res.ok === false || !shot || typeof shot.image !== 'string' || !shot.image) {
@@ -147,15 +168,62 @@ async function main() {
       if (!/^\d+$/.test(o.interval)) throw new Error('--interval must be a whole number of milliseconds');
       params.interval = Number(o.interval);
     }
-    const res = await query({ port, device: o.device, cmd, params, waitMs: Number(o.wait) * 1000 });
+    const res = await query({ port, device, cmd, params, waitMs: Number(o.wait) * 1000 });
     if (o.json) return console.log(JSON.stringify(res, null, 2));
     const out = format.fps(res, { csv: o.csv });
     if (res.result && res.result.error) throw new Error(res.result.error);
     return console.log(out);
   }
 
+  if (cmd === 'tap' || cmd === 'scroll') {
+    const testID = positionals[1] || o.testID;
+    if (!testID) throw new Error(`Usage: uitq ${cmd} <testID>`);
+    const params = { testID };
+    if (o.index !== undefined) params.index = wholeNumber(o.index, '--index');
+    if (cmd === 'scroll') {
+      if (o.to !== undefined) {
+        if (o.to !== 'end' && o.to !== 'start') throw new Error('--to must be "end" or "start"');
+        params.to = o.to;
+      }
+      for (const k of ['x', 'y']) {
+        if (o[k] === undefined) continue;
+        if (!/^-?\d*\.?\d+$/.test(o[k])) throw new Error(`--${k} must be a number`);
+        params[k] = Number(o[k]);
+      }
+      if (o.animated) params.animated = true;
+    }
+    const settle = wholeNumber(o.settle, '--settle');
+    const res = await query({ port, device, cmd, params, waitMs: Number(o.wait) * 1000 });
+    if (o.json) return console.log(JSON.stringify(res, null, 2));
+    if (res.ok === false) throw new Error(res.error || 'The app returned an error');
+    if (!res.result || res.result.ok !== true) throw new Error((res.result && res.result.error) || `${cmd} failed`);
+    if (settle) await new Promise((r) => setTimeout(r, Math.min(settle, 10000)));
+    return console.log(format.action(res));
+  }
+
+  if (cmd === 'compare') {
+    if (!positionals[1]) throw new Error('Usage: uitq compare <reference.json>');
+    let data;
+    try {
+      data = JSON.parse(fs.readFileSync(positionals[1], 'utf8'));
+    } catch (e) {
+      throw new Error(`Cannot read ${positionals[1]}: ${e.message}`);
+    }
+    const reference = parseReference(data);
+    if (!/^\d*\.?\d+$/.test(o.tolerance)) throw new Error('--tolerance must be a number');
+    if (!/^[xywh]+$/.test(o.check)) throw new Error('--check takes any of the letters x, y, w, h');
+    const res = await query({ port, device, cmd: 'measure', params: { visibleOnly: false }, waitMs: Number(o.wait) * 1000 });
+    if (res.ok === false) throw new Error(res.error || 'The app returned an error');
+    const report = compare(reference, appFrames(res.result), { tolerance: Number(o.tolerance), align: o.align, check: o.check });
+    if (o.json) console.log(JSON.stringify({ device: res.device, ...report }, null, 2));
+    else console.log(format.compare(res, report, { all: o.verbose }));
+    if (report.rows.some((r) => r.status !== 'ok')) process.exitCode = 1;
+    return;
+  }
+
   if (!QUERY_COMMANDS.includes(cmd)) throw new Error(`Unknown command "${cmd}". Run uitq --help`);
   const params = { visibleOnly: !o.all };
+  if (o.wraps) params.wraps = true;
   const match = {};
   for (const k of ['testID', 'type', 'owner', 'text']) if (o[k]) match[k] = o[k];
   if (o.tag) {
@@ -164,10 +232,15 @@ async function main() {
   }
   if (Object.keys(match).length) params.match = match;
 
-  const res = await query({ port, device: o.device, cmd, params, waitMs: Number(o.wait) * 1000 });
+  const res = await query({ port, device, cmd, params, waitMs: Number(o.wait) * 1000 });
   if (o.json) return console.log(JSON.stringify(res, null, 2));
   if (res.ok === false) throw new Error(res.error || 'The app returned an error');
   console.log(cmd === 'testids' ? format.testids(res, { plain: o.plain }) : format[cmd](res));
+}
+
+function wholeNumber(v, flag) {
+  if (!/^\d+$/.test(v)) throw new Error(`${flag} must be a whole number`);
+  return Number(v);
 }
 
 async function serve({ port, host, open }) {

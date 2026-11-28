@@ -11,6 +11,8 @@ const { query, api, NoServer } = require(path.join(__dirname, '../packages/ui-tr
 const { createServer } = require(path.join(__dirname, '../packages/ui-tree-query-cli/src/server'));
 
 const PORT = Number(process.env.PORT || 8347);
+// Other apps with the module may be connected too; select by app name and platform together.
+const APP = 'ui-tree-query-example';
 const platforms = process.argv.slice(2).length ? process.argv.slice(2) : ['ios', 'android'];
 
 // Verdicts that do not depend on screen size.
@@ -19,6 +21,8 @@ const EXPECTED = {
   clipper: 'clipping-content', squeezed: 'truncated', 'shrunk-a': 'squeezed', 'shrunk-b': 'squeezed',
   'overflow-parent': 'overflowing', 'overflow-child': 'fits', wrapping: 'wraps', 'truncated-2': 'truncated',
   'padded-fits': 'wraps', 'padded-cut': 'truncated', 'clip-mode': 'truncated', 'height-cut': 'truncated',
+  // scroll content past the edge and nested Text are not layout problems
+  'nested-text': 'fits', 'press-me': 'fits', chips: 'fits', 'chip-0': 'fits', 'chip-7': 'fits',
 };
 const STATUS = { 'clipped-child': 'clipped', invisible: 'hidden', offscreen: 'offscreen', title: 'visible', 'box-a': 'visible' };
 const ELLIPSIS = { squeezed: true, 'truncated-2': true, 'padded-cut': true, 'clip-mode': false, 'height-cut': false };
@@ -42,12 +46,16 @@ async function main() {
     if (!(e instanceof NoServer)) throw e;
     server = createServer({ port: PORT });
     await server.listen();
-    for (const p of platforms) await server.waitForDevice(p, 20000);
+    for (const p of platforms) await server.waitForDevice(`${APP},${p}`, 20000);
   }
-  const run = (device, cmd, params) => query({ port: PORT, device, cmd, params, waitMs: 20000 });
+  const run = (platform, cmd, params) => query({ port: PORT, device: `${APP},${platform}`, cmd, params, waitMs: 20000 });
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const results = {};
   try {
     for (const platform of platforms) {
+      // Start from a known state: the fixture list scrolled to the top.
+      await run(platform, 'scroll', { testID: 'main', to: 'start' });
+      await sleep(400);
       const fits = await run(platform, 'fits', { visibleOnly: false });
       const measure = await run(platform, 'measure', { visibleOnly: false });
       const tree = await run(platform, 'tree', {});
@@ -58,7 +66,7 @@ async function main() {
 
       check(`${platform}: registered with full identity (${fits.device})`, () => {
         assert.match(fits.device, new RegExp(`^${platform}-[0-9a-f]{6}$`));
-        assert.equal(fits.app, 'ui-tree-query-example');
+        assert.equal(fits.app, APP);
       });
       check(`${platform}: React data present`, () => {
         assert.equal(measure.result.reactError, undefined);
@@ -105,6 +113,50 @@ async function main() {
       });
       check(`${platform}: tree returns both hierarchies`, () => {
         assert.ok(tree.result.react.length > 0 && tree.result.native.windows.length > 0);
+      });
+
+      check(`${platform}: squeezed lists no scroll content and only lists wraps when asked`, () => {
+        const sq = fits.result.nodes.filter((n) => n.verdict !== 'fits' && n.verdict !== 'wraps');
+        const scrolled = sq.filter((n) => n.verdict === 'exceeds-screen' && !['past-edge', 'rotated'].includes(n.testID));
+        assert.deepEqual(scrolled.map((n) => `${n.testID || n.type} ${JSON.stringify(n.screenFrame)}`), []);
+      });
+      const wrapsList = await run(platform, 'squeezed', { visibleOnly: false, wraps: true });
+      const plainList = await run(platform, 'squeezed', { visibleOnly: false });
+      check(`${platform}: squeezed --wraps adds wrapping text`, () => {
+        assert.ok(wrapsList.result.nodes.some((n) => n.testID === 'wrapping'));
+        assert.ok(!plainList.result.nodes.some((n) => n.testID === 'wrapping'));
+      });
+
+      const countText = async () => {
+        const m = await run(platform, 'measure', { visibleOnly: false, match: { testID: 'press-count' } });
+        return m.result.joined[0] && m.result.joined[0].text;
+      };
+      const before = await countText();
+      const tapped = await run(platform, 'tap', { testID: 'press-me' });
+      await sleep(400);
+      const after = await countText();
+      const missing = await run(platform, 'tap', { testID: 'no-such-id' });
+      check(`${platform}: tap presses the element and re-renders`, () => {
+        assert.equal(tapped.result.ok, true, JSON.stringify(tapped.result));
+        assert.equal(Number(after.match(/\d+/)[0]), Number(before.match(/\d+/)[0]) + 1, `${before} -> ${after}`);
+        assert.equal(missing.result.ok, false);
+      });
+
+      const chipX = async () => {
+        const m = await run(platform, 'measure', { visibleOnly: false, match: { testID: 'chip-7' } });
+        return m.result.joined[0].native.screenFrame.x;
+      };
+      const x0 = await chipX();
+      const scrolled = await run(platform, 'scroll', { testID: 'chips', to: 'end' });
+      await sleep(400);
+      const x1 = await chipX();
+      await run(platform, 'scroll', { testID: 'chips', to: 'start' });
+      await sleep(400);
+      const x2 = await chipX();
+      check(`${platform}: scroll moves a horizontal ScrollView to its end and back`, () => {
+        assert.equal(scrolled.result.ok, true, JSON.stringify(scrolled.result));
+        assert.ok(x1 < x0 - 100, `chip-7 x ${x0} -> ${x1}`);
+        assert.ok(Math.abs(x2 - x0) < 0.5, `chip-7 back at ${x2}, started at ${x0}`);
       });
 
       const ids = await run(platform, 'testids', { visibleOnly: false });

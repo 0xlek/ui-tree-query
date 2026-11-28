@@ -12,7 +12,7 @@ if [ -n "${FUZZ_SEED:-}" ]; then ARGS+=(-Pandroid.testInstrumentationRunnerArgum
 mkdir -p "$ROOT/build"
 LOG="$ROOT/build/android-tests.log"
 status=0
-(cd "$ROOT/example/android" && ./gradlew :ui-tree-query:connectedDebugAndroidTest "${ARGS[@]}") > "$LOG" 2>&1 || status=$?
+(cd "$ROOT/example/android" && ./gradlew :0xlek-ui-tree-query:connectedDebugAndroidTest "${ARGS[@]}") > "$LOG" 2>&1 || status=$?
 grep -E "Tests on |FAILED|tests completed|BUILD (SUCCESSFUL|FAILED)|^e: |What went wrong" -A2 "$LOG" | head -40 || true
 REPORT="$ROOT/packages/ui-tree-query/android/build/reports/androidTests/connected/debug/index.html"
 if [ -f "$REPORT" ]; then echo "report: $REPORT"; fi

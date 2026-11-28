@@ -238,4 +238,32 @@ function ping(res) {
   return r.ok === false ? c.red(clean(r.error) || 'The app returned an error') : `${c.green('pong')}  ${c.cyan(clean(r.device))}  ${clean(r.app)}  ${num(r.ms) === null ? '?' : r.ms} ms`;
 }
 
-module.exports = { c, devices, fits, squeezed: fits, measure, tree, ping, testids, fps, issueText, rect, clean };
+function action(res) {
+  const r = obj(obj(res).result);
+  const what = r.action === 'scroll' ? `scrolled ${c.cyan(clean(r.testID))}${r.type ? c.dim(` (${clean(r.type)})`) : ''}`
+    : `tapped ${c.cyan(clean(r.testID))}${r.handler ? c.dim(` (onPress of ${clean(r.handler)})`) : ''}`;
+  return `${header(res)} · ${what}`;
+}
+
+/** Rows from compare(): only problems unless `all`, then a one-line summary. */
+function compare(res, report, { all = false } = {}) {
+  const rows = arr(obj(report).rows).map(obj);
+  const n = (k) => rows.filter((r) => r.status === k).length;
+  const fmt = (d) => (d ? ['x', 'y', 'w', 'h'].map((k) => `${k}${num(d[k]) >= 0 ? '+' : ''}${num(d[k])}`).join(' ') : '');
+  const shown = rows.filter((r) => all || r.status !== 'ok');
+  const body = shown.length
+    ? table(shown.map((r) => [
+      r.status === 'ok' ? c.green('ok') : r.status === 'off' ? c.red('OFF') : c.yellow('MISSING'),
+      c.cyan(clean(r.id)),
+      rect(r.ref),
+      r.app ? rect(r.app) : c.dim('not mounted'),
+      fmt(r.delta),
+    ]), ['', 'TEST ID', 'REFERENCE', 'APP', 'DELTA'])
+    : '';
+  const o = obj(report.offset);
+  const shift = num(o.x) || num(o.y) ? c.dim(` · reference shifted by ${num(o.x)},${num(o.y)}`) : '';
+  const summary = `${rows.length} compared · ${n('ok')} ok · ${n('off')} off by more than ${num(report.tolerance)} (${clean(report.check)}) · ${n('missing')} missing${shift}`;
+  return `${header(res)} · ${summary}${body ? `\n${body}` : ''}`;
+}
+
+module.exports = { c, devices, fits, squeezed: fits, measure, tree, ping, testids, fps, action, compare, issueText, rect, clean };

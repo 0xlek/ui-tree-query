@@ -386,6 +386,53 @@ TEST(query_fit_verdicts) {
   CHECK(!find(*sq.get("nodes"), "wrap") && !find(*sq.get("nodes"), "gone") && find(*sq.get("nodes"), "shrunk"));
 }
 
+TEST(query_scroll_svg_and_nested_text_are_not_false_positives) {
+  // Screen 400x800. A vertical scroll view (tag 80) whose content (81) runs past the bottom holds:
+  // a row (82) past the bottom, a row (83) wider than the screen, and a horizontal scroll view (84)
+  // whose content (85) and last chip (86) run past the right edge.
+  // Outside any scroll view: an SVG canvas (90) with a group (91) and a shape (92) larger than the
+  // canvas, and a paragraph (95) whose nested Text (96) reports a bogus rect.
+  std::string tmWrap = ",\"textMetrics\":{\"natural\":{\"w\":300,\"h\":20},\"wrapped\":{\"w\":150,\"h\":60},\"lines\":3,\"truncated\":false}";
+  std::string native = window(
+      nv(80, 0, 0, 400, 600, ",\"scroll\":true,\"clips\":true") + "," + nv(81, 0, 0, 400, 1500) + "," +
+      nv(82, 0, 700, 400, 200, ",\"visibleRect\":" + rect(0, 700, 400, 0)) + "," + nv(83, 0, 100, 500, 40) + "," +
+      nv(84, 0, 200, 400, 50, ",\"scroll\":true,\"clips\":true") + "," + nv(85, 0, 200, 700, 50) + "," + nv(86, 350, 200, 100, 50) + "," +
+      nv(90, 10, 650, 24, 24, ",\"clips\":true") + "," + nv(91, 10, 650, 24, 24) + "," + nv(92, 0, 640, 60, 60) + "," +
+      nv(95, 20, 700, 150, 60, ",\"clips\":true" + tmWrap));
+  std::string r = react({
+      fiber(-1, 3, nullptr, 0, "null"),
+      fiber(0, 5, "RCTScrollView", 80, R"({"testID":"list"})", arr4(0, 0, 400, 600)),
+      fiber(1, 5, "RCTScrollContentView", 81, R"({"testID":"content"})", arr4(0, 0, 400, 1500)),
+      fiber(2, 5, "RCTView", 82, R"({"testID":"below"})", arr4(0, 700, 400, 200)),
+      fiber(2, 5, "RCTView", 83, R"({"testID":"too-wide"})", arr4(0, 100, 500, 40)),
+      fiber(2, 5, "RCTScrollView", 84, R"({"testID":"chips","horizontal":true})", arr4(0, 200, 400, 50)),
+      fiber(5, 5, "RCTScrollContentView", 85, R"({"testID":"chips-content"})", arr4(0, 200, 700, 50)),
+      fiber(6, 5, "RCTView", 86, R"({"testID":"last-chip"})", arr4(350, 200, 100, 50)),
+      fiber(0, 5, "RNSVGSvgViewIOS", 90, R"({"testID":"icon"})", arr4(10, 650, 24, 24)),
+      fiber(8, 5, "RNSVGGroup", 91, R"({"testID":"icon-group"})", arr4(10, 650, 24, 24)),
+      fiber(9, 5, "RNSVGPath", 92, R"({"testID":"icon-path"})", arr4(0, 640, 60, 60)),
+      fiber(0, 5, "RCTText", 95, R"({"testID":"para"})", arr4(20, 700, 150, 60)),
+      fiber(11, 5, "RCTVirtualText", 0, R"({"testID":"nested"})", arr4(0, 0, 900, 900)),
+  });
+  Json j = query("fits", R"({"visibleOnly":false})", native, r);
+  auto nodes = j.get("nodes");
+  auto verdict = [&](const char *id) { return str(at(find(*nodes, id), {"verdict"})); };
+  CHECK_EQ(verdict("content"), "overflowing");  // the too-wide row really spills sideways; no exceeds-screen
+  CHECK_EQ(verdict("below"), "fits");
+  CHECK_EQ(verdict("chips-content"), "fits");
+  CHECK_EQ(verdict("last-chip"), "fits");
+  CHECK_EQ(verdict("too-wide"), "exceeds-screen");  // a vertical list does not excuse horizontal overflow
+  CHECK_EQ(verdict("icon"), "fits");
+  CHECK_EQ(verdict("icon-group"), "fits");
+  CHECK_EQ(verdict("icon-path"), "fits");
+  CHECK_EQ(verdict("para"), "wraps");  // not clipping-content from the nested Text's rect
+
+  Json sq = query("squeezed", R"({"visibleOnly":false})", native, r);
+  CHECK(find(*sq.get("nodes"), "too-wide") && !find(*sq.get("nodes"), "para"));
+  Json sqw = query("squeezed", R"({"visibleOnly":false,"wraps":true})", native, r);
+  CHECK(find(*sqw.get("nodes"), "para"));
+}
+
 TEST(query_match_filters) {
   std::string native = window(nv(70, 0, 0, 10, 10) + "," + nv(71, 0, 20, 10, 10));
   std::string r = react({

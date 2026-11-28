@@ -7,7 +7,7 @@ const { EventEmitter } = require('events');
 const { WebSocketServer } = require('ws');
 const { Registry, httpError } = require('./registry');
 
-const COMMANDS = new Set(['ping', 'tree', 'measure', 'fits', 'squeezed', 'testids', 'screenshot', 'fps']);
+const COMMANDS = new Set(['ping', 'tree', 'measure', 'fits', 'squeezed', 'testids', 'screenshot', 'fps', 'tap', 'scroll']);
 const WEB_ROOT = path.join(__dirname, '..', 'web');
 const STATIC = { '/': 'index.html', '/app.js': 'app.js', '/geometry.js': 'geometry.js', '/style.css': 'style.css' };
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8' };
@@ -69,12 +69,46 @@ function validateFps(params) {
 }
 
 /** Validates command params from the API; returns a plain object or throws a 400. */
+/** tap: { testID, index? }; scroll: { testID, index?, x?, y?, to?: "start"|"end", animated? }. */
+function validateAction(params, cmd) {
+  const out = {};
+  for (const k of Object.keys(params)) {
+    if (!['testID', 'index', ...(cmd === 'scroll' ? ['x', 'y', 'to', 'animated'] : [])].includes(k)) throw httpError(400, `Unknown ${cmd} field "${k}"`);
+  }
+  if (typeof params.testID !== 'string' || !params.testID || params.testID.length > 256) throw httpError(400, `${cmd} needs a testID (1-256 characters)`);
+  out.testID = params.testID;
+  if (params.index !== undefined) {
+    if (!Number.isInteger(params.index) || params.index < 0 || params.index > 10000) throw httpError(400, 'index must be a whole number from 0 to 10000');
+    out.index = params.index;
+  }
+  for (const k of ['x', 'y']) {
+    if (params[k] === undefined) continue;
+    if (typeof params[k] !== 'number' || !Number.isFinite(params[k]) || Math.abs(params[k]) > 1e7) throw httpError(400, `${k} must be a finite number`);
+    out[k] = params[k];
+  }
+  if (params.to !== undefined) {
+    if (params.to !== 'start' && params.to !== 'end') throw httpError(400, 'to must be "start" or "end"');
+    out.to = params.to;
+    if (params.to === 'start') { out.x = 0; out.y = 0; }
+  }
+  if (params.animated !== undefined) {
+    if (typeof params.animated !== 'boolean') throw httpError(400, 'animated must be true or false');
+    out.animated = params.animated;
+  }
+  return out;
+}
+
 function validateParams(params, cmd) {
-  if (params == null) return {};
+  if (params == null) params = {};
   if (typeof params !== 'object' || Array.isArray(params)) throw httpError(400, 'params must be a JSON object');
   if (cmd === 'screenshot') return validateScreenshot(params, 'params');
   if (cmd === 'fps') return validateFps(params);
+  if (cmd === 'tap' || cmd === 'scroll') return validateAction(params, cmd);
   const out = {};
+  if (params.wraps !== undefined) {
+    if (typeof params.wraps !== 'boolean') throw httpError(400, 'wraps must be true or false');
+    out.wraps = params.wraps;
+  }
   if (params.screenshot !== undefined && params.screenshot !== false) out.screenshot = validateScreenshot(params.screenshot, 'screenshot');
   if (params.visibleOnly !== undefined) {
     if (typeof params.visibleOnly !== 'boolean') throw httpError(400, 'visibleOnly must be true or false');

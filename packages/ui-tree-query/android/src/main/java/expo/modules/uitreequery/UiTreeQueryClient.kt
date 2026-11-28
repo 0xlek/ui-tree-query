@@ -32,6 +32,7 @@ object UiTreeQueryClient {
   private var activity = WeakReference<Activity>(null)
   private var appContext = WeakReference<AppContext>(null)
   private var walkerSource: String? = null
+  private var actionsSource: String? = null
   private val sessionId = UUID.randomUUID().toString()
 
   fun attach(ctx: AppContext) { appContext = WeakReference(ctx) }
@@ -50,9 +51,11 @@ object UiTreeQueryClient {
       override fun onActivitySaveInstanceState(a: Activity, b: Bundle) {}
       override fun onActivityDestroyed(a: Activity) {}
     })
-    walkerSource = try {
-      application.assets.open("ui-tree-query-walker.js").bufferedReader().use { it.readText() }
-    } catch (_: Throwable) { null }
+    val asset = { name: String ->
+      try { application.assets.open(name).bufferedReader().use { it.readText() } } catch (_: Throwable) { null }
+    }
+    walkerSource = asset("ui-tree-query-walker.js")
+    actionsSource = asset("ui-tree-query-actions.js")
     FpsMeter.activityProvider = { currentActivity() }
     connect()
   }
@@ -180,6 +183,14 @@ object UiTreeQueryClient {
           reply()
         }
       }
+      "tap", "scroll" -> {
+        params.put("action", cmd)
+        params.remove("cmd")
+        runScript(actionsSource, "ui-tree-query-actions.js", params.toString()) { result, error ->
+          val body = result ?: "{\"ok\":false,\"error\":${JSONObject.quote(error ?: "no result")}}"
+          socket.send("{\"type\":\"response\",\"id\":$id,\"ok\":true,\"platform\":\"android\",\"result\":$body}")
+        }
+      }
       else -> socket.send("{\"type\":\"response\",\"id\":$id,\"ok\":false,\"error\":\"unknown cmd\"}")
     }
   }
@@ -194,8 +205,11 @@ object UiTreeQueryClient {
     return "{" + inner + (if (inner.isEmpty()) "" else ",") + JSONObject.quote(key) + ":" + valueJson + "}"
   }
 
-  private fun runWalker(done: (String?, String?) -> Unit) {
-    val src = walkerSource ?: return done(null, "ui-tree-query-walker.js missing from assets")
+  private fun runWalker(done: (String?, String?) -> Unit) = runScript(walkerSource, "ui-tree-query-walker.js", "", done)
+
+  /** Evaluates a bundled function expression as `(src)(arg)` on the JS thread; `done` runs on main. */
+  private fun runScript(source: String?, file: String, arg: String, done: (String?, String?) -> Unit) {
+    val src = source ?: return done(null, "$file missing from assets")
     val runtime = appContext.get()?.runtime ?: return done(null, "JS runtime not available")
 
     var finished = false
@@ -209,12 +223,12 @@ object UiTreeQueryClient {
     }
     main.postDelayed({ finish(null, "JS thread did not respond in ${JS_TIMEOUT_MS / 1000}s") }, JS_TIMEOUT_MS)
 
-    val script = "($src)()"
+    val script = "($src)($arg)"
     try {
       runtime.schedule {
         try {
           val v = runtime.eval(script)
-          if (v.isString()) finish(v.getString(), null) else finish(null, "walker returned non-string")
+          if (v.isString()) finish(v.getString(), null) else finish(null, "$file returned non-string")
         } catch (t: Throwable) {
           finish(null, t.message ?: t.toString())
         }

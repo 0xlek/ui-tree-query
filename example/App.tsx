@@ -1,11 +1,13 @@
-import { ScrollView, StyleSheet, Text, View } from 'react-native';
+import { useState } from 'react';
+import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 
 export default function App() {
+  const [presses, setPresses] = useState(0);
   return (
     <SafeAreaProvider>
       <SafeAreaView style={styles.container}>
-        <ScrollView>
+        <ScrollView testID="main">
           <Text testID="title" style={styles.header}>
             UI tree fixture
           </Text>
@@ -45,6 +47,17 @@ export default function App() {
           <Text testID="height-cut" style={[styles.wrapping, { height: 20 }]}>
             No numberOfLines here, the fixed height cuts the second line off
           </Text>
+          <Text testID="nested-text" style={styles.wrapping}>
+            To <Text style={styles.bold}>Jordan Lee</Text> · 3310
+          </Text>
+          <Pressable testID="press-me" onPress={() => setPresses((n) => n + 1)} style={styles.button}>
+            <Text testID="press-count">Pressed {presses}</Text>
+          </Pressable>
+          <ScrollView testID="chips" horizontal style={styles.chips} contentContainerStyle={styles.chipsContent}>
+            {[0, 1, 2, 3, 4, 5, 6, 7].map((i) => (
+              <View key={i} testID={`chip-${i}`} style={styles.chip} />
+            ))}
+          </ScrollView>
           <View testID="rotated" style={styles.rotated} />
           <View testID="past-edge" style={styles.pastEdge} />
           <View testID="invisible" style={[styles.box, { opacity: 0 }]} />
@@ -69,6 +82,11 @@ const styles = StyleSheet.create({
   overflowChild: { width: 160, height: 20, backgroundColor: 'navy' },
   wrapping: { width: 160, marginHorizontal: 20, marginTop: 20, fontSize: 16 },
   padded: { width: 200, padding: 24, marginHorizontal: 20, marginTop: 20, fontSize: 16, backgroundColor: '#dde' },
+  bold: { fontWeight: '700' },
+  button: { marginHorizontal: 20, marginTop: 20, padding: 12, borderRadius: 8, backgroundColor: '#cde', alignSelf: 'flex-start' },
+  chips: { marginTop: 20, height: 40 },
+  chipsContent: { gap: 10, paddingHorizontal: 20 },
+  chip: { width: 120, height: 40, borderRadius: 20, backgroundColor: '#9ab' },
   rotated: { width: 60, height: 60, margin: 30, backgroundColor: 'crimson', transform: [{ rotate: '45deg' }] },
   pastEdge: { width: 200, height: 30, marginLeft: 300, marginTop: 20, backgroundColor: 'green' },
   offscreen: {

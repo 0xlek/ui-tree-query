@@ -10,11 +10,14 @@ final class UiTreeQueryClient: NSObject {
   private let session = URLSession(configuration: .default)
   private let jsTimeout: TimeInterval = 3
 
-  private lazy var walkerSource: String? = {
+  private lazy var walkerSource: String? = Self.script("ui-tree-query-walker")
+  private lazy var actionsSource: String? = Self.script("ui-tree-query-actions")
+
+  private static func script(_ name: String) -> String? {
     let bundle = Bundle(for: UiTreeQueryClient.self)
     let res = bundle.url(forResource: "UiTreeQuery", withExtension: "bundle").flatMap(Bundle.init(url:)) ?? bundle
-    return res.url(forResource: "ui-tree-query-walker", withExtension: "js").flatMap { try? String(contentsOf: $0, encoding: .utf8) }
-  }()
+    return res.url(forResource: name, withExtension: "js").flatMap { try? String(contentsOf: $0, encoding: .utf8) }
+  }
 
   private let sessionId = UUID().uuidString
 
@@ -131,13 +134,25 @@ final class UiTreeQueryClient: NSObject {
         let result = shot.map { Self.withField(body, "screenshot", $0) } ?? body
         self?.send(t, raw: "{\"type\":\"response\",\"id\":\(id),\"ok\":true,\"platform\":\"ios\",\"result\":\(result)}")
       }
+    case "tap", "scroll":
+      params["action"] = cmd
+      params.removeValue(forKey: "cmd")
+      runScript(actionsSource, "ui-tree-query-actions.js", arg: Self.json(params) ?? "{}") { [weak self] result, error in
+        let body = result ?? "{\"ok\":false,\"error\":\(Self.json(error ?? "no result") ?? "null")}"
+        self?.send(t, raw: "{\"type\":\"response\",\"id\":\(id),\"ok\":true,\"platform\":\"ios\",\"result\":\(body)}")
+      }
     default:
       send(t, raw: "{\"type\":\"response\",\"id\":\(id),\"ok\":false,\"error\":\"unknown cmd\"}")
     }
   }
 
   private func runWalker(done: @escaping (String?, String?) -> Void) {
-    guard let src = walkerSource else { return done(nil, "ui-tree-query-walker.js missing from bundle") }
+    runScript(walkerSource, "ui-tree-query-walker.js", arg: "", done: done)
+  }
+
+  /// Evaluates a bundled function expression as `(src)(arg)` on the JS thread; `done` runs on main.
+  private func runScript(_ source: String?, _ file: String, arg: String, done: @escaping (String?, String?) -> Void) {
+    guard let src = source else { return done(nil, "\(file) missing from bundle") }
     guard let runtime = try? appContext?.runtime else { return done(nil, "JS runtime not available") }
 
     var finished = false
@@ -152,11 +167,11 @@ final class UiTreeQueryClient: NSObject {
       finish(nil, "JS thread did not respond in \(Int(self.jsTimeout))s")
     }
 
-    let script = "(\(src))()"
+    let script = "(\(src))(\(arg))"
     runtime.schedule {
       do {
         let v = try runtime.eval(label: "ui-tree-query", script)
-        if v.isString() { finish(v.getString(), nil) } else { finish(nil, "walker returned non-string") }
+        if v.isString() { finish(v.getString(), nil) } else { finish(nil, "\(file) returned non-string") }
       } catch {
         finish(nil, "\(error)")
       }

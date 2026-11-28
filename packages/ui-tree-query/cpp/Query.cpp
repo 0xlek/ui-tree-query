@@ -179,8 +179,12 @@ Json issue(const char *kind, std::initializer_list<std::pair<const char *, Json>
   return j;
 }
 
+// Axes along which an ancestor scroll view scrolls: content past the screen on those axes is scrolled
+// out of view, not laid out wrong.
+constexpr int kScrollX = 1, kScrollY = 2;
+
 Json analyzeFit(const Json *nv, const Json &style, const Json &props, const std::optional<Rect> &reactBox, const std::optional<Rect> &frame,
-                bool clips, bool scroll, const std::optional<Rect> &painted, const std::optional<Rect> &screen) {
+                bool clips, bool scroll, const std::optional<Rect> &painted, const std::optional<Rect> &screen, int scrollAxes) {
   Json issues = Json::array();
   Json fit = Json::object();
   std::optional<Rect> assigned = reactBox ? reactBox : frame;
@@ -246,8 +250,9 @@ Json analyzeFit(const Json *nv, const Json &style, const Json &props, const std:
 
     auto sf = Rect::from(nv->get("screenFrame"));
     if (sf && screen && !isHidden(*nv) && sf->area() > 0) {
-      bool outside = sf->x < screen->x - kEps || sf->y < screen->y - kEps || sf->right() > screen->right() + kEps ||
-                     sf->bottom() > screen->bottom() + kEps;
+      bool outsideX = sf->x < screen->x - kEps || sf->right() > screen->right() + kEps;
+      bool outsideY = sf->y < screen->y - kEps || sf->bottom() > screen->bottom() + kEps;
+      bool outside = (outsideX && !(scrollAxes & kScrollX)) || (outsideY && !(scrollAxes & kScrollY));
       bool fullyOff = sf->right() <= screen->x || sf->x >= screen->right() || sf->bottom() <= screen->y ||
                       sf->y >= screen->bottom();
       if (outside && !fullyOff) issues.push(issue("exceeds-screen", {{"screenFrame", sf->json()}}));
@@ -342,6 +347,8 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
   auto visibleOnlyJ = params.get("visibleOnly");
   bool visibleOnly = !(visibleOnlyJ && visibleOnlyJ->t == Json::T::Bool && !visibleOnlyJ->b);
   bool fitCmd = cmd == "fits" || cmd == "squeezed";
+  auto wrapsJ = params.get("wraps");
+  bool wraps = wrapsJ && wrapsJ->t == Json::T::Bool && wrapsJ->b;  // squeezed: also list text that wraps
 
   if (auto e = str(raw.get("error"))) out.set("reactError", Json::string(*e));
   if (!error.empty()) out.set("error", Json::string(error));
@@ -486,8 +493,11 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
   struct HostGeom {
     std::optional<Rect> frame;
     bool hidden = false, clips = false, scroll = false;
+    bool inSvg = false;  // drawn inside a react-native-svg canvas: vector shapes, not layout
+    int scrollAxes = 0;  // kScrollX/kScrollY of every scroll view above this node
     std::optional<Rect> painted;
   };
+  auto isSvg = [](const std::string *type) { return type && type->rfind("RNSVG", 0) == 0; };
   std::unordered_map<size_t, HostGeom> geom;
   for (size_t i : hosts) {
     const Json &rn = reactNodes[i];
@@ -501,13 +511,28 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
     g.clips = (nv && truthy(nv->get("clips"))) || (overflow && *overflow != "visible");
     auto type = str(rn.get("type"));
     g.scroll = (nv && truthy(nv->get("scroll"))) || (type && type->find("ScrollView") != std::string::npos);
+    // hosts are in pre-order, so the parent's flags are already set.
+    if (long p = hostParent[i]; p >= 0) {
+      const HostGeom &pg = geom[(size_t)p];
+      auto ptype = str(reactNodes[(size_t)p].get("type"));
+      g.inSvg = pg.inSvg || isSvg(ptype);
+      g.scrollAxes = pg.scrollAxes;
+      if (pg.scroll) {
+        bool horizontal = truthy(reactNodes[(size_t)p].get("props")->get("horizontal")) ||
+                          (ptype && ptype->find("Horizontal") != std::string::npos);
+        g.scrollAxes |= horizontal ? kScrollX : kScrollY;
+      }
+    }
     geom[i] = g;
   }
   for (auto it = hosts.rbegin(); it != hosts.rend(); ++it) {
     HostGeom &g = geom[*it];
+    // Nested Text is laid out inside its paragraph, and SVG shapes inside their canvas; neither has a
+    // layout box of its own that could overflow the parent.
+    if (isTextHost(str(reactNodes[*it].get("type")))) continue;
     for (size_t c : hostChildren[(long)*it]) {
       const HostGeom &cg = geom[c];
-      if (cg.hidden || !cg.frame) continue;
+      if (cg.hidden || !cg.frame || cg.inSvg) continue;
       Rect extent = *cg.frame;
       if (cg.painted && !cg.clips) extent = extent.unite(*cg.painted);
       g.painted = g.painted ? g.painted->unite(extent) : extent;
@@ -529,9 +554,10 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
     auto layout = Rect::from(rn.get("layout"));
     auto box = Rect::from(rn.get("box"));
     const HostGeom &g = geom[i];
-    Json fit = analyzeFit(nv, *rn.get("style"), *rn.get("props"), box ? box : layout, g.frame, g.clips, g.scroll, g.painted, screen);
+    Json fit = analyzeFit(nv, *rn.get("style"), *rn.get("props"), box ? box : layout, g.frame, g.clips, g.scroll,
+                          g.inSvg ? std::nullopt : g.painted, screen, g.inSvg ? kScrollX | kScrollY : g.scrollAxes);
     std::string verdict = *str(fit.get("verdict"));
-    if (cmd == "squeezed" && (verdict == "fits" || verdict == "wraps")) continue;
+    if (cmd == "squeezed" && (verdict == "fits" || (verdict == "wraps" && !wraps))) continue;
 
     Json j = Json::object();
     for (const char *k : {"tag", "type", "testID", "text"}) {

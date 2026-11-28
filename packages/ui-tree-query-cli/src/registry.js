@@ -131,7 +131,8 @@ class Registry {
   }
 
   /**
-   * Finds one device by id, id prefix, bundle id, label, platform or "platform:bundleId".
+   * Finds one device by id, id prefix, bundle id, app name, label, platform or "platform:bundleId".
+   * Several comma-separated terms must all match ("finance-sample,ios").
    * Without a selector, picks the only connected device. Throws with a useful message otherwise.
    */
   resolve(selector) {
@@ -143,9 +144,11 @@ class Registry {
       throw httpError(409, `${connected.length} apps are connected; pick one with --device: ${connected.map((r) => r.id).join(', ')}`);
     }
     const s = String(selector);
-    const exact = this.records.get(s);
-    const matches = exact ? [exact] : all.filter((r) =>
-      r.id.startsWith(s) || r.bundleId === s || r.label === s || r.platform === s || `${r.platform}:${r.bundleId}` === s);
+    const terms = s.split(',').map((t) => t.trim()).filter(Boolean);
+    if (!terms.length) throw httpError(400, 'Empty device selector');
+    const hit = (r, t) => r.id.startsWith(t) || r.bundleId === t || r.appName === t || r.label === t || r.platform === t || `${r.platform}:${r.bundleId}` === t;
+    const exact = terms.length === 1 ? this.records.get(terms[0]) : undefined;
+    const matches = exact ? [exact] : all.filter((r) => terms.every((t) => hit(r, t)));
     const live = matches.filter((r) => r.state === 'connected');
     if (live.length === 1) return live[0];
     if (live.length > 1) throw httpError(409, `"${s}" matches ${live.length} connected apps: ${live.map((r) => r.id).join(', ')}`);
