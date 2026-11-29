@@ -27,6 +27,24 @@ constexpr int kMaxTreeDepth = 400;
 
 double num(const Json *j, double def = 0) { return j && j->isNum() ? j->n : def; }
 
+// Where a Gesture Handler handler takes touches: its view's rect `b` changed by its hitSlop
+// ({left, top, right, bottom} widen, negative shrinks; width / height fix the size), as
+// react-native-gesture-handler computes it on both platforms.
+uitq::layers::Box slopRect(const uitq::layers::Box &b, const Json &hs) {
+  auto edge = [&](const char *k) { auto v = hs.get(k); return v && v->isNum() ? std::optional<double>(v->n) : std::nullopt; };
+  auto l = edge("left"), t = edge("top"), r = edge("right"), bo = edge("bottom"), w = edge("width"), h = edge("height");
+  double x0 = b.x - l.value_or(0), y0 = b.y - t.value_or(0), x1 = b.x + b.w + r.value_or(0), y1 = b.y + b.h + bo.value_or(0);
+  if (w) {
+    if (!l) x0 = x1 - *w;
+    else if (!r) x1 = x0 + *w;
+  }
+  if (h) {
+    if (!t) y0 = y1 - *h;
+    else if (!bo) y1 = y0 + *h;
+  }
+  return {x0, y0, std::max(0.0, x1 - x0), std::max(0.0, y1 - y0)};
+}
+
 // Integers arrive as JSON doubles from untrusted producers; only whole, finite values within
 // the exactly-representable range are accepted, so the cast below can never overflow.
 std::optional<long long> asInt(const Json *j) {
@@ -718,6 +736,10 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
         break;
       }
     }
+    // Its icon, text and close button are part of it (their owners are plain Views and Texts).
+    for (long a = hostParent[i]; a >= 0 && !reactNodes[i].get("devOverlay"); a = hostParent[(size_t)a]) {
+      if (auto dv = reactNodes[(size_t)a].get("devOverlay")) reactNodes[i].set("devOverlay", *dv);
+    }
   }
 
   struct HostGeom {
@@ -1017,6 +1039,8 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
         long h = hostOfView((size_t)k);
         for (auto &g : gs->a) {
           if (!truthy(g.get("enabled")) && g.get("enabled")) continue;
+          // A hitSlop that leaves the point out: this handler never sees the touch.
+          if (auto hs = g.get("hitSlop"); hs && hs->isObj() && lm.nodes[(size_t)k].vis && !slopRect(*lm.nodes[(size_t)k].vis, *hs).contains(x, y)) continue;
           auto ks = str(g.get("kind"));
           std::string kind = ks ? *ks : "other";
           bool continuous = truthy(g.get("continuous"));
@@ -1515,6 +1539,7 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
     std::unordered_map<size_t, std::string> nativeTapHosts;
     std::unordered_map<size_t, std::vector<std::string>> dragKinds;
     std::unordered_map<size_t, const Json *> dragOffsets;
+    std::unordered_map<size_t, std::pair<const Json *, uitq::layers::Box>> dragSlop;
     for (size_t k = 0; k < lm.nodes.size(); k++) {
       const Json *gs = lm.nodes[k].node ? lm.nodes[k].node->get("gestures") : nullptr;
       if (!gs || !gs->isArr()) continue;
@@ -1529,6 +1554,7 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
         else if (!tapTaker && !kind.empty() && (!g.get("enabled") || truthy(g.get("enabled")))) {
           dragKinds[(size_t)h].push_back(kind);
           if (auto off = g.get("offsets"); off && off->isObj()) dragOffsets[(size_t)h] = off;
+          if (auto hs = g.get("hitSlop"); hs && hs->isObj() && lm.nodes[k].vis) dragSlop[(size_t)h] = {hs, slopRect(*lm.nodes[k].vis, *hs)};
         }
       }
     }
@@ -1573,6 +1599,13 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
         if (auto it = lm.byTag.find(*t); it != lm.byTag.end() && lm.nodes[it->second].vis) {
           auto &v = *lm.nodes[it->second].vis;
           e.set("visibleRect", Rect{v.x, v.y, v.w, v.h}.json());
+          // Where it takes a drag that starts there: the visible part its hitSlop leaves.
+          if (auto sl = dragSlop.find(i); sl != dragSlop.end()) {
+            e.set("hitSlop", *sl->second.first);
+            auto &b = sl->second.second;
+            double x0 = std::max(v.x, b.x), y0 = std::max(v.y, b.y), x1 = std::min(v.x + v.w, b.x + b.w), y1 = std::min(v.y + v.h, b.y + b.h);
+            e.set("hitRect", Rect{x0, y0, std::max(0.0, x1 - x0), std::max(0.0, y1 - y0)}.json());
+          }
         }
       }
       dragHosts.push(std::move(e));

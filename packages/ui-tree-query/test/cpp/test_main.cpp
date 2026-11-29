@@ -850,14 +850,39 @@ TEST(touchmap_lists_continuous_gestures_with_their_offsets) {
   CHECK_EQ(str(d.get("inScrollView")), "budgets-scroll");
 }
 
+TEST(a_pan_hit_slop_that_leaves_out_the_edge_takes_no_drag_there) {
+  // The budgets month pan has hitSlop {left: -24}: an edge swipe from x=2 never reaches it.
+  std::string gest = R"(,"gestures":[{"kind":"pan","tag":3,"enabled":true,"continuous":true,"hitSlop":{"left":-24},"offsets":{"activeOffsetXStart":-12,"activeOffsetXEnd":12}}])";
+  std::string native = screenAt(3, nv(10, 0, 0, 400, 800, "", nv(11, 0, 0, 400, 600, gest, nv(12, 0, 0, 400, 600))));
+  std::string r = react({fiber(-1, 3, nullptr, 0, "null"),
+                         fiber(0, 5, "RCTView", 10, R"({"testID":"screen"})", arr4(0, 0, 400, 800)),
+                         fiber(1, 5, "RNGestureHandlerDetector", 11, "{}", arr4(0, 0, 400, 600)),
+                         fiber(2, 5, "RCTView", 12, R"({"testID":"budgets-content"})", arr4(0, 0, 400, 600))});
+  Json tm = query("touchmap", "{}", native, r);
+  const Json *dh = tm.get("dragHosts");
+  CHECK(dh && dh->isArr() && dh->a.size() == 1);
+  if (!dh || dh->a.empty()) return;
+  CHECK_EQ(num(at(&dh->a[0], {"hitRect", "x"})), 24);
+  CHECK_EQ(num(at(&dh->a[0], {"hitRect", "w"})), 376);
+  auto takers = [&](const char *at) {
+    Json l = query("layers", at, native, r);
+    const Json *d = ::at(&l, {"touch", "dragTakers"});
+    return d && d->isArr() ? d->a.size() : 0;
+  };
+  CHECK_EQ(takers(R"({"at":{"x":2,"y":300}})"), 0u);
+  CHECK_EQ(takers(R"({"at":{"x":100,"y":300}})"), 1u);
+}
+
 TEST(the_logbox_toast_is_a_dev_overlay_not_an_app_touchable) {
-  std::string native = screenAt(3, nv(1, 0, 0, 400, 800, "", nv(10, 0, 0, 400, 800, "", nv(11, 20, 100, 200, 40)) + "," + nv(20, 10, 700, 380, 48)));
+  std::string native = screenAt(3, nv(1, 0, 0, 400, 800, "", nv(10, 0, 0, 400, 800, "", nv(11, 20, 100, 200, 40)) + "," + nv(20, 10, 700, 380, 48, "", nv(21, 350, 710, 20, 20))));
   std::string r = react({fiber(-1, 3, nullptr, 0, "null"),
                          fiber(0, 5, "RCTView", 10, R"({"testID":"screen"})", arr4(0, 0, 400, 800)),
                          fiber(1, 5, "RCTView", 11, R"({"testID":"buy"})", arr4(20, 100, 200, 40), R"(,"handlers":["onPress"])"),
                          fiber(-1, 3, nullptr, 0, "null"),
                          fiber(3, 0, "LogBoxNotificationContainer", 0, "null"),
-                         fiber(4, 5, "RCTView", 20, "{}", arr4(10, 700, 380, 48), R"(,"handlers":["onPress"])")});
+                         fiber(4, 5, "RCTView", 20, "{}", arr4(10, 700, 380, 48), R"(,"handlers":["onPress"])"),
+                         // Its close button: a plain host inside it, no LogBox owner of its own.
+                         fiber(5, 5, "RCTView", 21, "{}", arr4(340, 10, 20, 20), R"(,"handlers":["onPress"])")});
   Json tm = query("touchmap", "{}", native, r);
   CHECK(tm.get("nodes") && tm.get("nodes")->a.size() == 1);  // only the app's own touchable
   CHECK_EQ(str(at(&tm, {"devOverlay", "what"})), "React Native LogBox toast (dev only)");
@@ -2323,6 +2348,17 @@ TEST(motion_declared_vs_rendered_lag_and_applied) {
   late.watched = {"sheet"};
   CHECK(hasFinding(tr::analyze(late), "first-seen-moving"));
   CHECK(!hasFinding(tr::analyze(u), "first-seen-moving"));
+  // Mounted right where its motion starts (a pushed screen at 390 on its first frame): seen from the start.
+  tr::Event born;
+  born.t = late.events.empty() ? 150 : late.events.front().t - iv;
+  born.kind = tr::KNative;
+  born.name = "sheet";
+  tr::Value bv;
+  bv.type = tr::FStr;
+  bv.str = "mounted";
+  born.fields.emplace_back("event", bv);
+  late.events.insert(late.events.begin(), born);
+  CHECK(!hasFinding(tr::analyze(late), "first-seen-moving"));
   // A real shortfall: the screen stops at 40 while the worklet settles at 0.
   tr::Decoded f = sim::run({{100, 450, 392, 0, sim::cubicOut()}}, dec);
   tr::Decoded fr = sim::run({{100 + 2 * iv, 450, 392, 40, sim::cubicOut()}}, ren);
@@ -2604,9 +2640,9 @@ std::vector<gs::Action> tail(std::vector<gs::Action> as) {
 TEST(gesture_tap_swipe_and_easing) {
   auto tap = player(R"({"strokes":[{"points":[{"t":0,"x":10,"y":20},{"t":80,"x":10,"y":20}]}]})");
   CHECK_EQ(kinds(tap.step(0)), "down1 ");
-  auto still = tap.step(40);  // held still: still reported (120 Hz samples), at the same place
-  CHECK_EQ(kinds(still), "move move move move move ");
-  CHECK(still.back().t == 40 && still.back().fingers[0].x == 10 && still.back().fingers[0].y == 20);
+  auto still = tap.step(40);  // held still: still reported on the 120 Hz clock, at the same place
+  CHECK_EQ(kinds(still), "move move move move ");
+  CHECK(std::abs(still.back().t - 100.0 / 3) < 1e-6 && still.back().fingers[0].x == 10 && still.back().fingers[0].y == 20);
   CHECK(!tap.done());
   auto up = tap.step(100);
   CHECK(kinds(up).size() >= 9 && kinds(up).substr(kinds(up).size() - 9) == "move up1 ");  // at its last point, then it lifts

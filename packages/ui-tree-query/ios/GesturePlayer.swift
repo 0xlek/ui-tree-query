@@ -215,7 +215,7 @@ final class GesturePlayer: NSObject {
       let ending = phase == .ended || phase == .cancelled
       hidFingers.append((id: id, location: p, touching: !ending, moved: phase == .moved, changed: phase == .began || ending))
     }
-    send(involved, in: w, hid: TouchInjector.hidHandEvent(hidFingers))
+    send(involved, in: w, hid: TouchInjector.hidHandEvent(hidFingers, at: timestamp))
     events += 1
     if type == "up" || type == "cancel" {
       touches.removeValue(forKey: pointer)

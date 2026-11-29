@@ -112,3 +112,22 @@ test('a uniform overlap stack is said once, not as each sibling covering it', ()
   assert.match(out, /uniform overlap 8 pt ×3 along x with its siblings/);
   assert.doesNotMatch(out, /opaque av-1/);
 });
+
+test('styleChanges keeps two copies of a test id apart (a screen pushed twice)', () => {
+  const nodes = (bg) => ({ result: { nodes: [
+    { testID: 'screen', tag: 10, native: { backgroundColor: '#FFFFFFFF' } },
+    { testID: 'screen', tag: 20, native: { backgroundColor: bg } },
+  ] } });
+  assert.deepEqual(L.styleChanges(nodes('#000000FF'), nodes('#000000FF')), []);
+  const ch = L.styleChanges(nodes('#000000FF'), nodes('#FF0000FF'));
+  assert.equal(ch.length, 1);
+  assert.equal(ch[0].tag, 20);
+});
+
+test('covered prints a dev overlay once per element, not each of its views', () => {
+  const plain = new Proxy({}, { get: () => (s) => s });
+  const dev = 'React Native LogBox toast (dev only)';
+  const out = L.covered({ device: 'd', result: { nodes: [{ testID: 'tab-bar', type: 'RCTView', rect: { x: 0, y: 0, w: 10, h: 10 }, coverage: { opaque: 0.5, by: [
+    { opaque: true, devOverlay: dev, view: 'V', order: 191, share: 0.5 }, { opaque: true, devOverlay: dev, view: 'V', order: 192, share: 0.5 }, { opaque: true, devOverlay: dev, view: 'T', order: 199, share: 0.2 }] } }] } }, plain);
+  assert.equal(out.split('\n').filter((l) => /^    .*LogBox/.test(l)).length, 1);
+});

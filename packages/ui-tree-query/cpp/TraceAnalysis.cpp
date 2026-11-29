@@ -765,7 +765,11 @@ Json analyze(const Decoded &d) {
     if (s.source == "view" && s.pts.size() >= 2) {
       double eps = std::max(d.pixel, 1e-3);
       const Pt &p0 = s.pts[0], &p1 = s.pts[1];
-      if (std::fabs(p1.v - p0.v) > eps && p1.t - p0.t <= 3 * interval && p0.t > 2 * interval) {
+      // Sampled from the frame it appeared in (a pushed screen starts at 390, its first sample):
+      // its motion was seen from the start.
+      bool fromMount = false;
+      for (double t : mounts[s.target]) fromMount = fromMount || (p0.t >= t - 1e-6 && p0.t - t <= 2.5 * interval);
+      if (!fromMount && std::fabs(p1.v - p0.v) > eps && p1.t - p0.t <= 3 * interval && p0.t > 2 * interval) {
         j.set("firstSeenMoving", Json::boolean(true));
         findings.push_back({"info", "first-seen-moving", s.target + "." + s.prop,
                             "first seen already moving (at " + fmt(r3(p0.v)) + "): the start of its motion was not recorded", p0.t});

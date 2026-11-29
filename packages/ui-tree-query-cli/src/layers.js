@@ -57,6 +57,14 @@ function touchLines(t, c) {
   return out;
 }
 
+/** Coverers with a dev overlay's views folded into one row (the largest share). */
+function devOnce(by) {
+  const dev = by.filter((b) => b.devOverlay);
+  if (dev.length < 2) return by;
+  const top = dev.reduce((a, b) => (b.share > a.share ? b : a));
+  return by.filter((b) => !b.devOverlay || b === top);
+}
+
 /** `uitq covered`: elements drawn over, overlays, z conflicts. */
 function covered(res, c, { allowed = 0 } = {}) {
   const r = (res && res.result) || {};
@@ -69,7 +77,7 @@ function covered(res, c, { allowed = 0 } = {}) {
     const maybe = cv.unknown > 0 ? c.yellow(`${pct(cv.unknown)} under content whose transparency is unknown (image, video, Skia, web): may be hidden`) : '';
     lines.push(`${c.cyan(n.testID || n.type)} ${c.dim(n.type || '')} ${rect(n.rect)}  ${[hidden, maybe].filter(Boolean).join(', ')}${(cv.opaque > 0 || cv.unknown > 0) && cv.translucent > 0 ? `, ${pct(cv.translucent)} tinted` : ''}`);
     if (n.stack) lines.push(c.dim(`    uniform overlap ${n.stack.overlap} pt ×${n.stack.count} along ${n.stack.axis} with its siblings (a stack, likely intended: --allow '${n.testID || n.type}' accepts it)`));
-    else for (const b of cv.by || []) lines.push(`    ${b.opaque ? c.red('opaque') : b.unknown ? c.yellow('unknown opacity') : 'translucent'} ${who(b)} ${c.dim(`${b.view} #${b.order}`)} over ${pct(b.share)} of it`);
+    else for (const b of devOnce(cv.by || [])) lines.push(`    ${b.opaque ? c.red('opaque') : b.unknown ? c.yellow('unknown opacity') : 'translucent'} ${who(b)} ${c.dim(`${b.view} #${b.order}`)} over ${pct(b.share)} of it`);
   }
   // A dev overlay over app content is the tester's setup, not the app: said once.
   const dev = nodes.flatMap((n) => ((n.coverage || {}).by || []).filter((b) => b.devOverlay));
@@ -84,13 +92,17 @@ function covered(res, c, { allowed = 0 } = {}) {
   return `${res.device} · covered\n${lines.join('\n')}`;
 }
 
-/** Native style changes between two `styles` replies, per element (by test id, else tag). */
+/**
+ * Native style changes between two `styles` replies, per element: matched by native tag (two copies
+ * of a test id, a pushed screen twice, are different elements), else by test id. An element whose
+ * native view was not read in one of them (a detached copy) has nothing to compare.
+ */
 function styleChanges(before, after) {
-  const key = (n) => n.testID || `#${n.tag}`;
-  const prev = new Map(((before && before.result && before.result.nodes) || []).map((n) => [key(n), flatten(n.native)]));
+  const key = (n) => (Number.isInteger(n.tag) ? `#${n.tag}` : n.testID);
+  const prev = new Map(((before && before.result && before.result.nodes) || []).filter((n) => n.native).map((n) => [key(n), flatten(n.native)]));
   const changes = [];
   for (const n of (after && after.result && after.result.nodes) || []) {
-    const was = prev.get(key(n));
+    const was = n.native && prev.get(key(n));
     if (!was) continue;
     const now = flatten(n.native);
     const diff = [];
@@ -101,7 +113,7 @@ function styleChanges(before, after) {
       const same = fin(a) && fin(b) ? Math.abs(a - b) < 0.005 : JSON.stringify(stable(a)) === JSON.stringify(stable(b));
       if (!same) diff.push({ prop: k, from: a, to: b });
     }
-    if (diff.length) changes.push({ id: key(n), testID: n.testID, tag: n.tag, type: n.type, diff });
+    if (diff.length) changes.push({ id: n.testID || `#${n.tag}`, testID: n.testID, tag: n.tag, type: n.type, diff });
   }
   return changes;
 }

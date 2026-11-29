@@ -113,6 +113,9 @@ object GesturePlayer {
     // state each one went through.
     private val watched = ArrayList<Triple<Any, String, String>>()
     private val states = LinkedHashMap<Any, ArrayList<String>>()
+    // A handler keeps its last state (ended, failed) until a touch reaches it again: one this
+    // gesture never reached must not report the previous gesture's state.
+    private val initial = HashMap<Any, String?>()
 
     // Every view under the finger (not only the topmost child: React Native's full-screen
     // DebuggingOverlay sits on top of the app and takes no touches).
@@ -121,13 +124,20 @@ object GesturePlayer {
       val loc = IntArray(2).also { v.getLocationOnScreen(it) }
       if (x < loc[0] || y < loc[1] || x >= loc[0] + v.width || y >= loc[1] + v.height) return
       val label = (v.getTag(com.facebook.react.R.id.react_test_id) as? String) ?: v.javaClass.simpleName
-      for ((h, kind) in Rngh.handlers(v)) watched.add(Triple(h, "gesture handler $kind", label))
+      for ((h, kind) in Rngh.handlers(v)) {
+        watched.add(Triple(h, "gesture handler $kind", label))
+        initial[h] = Rngh.stateName(h)
+      }
       if (v is android.view.ViewGroup) for (i in 0 until v.childCount) watch(v.getChildAt(i), x, y, depth + 1)
     }
 
     fun sampleStates() {
       for ((h, _, _) in watched) {
-        val name = Rngh.stateName(h) ?: continue
+        val name = Rngh.stateName(h)
+        if (name == null || (states[h] == null && name == initial[h])) {
+          if (name != initial[h]) initial[h] = name
+          continue
+        }
         val list = states.getOrPut(h) { ArrayList() }
         if (list.lastOrNull() != name) list.add(name)
       }
@@ -139,7 +149,7 @@ object GesturePlayer {
       val out = JSONArray()
       for ((h, kind, view) in watched) {
         val st = states[h] ?: continue
-        out.put(JSONObject().put("kind", kind).put("view", view).put("states", JSONArray(st)).put("took", "active" in st || "ended" in st))
+        out.put(JSONObject().put("kind", kind).put("view", view).put("states", JSONArray(st)).put("took", "active" in st || ("ended" in st && kind == "gesture handler tap")))
       }
       return out
     }

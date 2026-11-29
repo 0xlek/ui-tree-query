@@ -28,7 +28,9 @@ function dragLines(drags, { platform } = {}) {
     const vertical = !o || o.activeOffsetYStart !== undefined || o.activeOffsetYEnd !== undefined || (o.activeOffsetXStart === undefined && o.activeOffsetXEnd === undefined);
     const pan = (d.gestures || []).includes('pan');
     if (pan && d.inScrollView && vertical) notes.push(`competes with scroll view ${d.inScrollView} for vertical drags`);
-    if (pan && platform === 'ios' && horizontal && d.visibleRect && d.visibleRect.x < 20) notes.push('reaches the left edge: competes with the back swipe');
+    const area = d.hitRect || d.visibleRect;
+    if (d.hitRect && d.visibleRect && d.hitRect.x - d.visibleRect.x >= 1) notes.push(`hitSlop leaves out the left ${n(d.hitRect.x - d.visibleRect.x)} pt`);
+    if (pan && platform === 'ios' && horizontal && area && area.x < 20) notes.push('reaches the left edge: competes with the back swipe');
     return `${name} (${(d.gestures || []).join(', ')})${notes.length ? `: ${notes.join('; ')}` : ''}`;
   });
 }

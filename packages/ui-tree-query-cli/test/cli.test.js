@@ -340,3 +340,63 @@ test('nav opens a deep link and waits until the route and screens settle; back s
   assert.equal(bad.code, 1);
   assert.match(bad.stderr, /Usage: uitq nav <deep link>/);
 });
+
+test('back that closes a sheet without changing the route says what it closed; iOS points a sheet to --dismiss', async (t) => {
+  const port = await freePort();
+  const server = await serve(port, tmpDir());
+  t.after(() => server.child.kill());
+  let open = true;
+  const app = await fakeApp(port, hello({ platform: 'android', os: 'Android 17' }), (m) => {
+    const ok = (result) => ({ type: 'response', id: m.id, ok: true, result });
+    if (m.cmd === 'route') return ok({ ok: true, found: true, focused: ['home'], navigators: [{ type: 'stack', index: 0, routes: [{ name: 'home' }] }] });
+    if (m.cmd === 'screens') return ok({ ok: true, screens: [] });
+    if (m.cmd === 'measure') return ok({ joined: [{ testID: 'home-title', status: 'visible' }, ...(open ? [{ type: 'ModalHostView', tag: 9, status: 'visible' }, { testID: 'budget-sheet', status: 'visible' }] : [])] });
+    if (m.cmd === 'back') { open = false; return ok({ ok: true, action: 'back' }); }
+    return ok({});
+  });
+  t.after(() => app.close());
+  await new Promise((r) => setTimeout(r, 100));
+  const b = await uitq(['back', '--port', String(port)]);
+  assert.equal(b.code, 0, b.stdout + b.stderr);
+  assert.match(b.stdout, /the route stayed; closed: budget-sheet/);
+  const j = await uitq(['back', '--force', '--json', '--port', String(port)]);
+  assert.equal(j.code, 1, j.stdout + j.stderr);
+  assert.equal(JSON.parse(j.stdout).result.closed, undefined);
+});
+
+test('press on an element of a screen that is not shown says to navigate there, not to scroll', async (t) => {
+  const port = await freePort();
+  const server = await serve(port, tmpDir());
+  t.after(() => server.child.kill());
+  const app = await fakeApp(port, hello(), (m) => {
+    const ok = (result) => ({ type: 'response', id: m.id, ok: true, result });
+    if (m.cmd === 'measure') return ok({ joined: [{ testID: 'tab-profile', tag: 3, status: 'detached', native: { screenFrame: { x: 0, y: 700, w: 80, h: 40 } } }] });
+    return ok({});
+  });
+  t.after(() => app.close());
+  await new Promise((r) => setTimeout(r, 100));
+  const r = await uitq(['press', 'tab-profile', '--port', String(port)]);
+  assert.equal(r.code, 1, r.stdout + r.stderr);
+  assert.match(r.stderr, /Navigate to its screen first/);
+  assert.doesNotMatch(r.stderr, /Scroll it into view/);
+});
+
+test('measure of a test id that does not exist exits 2; squeezed with visible matches that fit gives no visibility hint', async (t) => {
+  const port = await freePort();
+  const server = await serve(port, tmpDir());
+  t.after(() => server.child.kill());
+  const app = await fakeApp(port, hello(), (m) => {
+    const ok = (result) => ({ type: 'response', id: m.id, ok: true, result });
+    const want = m.params && m.params.match && m.params.match.testID;
+    if (m.cmd === 'measure') return ok({ joined: want === 'title' ? [{ testID: 'title', tag: 3, status: 'visible' }] : [] });
+    if (m.cmd === 'squeezed') return ok({ nodes: [] });
+    return ok({});
+  });
+  t.after(() => app.close());
+  await new Promise((r) => setTimeout(r, 100));
+  const r = await uitq(['measure', '--testID', 'no-such-id', '--port', String(port)]);
+  assert.equal(r.code, 2, r.stdout + r.stderr);
+  const s = await uitq(['squeezed', '--testID', 'title', '--port', String(port)]);
+  assert.equal(s.code, 0, s.stdout + s.stderr);
+  assert.doesNotMatch(s.stdout, /No visible matches/);
+});

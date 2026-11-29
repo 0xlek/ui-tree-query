@@ -364,7 +364,10 @@ final class NativeTreeTests: XCTestCase {
     // ellipsizeMode clip with one line: cut, no ellipsis.
     let clipMode = rnParagraph(long, frame: CGRect(x: 0, y: 160, width: 120, height: 22), maxLines: 1, mode: 0)
     clipMode.tag = 5
-    for v in [one, free, clipped, clipMode] { w.addSubview(v) }
+    // One short line in a box shorter than the line (a pinned height with padding): drawn, cut at the bottom.
+    let low = rnParagraph("Title", frame: CGRect(x: 0, y: 200, width: 200, height: 12), maxLines: 0)
+    low.tag = 6
+    for v in [one, free, clipped, clipMode, low] { w.addSubview(v) }
     let snap = snapshot(w)
     let tm = { (tag: Int) in self.find(snap, tag: tag)?["textMetrics"] as? [String: Any] }
     XCTAssertEqual(NativeTree.paragraphAttributes(one)?.maxLines, 1)
@@ -377,6 +380,8 @@ final class NativeTreeTests: XCTestCase {
     XCTAssertEqual(tm(4)?["ellipsized"] as? Bool, false)
     XCTAssertEqual(tm(5)?["truncated"] as? Bool, true, "\(String(describing: tm(5)))")
     XCTAssertEqual(tm(5)?["ellipsized"] as? Bool, false)
+    XCTAssertEqual(tm(6)?["truncated"] as? Bool, true, "\(String(describing: tm(6)))")
+    XCTAssertEqual(tm(6)?["ellipsized"] as? Bool, false)
     XCTAssertNil(NativeTree.paragraphAttributes(UIView()))
   }
 

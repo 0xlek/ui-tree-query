@@ -443,8 +443,11 @@ enum NativeTree {
       var last = NSRange(location: NSNotFound, length: 0)
       var drawnEnd = 0
       var clipped = false
-      lm.enumerateLineFragments(forGlyphRange: shown) { _, _, _, r, _ in
+      var cutBelow = false
+      lm.enumerateLineFragments(forGlyphRange: shown) { frag, _, _, r, _ in
         drawn += 1
+        // A line taller than what is left of the box is drawn anyway and cut at its bottom edge.
+        if frag.maxY > content.height + 1 { cutBelow = true }
         last = r
         drawnEnd = max(drawnEnd, NSMaxRange(r))
         // TextKit clamps a clip-mode line's rects to the container (and puts all the remaining text in
@@ -460,7 +463,7 @@ enum NativeTree {
       }
       let ellipsized = last.location != NSNotFound && lm.truncatedGlyphRange(inLineFragmentForGlyphAt: last.location).location != NSNotFound
       let drawnChars = lm.characterRange(forGlyphRange: NSRange(location: 0, length: drawnEnd), actualGlyphRange: nil)
-      out["truncated"] = NSMaxRange(drawnChars) < storage.length || ellipsized || (clipped && !ellipsized)
+      out["truncated"] = NSMaxRange(drawnChars) < storage.length || ellipsized || (clipped && !ellipsized) || cutBelow
       out["ellipsized"] = ellipsized
       out["renderedLines"] = drawn
       out["layoutSource"] = "react-native-layout"

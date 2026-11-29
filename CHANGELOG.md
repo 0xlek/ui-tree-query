@@ -3,6 +3,56 @@
 User-visible changes of @0xlek/ui-tree-query and @0xlek/ui-tree-query-cli, newest first. IDs refer to
 the canary.21 audit (A = bug, B = feature, C = gestures).
 
+## 0.1.0-canary.23
+
+Fixes from the canary.22 test drive (numbers are the report's "where uitq misjudged" items).
+
+### Gestures
+- 5: iOS flings carry the speed they were played at again (a 1333 pt/s fling coasted 0, 113 or
+  177 pt; now the same distance every run). The finger is sampled on the digitizer's own clock only
+  (multiples of 1/sampleHz, no extra sample at each frame's time, which jitter put a fraction of a
+  millisecond after the previous one), and each iOS HID event carries its sample's time instead of
+  the time it was sent. Touch event rates now read the true sampling rate (about 132/s for 150 ms at
+  120 Hz, with the down and up).
+- 1: `swipe`, `pinch`, `gesture` and `press --taps` read the screen until it holds still (up to 3 s)
+  before saying what changed, so a pager snapping to the next page reports the new text, not the
+  half-way state. JSON `changes.still` is false when it was still moving.
+- 2: Gesture Handler `hitSlop` is read on both platforms. A drag that starts outside a handler's
+  hit area is not given to it ("a drag starting there goes to ..."), and `touches` no longer says a
+  pan whose hitSlop leaves out the left edge competes with the back swipe; it names the left-out part.
+  touchmap JSON: `dragHosts[].hitSlop`, `hitRect`.
+- 2: when the platform recorded who took a gesture, that is printed instead of the layout's guess.
+- 3: Android reports a Gesture Handler handler that only began (touched, never recognised) as
+  `began`, not `active`, and no longer repeats the previous gesture's state for a handler this one
+  never reached. Two taps over a pan no longer read "taken by gesture handler pan".
+
+### Actions
+- 4: `back` that closes a sheet or Modal without changing the route says what closed
+  ("the route stayed; closed: budget-sheet") and exits 0. JSON `closed`.
+- 4: with a Modal open over the first screen, Android `back` is sent (the back key closes it); on
+  iOS it refuses and points to `swipe <sheet> --dismiss` (a page sheet closes by a swipe down).
+- 10: `press` (and `swipe` / `pinch` on an element) on an element of a screen that is not shown
+  says to navigate there, like `tap`, and exits 1.
+
+### Verdicts
+- 6: iOS reports text cut at the bottom when its line is taller than what is left of a pinned
+  box ("needs h 42, has 34"), as Android does.
+- 12: Android SVG lines get the height (or width) of their stroke, not one pixel.
+- 9: `press` compares styles per native view: two copies of a test id no longer print "X → -" for
+  every element.
+- 11: `squeezed --testID` with matches on screen that all fit no longer says "No visible matches".
+- 13: `measure` / `fits` / `squeezed` / `styles` of a test id that does not exist exit 2, like
+  `tap` and `press`.
+- A15: the LogBox toast's icon, text and close button count as the toast; `covered` prints one
+  toast row per element.
+
+### Traces
+- 7: no `first-seen-moving` for a view sampled from the frame it appeared in (a pushed screen at
+  its start position).
+- 8 (iOS): when a watched view leaves the window while its react-native-screens screen is still
+  on screen (a pop slides a snapshot), the screen is sampled in its place until it leaves, so the
+  slide-out is recorded in the same series. Event `drawn-by-screen` marks the switch.
+
 ## 0.1.0-canary.22
 
 ### Verdicts and actions

@@ -1,3 +1,4 @@
+import ObjectiveC
 import UIKit
 
 /// What react-native-gesture-handler (and native controls) attach to a view: React Native's touch
@@ -21,6 +22,22 @@ enum Rngh {
     o.responds(to: NSSelectorFromString(key)) ? o.value(forKey: key) : nil
   }
 
+  /// Where a handler takes touches, relative to its view (pt): left, top, right, bottom widen it
+  /// (negative shrinks it), width / height fix its size. RNGestureHandler keeps it in a C struct
+  /// ivar (six CGFloats, NaN when unset), read only when its type encoding is that struct.
+  static func hitSlop(_ h: NSObject) -> [String: Any]? {
+    guard let ivar = class_getInstanceVariable(type(of: h), "_hitSlop"),
+          let enc = ivar_getTypeEncoding(ivar), String(cString: enc).hasPrefix("{RNGHHitSlop=dddddd}") else { return nil }
+    let base = Unmanaged.passUnretained(h).toOpaque().advanced(by: ivar_getOffset(ivar))
+    let v = base.assumingMemoryBound(to: Double.self)
+    // Struct order: top, left, bottom, right, width, height.
+    var out: [String: Any] = [:]
+    for (i, k) in ["top", "left", "bottom", "right", "width", "height"].enumerated() where v[i].isFinite {
+      out[k] = v[i]
+    }
+    return out.isEmpty ? nil : out
+  }
+
   static func entry(_ h: NSObject, _ r: UIGestureRecognizer?) -> [String: Any] {
     var e: [String: Any] = [
       "kind": kind(h),
@@ -39,6 +56,7 @@ enum Rngh {
       }
       if !offsets.isEmpty { e["offsets"] = offsets }
     }
+    if let hs = hitSlop(h) { e["hitSlop"] = hs }
     if let r, r.responds(to: NSSelectorFromString("numberOfTaps")) {
       e["taps"] = (r.value(forKey: "numberOfTaps") as? NSNumber)?.intValue ?? 1
       if r.responds(to: NSSelectorFromString("minPointers")) { e["pointers"] = (r.value(forKey: "minPointers") as? NSNumber)?.intValue ?? 1 }

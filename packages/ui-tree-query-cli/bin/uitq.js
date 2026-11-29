@@ -10,7 +10,7 @@ const { createServer } = require('../src/server');
 const { query: rawQuery, api } = require('../src/client');
 const { incomplete } = require('../src/complete');
 const alignFmt = require('../src/align');
-const { chooseCopy } = require('../src/target');
+const { chooseCopy, reachAdvice } = require('../src/target');
 const { dragLines } = require('../src/drags');
 const afterDiff = require('../src/after');
 const settleNav = require('../src/settle');
@@ -445,7 +445,8 @@ async function main() {
       const r = j.native && j.native.screenVisibleRect;
       if (!(r && r.w > 0 && r.h > 0)) {
         const f = j.native && j.native.screenFrame;
-        throw new Error(`"${id}" is ${j.status || 'not visible'}${f ? ` (at y ${Math.round(f.y * 10) / 10}, height ${Math.round(f.h * 10) / 10})` : ''}: nothing of it is on screen to touch. Scroll it into view first (uitq scroll <scroll view testID> --y <offset>).`);
+        const where = j.status === 'detached' ? ' (on a screen that is not shown: an inactive tab, or under another screen)' : f ? ` (at y ${Math.round(f.y * 10) / 10}, height ${Math.round(f.h * 10) / 10})` : '';
+        throw refusal(`"${id}" is ${j.status || 'not visible'}${where}: nothing of it is on screen to touch. ${reachAdvice(j.status)}.`, { status: j.status });
       }
       return { at: { x: r.x + r.w / 2, y: r.y + r.h / 2 }, node: j, tag: j.tag, device: m.device };
     };
@@ -528,15 +529,25 @@ async function main() {
         settled = next;
         if (same) break;
       }
+      // Read again until the screen holds still (an animation the gesture started, like a pager
+      // snapping to the next page, would otherwise be reported half-way).
       targetGone = false;
-      const lookAfter = await look();
+      let lookAfter = await look();
+      let still = false;
+      for (const t0 = Date.now(); Date.now() - t0 < 3000;) {
+        targetGone = false;
+        const next = await look();
+        still = next.state.key === lookAfter.state.key;
+        lookAfter = next;
+        if (still) break;
+      }
       const frameAfter = lookAfter.frame;
       const changes = afterDiff.diff(lookBefore.state, lookAfter.state);
       return { device: res.device, gesture: r, scroll: before.map((b) => {
         const rel = atRelease.find((x) => x.tag === b.tag);
         const end = settled.find((x) => x.tag === b.tag);
         return { id: b.id, before: b.offset, atRelease: rel && rel.offset, after: end && !end.gone ? end.offset : undefined, gone: !!(end && end.gone) };
-      }), frame: target ? { before: frameBefore, after: frameAfter, gone: targetGone } : undefined, dragTakers, changes };
+      }), frame: target ? { before: frameBefore, after: frameAfter, gone: targetGone } : undefined, dragTakers, changes: { ...changes, still } };
     };
     const playLines = (r, what, { scale = false } = {}) => {
       const { c } = format;
@@ -554,7 +565,8 @@ async function main() {
         lines.push(`  ${c.cyan(s.id)} scrolled ${dx ? `x ${r1(s.before.x)} → ${r1(s.after.x)} ` : ''}y ${r1(s.before.y)} → ${r1(s.after.y)}${dy || dx ? (fling >= 1 ? c.dim(` · kept moving ${r1(fling)} after release`) : '') : fling >= 1 ? c.dim(` (ended where it started: it was ${r1(fling)} away at release and came back, e.g. a bounce or a snap)`) : c.dim(' (did not move)')}`);
       }
       const still = r.scroll.length && r.scroll.every((s) => !s.gone && s.after && Math.abs(s.after.x - s.before.x) < 0.5 && Math.abs(s.after.y - s.before.y) < 0.5);
-      if ((r.dragTakers || []).length) lines.push((still ? c.yellow : c.dim)(`  a drag starting there goes to ${r.dragTakers.map((t) => `${layersFmt.who(t)} (${t.gesture})`).join(', ')}${still ? ': it took this one, not the scroll view' : ''}`));
+      // A guess from the layout; when the platform recorded who took the gesture, that is printed instead.
+      if ((r.dragTakers || []).length && !(r.gesture.recognizers || []).length) lines.push((still ? c.yellow : c.dim)(`  a drag starting there goes to ${r.dragTakers.map((t) => `${layersFmt.who(t)} (${t.gesture})`).join(', ')}${still ? ': it took this one, not the scroll view' : ''}`));
       if (r.frame && r.frame.gone) lines.push(c.yellow('  the target is gone after the gesture: the screen changed'));
       if (r.frame && r.frame.before && r.frame.after) {
         const b = r.frame.before, a = r.frame.after;
@@ -966,10 +978,23 @@ async function main() {
     }
     // Back with nothing to go back to leaves the app (Android) or does nothing: refused, unless --force.
     const isBack = cmd === 'back' || cmd === 'swipe';
+    // What is on screen, for a back that closes something without changing the route (a sheet, a
+    // Modal), and the Modal on top, if any.
+    const onScreen = async () => {
+      const m = await query({ port, device: dev, cmd: 'measure', params: { visibleOnly: true }, waitMs: 5000 });
+      const joined = (m.result && m.result.joined) || [];
+      const modal = joined.find((j) => /^(RCT)?ModalHostView$|^RNSModalScreen$/.test(String(j.type)) && j.status !== 'detached');
+      return { state: afterDiff.state(joined), modal: modal && (modal.testID || modal.type) };
+    };
+    const shown = isBack ? await onScreen() : null;
     if (isBack && !o.force) {
       const r = before.result || {};
       const canGoBack = (r.navigators || []).some((n) => n.index > 0);
-      if (!r.found || !canGoBack) {
+      // A Modal closes with Android's back key; on iOS a sheet closes by a swipe down, not the edge swipe.
+      if (shown.modal && /^ios/.test(dev) && (!r.found || !canGoBack)) {
+        throw refusal(`${dev} · ${shown.modal} is a sheet shown over ${settleNav.routeText(was)}: on iOS it closes by a swipe down, not the back swipe. Run uitq swipe <sheet testID> --dismiss, or add --force to send the back swipe anyway.`, { status: 'sheet' });
+      }
+      if (!shown.modal && (!r.found || !canGoBack)) {
         throw refusal(`${dev} · nothing to go back to (${r.found ? `${settleNav.routeText(was)} is the first screen of every navigator` : 'no navigator found'}): back would ${/^android/.test(dev) ? 'leave the app' : 'do nothing'}. Add --force to send it anyway.`, { status: 'first-screen' });
       }
     }
@@ -989,14 +1014,21 @@ async function main() {
     if (!action.result || action.result.ok !== true) throw new Error((action.result && action.result.error) || `${cmd} failed`);
     const st = await waitSettled(dev, limit);
     const changed = JSON.stringify(st.focused) !== JSON.stringify(was);
-    const result = { action: cmd, url: cmd === 'nav' ? positionals[1] : undefined, before: was, after: st.focused, changed, settled: st.settled, settledMs: st.settledMs };
+    // The route stayed, but back may have closed something in the screen (a sheet, a Modal).
+    let closed;
+    if (isBack && !changed) {
+      const d = afterDiff.diff(shown.state, (await onScreen()).state);
+      if (d.disappeared.length || d.screenChanged) closed = d.disappeared;
+    }
+    const result = { action: cmd, url: cmd === 'nav' ? positionals[1] : undefined, before: was, after: st.focused, changed, closed, settled: st.settled, settledMs: st.settledMs };
     if (!st.settled) process.exitCode = 1;
-    else if (isBack && !changed) process.exitCode = 1;
+    else if (isBack && !changed && !closed) process.exitCode = 1;
     if (o.json) return console.log(JSON.stringify({ device: dev, ok: true, result }, null, 2));
     const { c } = format;
     const how = st.settled ? `settled in ${st.settledMs} ms` : c.red(`not settled after ${st.settledMs} ms (still moving)`);
     let line = `${dev} · ${cmd}${result.url ? ` ${result.url}` : ''} · ${how} · ${settleNav.routeText(was)} → ${c.bold(settleNav.routeText(st.focused))}`;
-    if (!changed) line += c.yellow(isBack ? ' (nothing went back: the first screen, or the back gesture was taken)' : ' (the route did not change)');
+    if (closed) line += ` (the route stayed; closed: ${closed.slice(0, 6).join(', ')}${closed.length > 6 ? ` and ${closed.length - 6} more` : ''})`;
+    else if (!changed) line += c.yellow(isBack ? ' (nothing went back: the first screen, or the back gesture was taken)' : ' (the route did not change)');
     return console.log(line);
   }
 
@@ -1060,8 +1092,7 @@ async function main() {
                             detached: 'on a screen that is not shown: an inactive tab, or under another screen; navigate there first' };
       const reason = !j ? 'not found' : unreachable[j.status] ? `${j.status} (${unreachable[j.status]})` : null;
       if (reason && !o.force) {
-        const advice = { offscreen: 'Scroll it into view (uitq scroll <list> --dy …)', keyboard: 'Close the keyboard (uitq blur) or scroll it into view', covered: 'Close what covers it',
-                         detached: 'Navigate to its screen first', hidden: 'Show it first', flattened: 'Tap the element around it' }[j.status] || 'Bring it on screen';
+        const advice = reachAdvice(j.status);
         throw refusal(`${testID} is ${reason}: a user cannot tap it now, so tap refuses to call its onPress. ${advice}, or add --force.`, { status: j.status });
       }
       if (reason) warning = `${testID} is ${reason}; onPress was called anyway (--force)`;
@@ -1365,7 +1396,12 @@ async function main() {
   if (allowed) console.log(format.c.dim(`${allowed} allowed by --allow`));
   if (params.match && cmd !== 'ping') {
     const list = res.result && (res.result.joined || res.result.nodes || res.result.testIDs || res.result.react);
-    if (Array.isArray(list) && !list.length && !allowed) console.log(format.c.yellow(await emptyHint({ port, device: res.device, cmd, params })));
+    if (Array.isArray(list) && !list.length && !allowed) {
+      const hint = await emptyHint({ port, device: res.device, cmd, params });
+      if (hint) console.log(format.c.yellow(hint));
+      // Nothing with that test id exists at all: nothing could be judged, as tap and press say.
+      if (hint && hint.startsWith('No matches')) process.exitCode = 2;
+    }
   }
 }
 
@@ -1377,6 +1413,8 @@ async function emptyHint({ port, device, cmd, params }) {
   try {
     const all = await query({ port, device, cmd: 'measure', params: { ...params, visibleOnly: false }, waitMs: 5000 });
     const found = (all.result && all.result.joined) || [];
+    // Matches on screen: the list is empty because none of them has a problem (squeezed).
+    if (found.some((j) => ['visible', 'clipped', 'covered'].includes(j.status))) return null;
     if (found.length) {
       const by = {};
       for (const j of found) by[j.status] = (by[j.status] || 0) + 1;

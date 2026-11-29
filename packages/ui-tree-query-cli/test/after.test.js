@@ -20,3 +20,9 @@ test('a gesture report says what changed: a month swipe changes a label, a back 
   const none = after.diff(after.state([]), after.state([]));
   assert.match(after.lines(none, plain)[0], /nothing else on screen changed/);
 });
+
+test('a screen still moving gives a different key: frames are part of it', () => {
+  const at = (x) => [{ testID: 'month-label', status: 'visible', text: 'Nov', native: { screenFrame: { x, y: 10, w: 100, h: 20 } } }];
+  assert.notEqual(after.state(at(0)).key, after.state(at(40)).key);
+  assert.equal(after.state(at(40)).key, after.state(at(40.2)).key);
+});

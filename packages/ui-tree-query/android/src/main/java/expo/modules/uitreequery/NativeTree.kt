@@ -234,6 +234,27 @@ object NativeTree {
     return byPosition.withIndex().sortedWith(compareBy({ it.value.z }, { it.index })).map { it.value }
   }
 
+  /** react-native-svg's strokeWidth (an SVGLength, dp), or null. */
+  private fun svgStrokeWidth(v: View): Double? {
+    var c: Class<*>? = v.javaClass
+    while (c != null && c != Any::class.java) {
+      try {
+        val len = c.getDeclaredField("strokeWidth").apply { isAccessible = true }.get(v) ?: return null
+        var lc: Class<*>? = len.javaClass
+        while (lc != null && lc != Any::class.java) {
+          try { return (lc.getDeclaredField("value").apply { isAccessible = true }.get(len) as? Double)?.takeIf { it.isFinite() && it >= 0 } } catch (_: NoSuchFieldException) {}
+          lc = lc.superclass
+        }
+        return null
+      } catch (_: NoSuchFieldException) {
+      } catch (_: Throwable) {
+        return null
+      }
+      c = c.superclass
+    }
+    return null
+  }
+
   private fun walk(v: View, clip: RectF?, origin: FloatArray, sx: Float, sy: Float, d: Float, visibleOnly: Boolean, depth: Int, opacity: Float, order: IntArray): JSONObject? {
     val effectiveOpacity = opacity * (if (v.alpha.isFinite()) v.alpha else 1f)
     if (v.tag == FpsMeter.OVERLAY_TAG) return null
@@ -247,7 +268,9 @@ object NativeTree {
     // An SVG line along one axis has a zero-size view, but its stroke is drawn: give it the pixel
     // row (or column) it paints, as iOS's stroked frame does, so it is not reported off screen.
     if (v.javaClass.name.startsWith("com.horcrux.svg.") && (frame.width() > 0) != (frame.height() > 0)) {
-      if (frame.height() <= 0f) frame.inset(0f, -0.5f) else frame.inset(-0.5f, 0f)
+      // Half the stroke on each side (strokeWidth is in dp), at least half a pixel.
+      val half = maxOf(0.5f, ((svgStrokeWidth(v) ?: 0.0) * d / 2).toFloat())
+      if (frame.height() <= 0f) frame.inset(0f, -half) else frame.inset(-half, 0f)
     }
     val vis = RectF(frame)
     val hasVisible = !hidden && clip != null && vis.intersect(clip) && vis.width() > 0 && vis.height() > 0

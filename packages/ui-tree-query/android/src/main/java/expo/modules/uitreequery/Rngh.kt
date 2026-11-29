@@ -48,6 +48,29 @@ object Rngh {
     return if (out.length() > 0) out else null
   }
 
+  private val hitSlopField by lazy {
+    try {
+      Class.forName("com.swmansion.gesturehandler.core.GestureHandler").getDeclaredField("hitSlop").apply { isAccessible = true }
+    } catch (_: Throwable) {
+      null
+    }
+  }
+
+  /**
+   * Where a handler takes touches, relative to its view (dp): left, top, right, bottom widen it
+   * (negative shrinks it), width / height fix its size. Unset edges (NaN) are left out.
+   */
+  private fun hitSlop(h: Any): JSONObject? {
+    val a = (try { hitSlopField?.get(h) } catch (_: Throwable) { null } as? FloatArray) ?: return null
+    if (a.size < 6) return null
+    val d = android.content.res.Resources.getSystem().displayMetrics.density.takeIf { it > 0f } ?: 1f
+    val out = JSONObject()
+    for ((i, k) in listOf("left", "top", "right", "bottom", "width", "height").withIndex()) {
+      if (a[i].isFinite()) out.put(k, Math.round(a[i] / d * 100) / 100.0)
+    }
+    return if (out.length() > 0) out else null
+  }
+
   /** Gesture Handler handlers attached to a view, each with its kind (for watching their state). */
   fun handlers(v: View): List<Pair<Any, String>> {
     val regs = registries?.invoke() ?: return emptyList()
@@ -65,9 +88,13 @@ object Rngh {
     return out
   }
 
-  /** A handler's state by name: active, ended, failed or cancelled (null while undetermined). */
+  /**
+   * A handler's state by name: began (touched, not yet recognised), active, ended, failed or
+   * cancelled (null while undetermined).
+   */
   fun stateName(h: Any): String? = when (call(h, "getState") as? Int) {
-    2, 4 -> "active"  // BEGAN, ACTIVE
+    2 -> "began"
+    4 -> "active"
     5 -> "ended"
     1 -> "failed"
     3 -> "cancelled"
@@ -102,6 +129,7 @@ object Rngh {
           val entry = JSONObject().put("kind", kind).put("tag", tag).put("enabled", call(h, "isEnabled") != false)
             .put("continuous", kind != "button" && call(h, "isContinuous") == true)
           if (kind == "pan") panOffsets(h)?.let { entry.put("offsets", it) }
+          hitSlop(h)?.let { entry.put("hitSlop", it) }
           out.put(entry)
         }
       }

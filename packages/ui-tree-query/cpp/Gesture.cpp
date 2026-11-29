@@ -148,10 +148,13 @@ std::vector<Action> Player::step(double elapsed) {
     if (state_[i] == 0 && s.start() <= elapsed) due.push_back({s.start(), 1, i});
     if (state_[i] != 2 && s.end() <= elapsed) due.push_back({s.end(), 0, i});
   }
+  // Samples on the digitizer's own clock (multiples of sampleMs), never at frame times: frames
+  // jitter, and a sample a fraction of a millisecond after another makes velocity trackers (a scroll
+  // view's fling) misjudge the speed.
   if (lastStep_ >= 0) {
     const double dt = plan_.sampleMs;
     double from = std::max(lastStep_, elapsed - dt * kMaxSamplesPerStep);
-    for (double t = from + dt; t < elapsed - 1e-6; t += dt) due.push_back({t, 2, 0});
+    for (double k = std::floor(from / dt + 1e-6) + 1; k * dt <= elapsed + 1e-6; k++) due.push_back({k * dt, 2, 0});
   }
   std::stable_sort(due.begin(), due.end(), [](const Due &a, const Due &b) { return a.t != b.t ? a.t < b.t : a.type < b.type; });
   // An end and a down for the same stroke at the same time: the down comes first.
@@ -198,19 +201,11 @@ std::vector<Action> Player::step(double elapsed) {
     }
     out.push_back(std::move(a));
   }
-  // Where the fingers still down are now: reported on every frame while any finger is down, moved
-  // or not, as a digitizer does. A finger held still keeps producing samples, so velocity trackers
-  // see it stop (a release after a hold does not fling) instead of remembering the last motion.
-  std::vector<Finger> now = fingersAt(elapsed, -1);
-  bool sameInstantAsLast = !out.empty() && out.back().t == elapsed;
-  if (!now.empty() && elapsed > lastStep_ && !sameInstantAsLast) {
-    Action a;
-    a.type = Action::Move;
-    a.t = elapsed;
-    a.fingers = now;
-    out.push_back(std::move(a));
-  }
-  lastStep_ = elapsed;
+  // A finger down keeps producing samples on that clock, moved or not, as a digitizer does: velocity
+  // trackers see it stop (a release after a hold does not fling) instead of remembering the last motion.
+  // The clock runs on from the last thing sent; with no finger down, from now.
+  for (auto &a : out) lastStep_ = std::max(lastStep_, a.t);
+  if (lastStep_ < 0 || fingersAt(elapsed, -1).empty()) lastStep_ = std::max(lastStep_, elapsed);
   return out;
 }
 

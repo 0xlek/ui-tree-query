@@ -6,13 +6,22 @@
 function state(joined) {
   const ids = new Map();
   const screens = [];
+  const where = [];
   for (const j of joined || []) {
-    if (/^RNS(Modal)?Screen$/.test(String(j.type)) && j.native) screens.push(j.tag);
+    if (/^RNS(Modal)?Screen$/.test(String(j.type)) && j.native) {
+      screens.push(j.tag);
+      const f = j.native.screenFrame;
+      if (f) where.push(`s${j.tag}:${Math.round(f.x)},${Math.round(f.y)}`);
+    }
     if (typeof j.testID !== 'string' || ids.has(j.testID)) continue;
     if (!['visible', 'clipped', 'covered', 'keyboard'].includes(j.status)) continue;
     ids.set(j.testID, { text: typeof j.text === 'string' ? j.text : undefined });
+    const f = j.native && j.native.screenFrame;
+    if (f) where.push(`${j.testID}:${Math.round(f.x)},${Math.round(f.y)},${Math.round(f.w)},${Math.round(f.h)}`);
   }
-  return { ids, screens };
+  // Equal keys on two reads in a row: nothing moved, appeared or changed text in between.
+  const key = JSON.stringify([[...ids].map(([k, v]) => [k, v.text]), where]);
+  return { ids, screens, key };
 }
 
 /** {appeared, disappeared, textChanged, screenChanged} between two states. */
@@ -33,6 +42,7 @@ function lines(d, c, max = 8) {
   if (d.disappeared.length) out.push(`  disappeared: ${list(d.disappeared)}`);
   for (const t of d.textChanged.slice(0, max)) out.push(`  ${t.testID} text "${t.before ?? ''}" → "${t.after ?? ''}"`);
   if (!out.length) out.push(c.dim('  nothing else on screen changed (no test id appeared, disappeared or changed its text)'));
+  if (d.still === false) out.push(c.yellow('  the screen was still moving 3 s after the fingers lifted; read at that point'));
   return out;
 }
 

@@ -21,7 +21,16 @@ final class TraceSampler {
     var animationKeys: [String]
     var skip: Int
     var gone = false
+    // The react-native-screens screen it is in. On a pop the screen's React views leave the window
+    // at once and a snapshot inside the screen view slides out: the screen view is sampled in the
+    // view's place (same series, at the view's offset within it) until it leaves too.
+    weak var stand: UIView?
+    var standOffset = CGPoint.zero
+    var standSize = CGSize.zero
+    var following = false
   }
+
+  private static let screenClass: AnyClass? = NSClassFromString("RNSScreenView")
 
   private var entries: [Entry] = []
   private var version: UInt32 = 0
@@ -86,6 +95,13 @@ final class TraceSampler {
           entries[i].gone = true
           UiTreeQueryTraceUnmounted(entries[i].index)
           dirty = true
+          if let st = entries[i].stand, st.window != nil, entries[i].props & P.frame.rawValue != 0 {
+            entries[i].following = true
+            UiTreeQueryTraceNativeEvent(entries[i].index, "drawn-by-screen", "{\"container\":\"\(NSStringFromClass(type(of: st)))\"}")
+          }
+        }
+        if entries[i].following {
+          if let st = entries[i].stand, st.window != nil { sampleStand(entries[i], st) } else { entries[i].following = false }
         }
         continue
       }
@@ -131,13 +147,23 @@ final class TraceSampler {
     }
     let now = Set(entries.map { $0.index })
     for (index, old) in previous where !now.contains(index) && !old.gone { UiTreeQueryTraceUnmounted(index) }
+    // Still drawn by its sliding screen: kept until the screen leaves the window.
+    for (index, old) in previous where !now.contains(index) && old.following && old.stand?.window != nil { entries.append(old) }
   }
 
   private func walk(_ v: UIView, _ out: inout [Entry]) {
     if let id = v.accessibilityIdentifier, !id.isEmpty {
       var props: UInt32 = 0
       let index = UiTreeQueryTraceResolve(id, &props)
-      if index >= 0 { out.append(Entry(index: index, view: v, identity: ObjectIdentifier(v), props: props, animationKeys: [], skip: 1)) }
+      if index >= 0 {
+        var e = Entry(index: index, view: v, identity: ObjectIdentifier(v), props: props, animationKeys: [], skip: 1)
+        if let sc = Self.screenClass, !v.isKind(of: sc) {
+          var a = v.superview
+          while let x = a, !x.isKind(of: sc) { a = x.superview }
+          e.stand = a
+        }
+        out.append(e)
+      }
     }
     for s in v.subviews { walk(s, &out) }
   }
@@ -160,6 +186,11 @@ final class TraceSampler {
       values[F.y.rawValue] = Double(f.minY)
       values[F.w.rawValue] = Double(f.width)
       values[F.h.rawValue] = Double(f.height)
+      if let st = e.stand, let window = view.window {
+        let sf = Self.drawnFrame(st, in: window)
+        e.standOffset = CGPoint(x: f.minX - sf.minX, y: f.minY - sf.minY)
+        e.standSize = f.size
+      }
     }
     if e.props & P.opacity.rawValue != 0 { values[F.opacity.rawValue] = Double(layer.opacity) }
     if e.props & P.transform.rawValue != 0 {
@@ -190,6 +221,25 @@ final class TraceSampler {
     values[F.hidden.rawValue] = view.isHidden || view.window == nil ? 1 : 0
     values.withUnsafeBufferPointer { UiTreeQueryTraceSample(e.index, $0.baseAddress) }
     reportAnimations(&e, view.layer)
+  }
+
+  private static func drawnFrame(_ v: UIView, in window: UIWindow) -> CGRect {
+    let layer = v.layer.presentation() ?? v.layer
+    return layer.convert(layer.bounds, to: window.layer.presentation() ?? window.layer)
+  }
+
+  /// The view's frame (and opacity) as its screen draws it after the view left the window.
+  private func sampleStand(_ e: Entry, _ st: UIView) {
+    guard let window = st.window else { return }
+    for i in 0..<values.count { values[i] = .nan }
+    let sf = Self.drawnFrame(st, in: window)
+    values[F.x.rawValue] = Double(sf.minX + e.standOffset.x)
+    values[F.y.rawValue] = Double(sf.minY + e.standOffset.y)
+    values[F.w.rawValue] = Double(e.standSize.width)
+    values[F.h.rawValue] = Double(e.standSize.height)
+    if e.props & P.opacity.rawValue != 0 { values[F.opacity.rawValue] = Double((st.layer.presentation() ?? st.layer).opacity) }
+    values[F.hidden.rawValue] = st.isHidden ? 1 : 0
+    values.withUnsafeBufferPointer { UiTreeQueryTraceSample(e.index, $0.baseAddress) }
   }
 
   /// Reports Core Animation animations added to a watched layer (UIKit transitions, LayoutAnimation,

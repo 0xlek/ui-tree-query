@@ -32,4 +32,10 @@ function chooseCopy(joined, id, index) {
   throw new Error(`${copies.length} elements have testID "${id}" (${listing(copies)}); add --index 0..${copies.length - 1} to choose one`);
 }
 
-module.exports = { chooseCopy, SHOWN };
+/** What a person would do to make an element with this status touchable. */
+function reachAdvice(status) {
+  return { offscreen: 'Scroll it into view (uitq scroll <list> --dy …)', keyboard: 'Close the keyboard (uitq blur) or scroll it into view', covered: 'Close what covers it',
+           detached: 'Navigate to its screen first', hidden: 'Show it first', flattened: 'Tap the element around it' }[status] || 'Bring it on screen';
+}
+
+module.exports = { chooseCopy, SHOWN, reachAdvice };

@@ -208,12 +208,15 @@ enum TouchInjector {
 
   /// A hand event with several fingers (window points), as the digitizer sends for multi-touch.
   /// `touching` is false for a finger lifting in this event; `moved` marks fingers whose position changed.
-  static func hidHandEvent(_ fingers: [(id: Int, location: CGPoint, touching: Bool, moved: Bool, changed: Bool)]) -> UnsafeMutableRawPointer? {
+  /// `at` is when the digitizer sampled it (CACurrentMediaTime seconds): UIKit takes the event's
+  /// time from the HID event, and velocity (a scroll view's fling) from those times. Samples
+  /// delivered together in one frame must keep their own times, or a fling gets the wrong speed.
+  static func hidHandEvent(_ fingers: [(id: Int, location: CGPoint, touching: Bool, moved: Bool, changed: Bool)], at: CFTimeInterval? = nil) -> UnsafeMutableRawPointer? {
     guard let hand = symbol("IOHIDEventCreateDigitizerEvent", CreateHand.self),
           let finger = symbol("IOHIDEventCreateDigitizerFingerEvent", CreateFinger.self),
           let append = symbol("IOHIDEventAppendEvent", Append.self),
           let setInt = symbol("IOHIDEventSetIntegerValue", SetInteger.self) else { return nil }
-    let time = mach_absolute_time()
+    let time = at.map(machTime) ?? mach_absolute_time()
     let displayIntegrated: UInt32 = 0xB0019
     let touchMask: UInt32 = 0x2, rangeMask: UInt32 = 0x1, positionMask: UInt32 = 0x4
     let anyTouching: UInt8 = fingers.contains { $0.touching } ? 1 : 0
@@ -257,4 +260,12 @@ enum TouchInjector {
     return handEvent
   }
   private static var lastHID: UnsafeMutableRawPointer?
+
+  /// CACurrentMediaTime seconds as mach_absolute_time ticks (the same clock).
+  static func machTime(_ seconds: CFTimeInterval) -> UInt64 {
+    var tb = mach_timebase_info_data_t()
+    mach_timebase_info(&tb)
+    guard tb.numer > 0, seconds.isFinite, seconds > 0 else { return mach_absolute_time() }
+    return UInt64(seconds * 1e9 * Double(tb.denom) / Double(tb.numer))
+  }
 }
