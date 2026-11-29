@@ -31,6 +31,9 @@ struct Stroke {
 struct Plan {
   std::vector<Stroke> strokes;
   double duration = 0;
+  // The touchscreen's sample interval: the platform sets sampleHz from the display (a digitizer
+  // samples at least as fast as the screen draws; twice as fast on most phones).
+  double sampleMs = 1000.0 / 120;
 };
 
 /// Parses and validates {strokes: [{points: [{t, x, y, ease?}], cancel?}]}; error is set on failure.

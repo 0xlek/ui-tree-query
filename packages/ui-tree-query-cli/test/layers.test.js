@@ -94,3 +94,21 @@ test('verdict: a tap that fires two handlers is a conflict', () => {
   const c = new Proxy({}, { get: () => (s) => s });
   assert.match(touchLines({ ...prediction, hit: { testID: 'rb' }, dragTakers: [{ testID: 'row', gesture: 'pan' }] }, c).join('\n'), /also fires card[\s\S]*drag here goes to row \(pan\)/);
 });
+
+test('the LogBox toast is named as a dev overlay, with one banner', () => {
+  const { covered, who } = require('../src/layers');
+  const plain = new Proxy({}, { get: () => (x) => x });
+  const res = { result: { nodes: [{ testID: 'tab-bar', type: 'RCTView', rect: { x: 0, y: 800, w: 400, h: 80 }, coverage: { opaque: 0.3, translucent: 0, by: [{ type: 'RCTView', view: 'ReactViewGroup', order: 191, opaque: true, share: 0.3, devOverlay: 'React Native LogBox toast (dev only)' }] } }] } };
+  const out = covered(res, plain);
+  assert.match(out, /opaque React Native LogBox toast \(dev only\)/);
+  assert.match(out, /covers 1 element\(s\): dismiss it/);
+  assert.equal(who({ type: 'RCTView', devOverlay: 'React Native LogBox toast (dev only)' }), 'React Native LogBox toast (dev only)');
+});
+
+test('a uniform overlap stack is said once, not as each sibling covering it', () => {
+  const { covered } = require('../src/layers');
+  const plain = new Proxy({}, { get: () => (x) => x });
+  const out = covered({ result: { nodes: [{ testID: 'av-0', type: 'RCTView', rect: { x: 0, y: 0, w: 32, h: 32 }, stack: { overlap: 8, count: 3, axis: 'x' }, coverage: { opaque: 0.25, translucent: 0, by: [{ testID: 'av-1', view: 'V', order: 2, opaque: true, share: 0.25 }] } }] } }, plain);
+  assert.match(out, /uniform overlap 8 pt ×3 along x with its siblings/);
+  assert.doesNotMatch(out, /opaque av-1/);
+});

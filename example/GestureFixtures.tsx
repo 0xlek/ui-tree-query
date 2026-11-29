@@ -31,6 +31,7 @@ export function GestureFixtures() {
   const [text, setText] = useState(JSON.stringify(empty()));
   const [zoomKey, setZoomKey] = useState(0);
   const [modal, setModal] = useState(false);
+  const [sheet, setSheet] = useState(false);
   const spread = (e: GestureResponderEvent) => {
     const t = e.nativeEvent.touches;
     return t.length >= 2 ? Math.hypot(t[1].pageX - t[0].pageX, t[1].pageY - t[0].pageY) : null;
@@ -98,6 +99,15 @@ export function GestureFixtures() {
           <Pressable testID="modal-close" onPress={() => setModal(false)} style={styles.modalButton}>
             <Text>Close</Text>
           </Pressable>
+        </View>
+      </Modal>
+      {/* A page sheet (iOS: inset 47 pt from the top by the platform, dismissed by a drag down). */}
+      <Pressable testID="sheet-open" onPress={() => setSheet(true)} style={styles.modalButton}>
+        <Text>Open sheet</Text>
+      </Pressable>
+      <Modal visible={sheet} animationType="slide" presentationStyle="pageSheet" onRequestClose={() => setSheet(false)}>
+        <View testID="sheet-body" style={styles.modalBody}>
+          <View testID="sheet-box" style={styles.modalBox} />
         </View>
       </Modal>
       {/* iOS: a pinch zooms this scroll view (UIScrollView's own pinch recognizer). */}

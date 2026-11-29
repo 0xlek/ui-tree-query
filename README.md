@@ -84,7 +84,7 @@ uitq touches [--verify]            # every pressable: does a touch at its middle
 
 ## Gestures
 
-Fingers as a person moves them, played natively at display rate with multi-touch events (UITouch + HID hand events on iOS, multi-pointer MotionEvents on Android). Fingers land and lift at their exact planned times and keep reporting while held still, so double taps, flings and stops behave as on a device.
+Fingers as a person moves them, played natively at display rate with multi-touch events (UITouch + HID hand events on iOS, multi-pointer MotionEvents on Android). Fingers land and lift at their exact planned times and keep reporting while held still, so double taps, flings and stops behave as on a device. The finger is sampled like a touchscreen: at twice the display's refresh rate (120 Hz at 60 Hz, 240 Hz on 120 Hz screens), read on the device, each sample at its own time and place even when a frame is late. On iPhones with ProMotion, add `CADisableMinimumFrameDurationOnPhone` (true) to the app's Info.plist so frames above 60 Hz are allowed too.
 
 ```sh
 uitq press row-1 --taps 2                                # double tap

@@ -129,7 +129,7 @@ const std::string &keyName(uint32_t id) {
 }
 
 uint32_t parseProps(const Json *props) {
-  if (!props || !props->isArr() || props->a.empty()) return PFrame | POpacity | PTransform;
+  if (!props || !props->isArr() || props->a.empty()) return PFrame | POpacity | PTransform | PBackground;
   uint32_t m = 0;
   for (auto &v : props->a) {
     if (!v.isStr()) continue;
@@ -532,7 +532,7 @@ void watch(int handle, const std::vector<std::string> &ids, uint32_t props) {
   std::lock_guard<std::mutex> lock(gMu);
   Rec &r = gRecs[handle & 31];
   if (r.state.load() != 1) return;
-  uint32_t want = props ? props : (PFrame | POpacity | PTransform);
+  uint32_t want = props ? props : (PFrame | POpacity | PTransform | PBackground);
   for (auto &id : ids) {
     bool merged = false;  // the same pattern again (a screen re-rendering its trace.watch call) widens it
     for (auto &[p, pr] : r.watches) {
@@ -863,8 +863,32 @@ extern "C" void UiTreeQueryTraceToolRead(const char *what, double uiMs, double j
   }
 }
 
+/// A finger of a gesture uitq plays (down, up, cancel; up with the release velocity): its timeline
+/// inside every running recording, as event "gesture".
+extern "C" void UiTreeQueryTraceGestureEvent(const char *json) {
+  if (gRunning.load() == 0) return;
+  Json data = Json::parse(json ? json : "{}");
+  Payload p;
+  std::vector<std::string> keep;
+  keep.reserve(data.o.size());
+  if (data.isObj()) {
+    for (auto &m : data.o) {
+      uint32_t k = intern(m.first.data(), m.first.size());
+      if (m.second.isNum()) p.num(k, m.second.n);
+      else if (m.second.isStr()) {
+        keep.push_back(m.second.s);
+        p.string(k, keep.back().data(), keep.back().size());
+      }
+    }
+  }
+  uint32_t nm = intern("gesture", 7);
+  for (int i = 0; i < kRecs; i++) {
+    if (gRecs[i].state.load() == 1) append(handleOf(i), KNative, nm, p);
+  }
+}
+
 /// A watched view's lifetime: "mounted" when a (new or recycled) view starts carrying the id (its
-/// first values belong to the new view), "unmounted" when it leaves the window.
+/// first values belong to the new view), "left-window" when it leaves the window.
 static void lifetime(int index, const char *what) {
   if (gRunning.load() == 0) return;
   std::string id;
@@ -883,7 +907,9 @@ static void lifetime(int index, const char *what) {
 }
 
 extern "C" void UiTreeQueryTraceMounted(int index) { lifetime(index, "mounted"); }
-extern "C" void UiTreeQueryTraceUnmounted(int index) { lifetime(index, "unmounted"); }
+// The sampler sees a view leave the window, which is not always an unmount (a screen detached by
+// react-native-screens, a recycled cell): named for what was observed.
+extern "C" void UiTreeQueryTraceUnmounted(int index) { lifetime(index, "left-window"); }
 
 extern "C" void UiTreeQueryTraceSamplerCost(double nanoseconds) {
   if (!(nanoseconds >= 0) || !std::isfinite(nanoseconds)) return;

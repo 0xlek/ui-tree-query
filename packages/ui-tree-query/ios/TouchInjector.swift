@@ -13,7 +13,51 @@ enum TouchInjector {
   private static var touch: UITouch?
   private static var downAt = Date()
 
+  // A press's lift, timed here (down + hold) so reads made while the finger is down cannot stretch
+  // the hold into a long press.
+  private static var generation = 0
+  private static var liftPending = false
+  private static var lastLift: [String: Any]?
+  private static var waiters: [([String: Any]) -> Void] = []
+
+  /// Replies with the scheduled lift's result once the finger is up (at once when it already is).
+  static func awaitLift(_ reply: @escaping ([String: Any]) -> Void) {
+    if !liftPending { return reply(lastLift ?? ["ok": true, "action": "touch", "phase": "await", "lifted": true]) }
+    waiters.append(reply)
+  }
+
+  private static func finishLift(_ r: [String: Any]) {
+    liftPending = false
+    lastLift = r
+    let ws = waiters
+    waiters = []
+    ws.forEach { $0(r) }
+  }
+
   static func inject(_ params: [String: Any]) -> [String: Any] {
+    let r = injectNow(params)
+    let phase = params["phase"] as? String
+    if phase == "down", (r["ok"] as? Bool) == true, let after = (params["liftAfterMs"] as? NSNumber)?.doubleValue, after.isFinite, after >= 0 {
+      let gen = generation
+      let lift: [String: Any] = ["phase": (params["liftPhase"] as? String) == "cancel" ? "cancel" : "up", "x": params["x"] ?? 0, "y": params["y"] ?? 0]
+      liftPending = true
+      lastLift = nil
+      let due = downAt.addingTimeInterval(after / 1000).timeIntervalSinceNow
+      DispatchQueue.main.asyncAfter(deadline: .now() + max(0, due)) {
+        if gen == generation { finishLift(injectNow(lift, scheduled: true)) }
+      }
+    } else if phase == "up" || phase == "cancel" {
+      if waiters.isEmpty { lastLift = r } else { finishLift(r) }
+    }
+    return r
+  }
+
+  private static func injectNow(_ params: [String: Any], scheduled: Bool = false) -> [String: Any] {
+    // Any down, up or cancel sent by the caller replaces a scheduled lift.
+    if !scheduled, let ph = params["phase"] as? String, ph != "move" {
+      generation += 1
+      if ph != "down" { liftPending = false }
+    }
     guard let phase = params["phase"] as? String,
           let x = (params["x"] as? NSNumber)?.doubleValue, let y = (params["y"] as? NSNumber)?.doubleValue, x.isFinite, y.isFinite
     else { return ["ok": false, "error": "touch needs phase, x and y"] }
@@ -30,7 +74,7 @@ enum TouchInjector {
     if uiPhase == .began, let old = touch, old.window != nil {
       // A touch left open (a caller that never sent up): end it first, or RN's touch handler keeps a
       // touch UIKit no longer tracks ("Inconsistency between local and UIKit touch registries").
-      _ = inject(["phase": "cancel", "x": Double(old.location(in: nil).x), "y": Double(old.location(in: nil).y)])
+      _ = injectNow(["phase": "cancel", "x": Double(old.location(in: nil).x), "y": Double(old.location(in: nil).y)], scheduled: true)
     }
     if uiPhase == .began {
       guard let window = windowAt(screenPoint) else { return ["ok": false, "error": "no window at \(x),\(y)"] }

@@ -14,6 +14,10 @@ constexpr size_t kMaxPoints = 4000;
 constexpr double kMaxDuration = 120000;
 // Double tap: like UIKit and Android's GestureDetector, a tap that starts soon after the previous
 // tap ended, near where it was, counts as its next tap.
+// A touchscreen reports finger positions at about 120 Hz whatever the display does: between two
+// frames the player emits the samples that fell in between, each at its own time, so a slow or
+// late frame does not turn into one big jump (which scroll views lose to touch slop and edges).
+constexpr int kMaxSamplesPerStep = 480;
 constexpr double kTapMaxMs = 500, kTapSlop = 20, kDoubleTapGapMs = 350, kDoubleTapSlop = 40;
 
 double ease(Ease e, double u) {
@@ -71,6 +75,10 @@ bool parse(const Json &spec, Plan &out, std::string &error) {
     if (const Json *c = sj.get("cancel")) s.cancel = c->t == Json::T::Bool && c->b;
     out.strokes.push_back(std::move(s));
     out.duration = std::max(out.duration, out.strokes.back().end());
+  }
+  if (const Json *hz = spec.get("sampleHz")) {
+    if (!hz->isNum() || !std::isfinite(hz->n) || hz->n < 30 || hz->n > 1000) { error = "sampleHz must be 30 to 1000"; return false; }
+    out.sampleMs = 1000.0 / hz->n;
   }
   // Tap counts, in start order.
   std::vector<size_t> order(out.strokes.size());
@@ -133,12 +141,17 @@ std::vector<Action> Player::step(double elapsed) {
   std::vector<Action> out;
   // Downs and ends due by now, in time order (an end before a down at the same time: a finger
   // lifts before the next tap lands).
-  struct Due { double t; int type; size_t stroke; };  // type 0 end, 1 down
+  struct Due { double t; int type; size_t stroke; };  // type 0 end, 1 down, 2 sample between frames
   std::vector<Due> due;
   for (size_t i = 0; i < plan_.strokes.size(); i++) {
     const Stroke &s = plan_.strokes[i];
     if (state_[i] == 0 && s.start() <= elapsed) due.push_back({s.start(), 1, i});
     if (state_[i] != 2 && s.end() <= elapsed) due.push_back({s.end(), 0, i});
+  }
+  if (lastStep_ >= 0) {
+    const double dt = plan_.sampleMs;
+    double from = std::max(lastStep_, elapsed - dt * kMaxSamplesPerStep);
+    for (double t = from + dt; t < elapsed - 1e-6; t += dt) due.push_back({t, 2, 0});
   }
   std::stable_sort(due.begin(), due.end(), [](const Due &a, const Due &b) { return a.t != b.t ? a.t < b.t : a.type < b.type; });
   // An end and a down for the same stroke at the same time: the down comes first.
@@ -146,6 +159,18 @@ std::vector<Action> Player::step(double elapsed) {
     if (due[k].stroke == due[k + 1].stroke && due[k].type == 0 && due[k + 1].type == 1) std::swap(due[k], due[k + 1]);
   }
   for (auto &d : due) {
+    if (d.type == 2) {
+      if (d.t <= lastStep_) continue;
+      Action m;
+      m.type = Action::Move;
+      m.t = d.t;
+      m.fingers = fingersAt(d.t, -1);
+      if (!m.fingers.empty()) {
+        out.push_back(std::move(m));
+        lastStep_ = d.t;
+      }
+      continue;
+    }
     const Stroke &s = plan_.strokes[d.stroke];
     Action a;
     a.t = d.t;
@@ -240,12 +265,39 @@ extern "C" void *UiTreeQueryGestureCreate(const char *json, char **errorOut) {
   return new uitq::gesture::Player(std::move(plan));
 }
 
+extern "C" void UiTreeQueryTraceGestureEvent(const char *json);
+
 extern "C" char *UiTreeQueryGestureStep(void *player, double elapsedMs) {
   auto *p = static_cast<uitq::gesture::Player *>(player);
   if (!p) return copyOut("{\"actions\":[],\"done\":true}");
   uitq::Json out = uitq::Json::object();
   uitq::Json actions = uitq::Json::array();
-  for (auto &a : p->step(elapsedMs)) actions.push(uitq::gesture::actionJson(a));
+  for (auto &a : p->step(elapsedMs)) {
+    // The finger's timeline inside a running trace: downs and lifts (a lift with the speed it left
+    // the glass at, pt/s, over its last 16 ms), at their planned times.
+    if (a.type != uitq::gesture::Action::Move) {
+      static const char *names[] = {"down", "move", "up", "cancel"};
+      uitq::Json e = uitq::Json::object();
+      e.set("phase", uitq::Json::string(names[a.type]));
+      e.set("finger", uitq::Json::number(a.pointer));
+      e.set("t", uitq::Json::number(std::round(a.t * 100) / 100));
+      const auto &strokes = p->plan().strokes;
+      if (a.pointer >= 1 && size_t(a.pointer) <= strokes.size()) {
+        const auto &s = strokes[size_t(a.pointer) - 1];
+        double x, y, px, py;
+        uitq::gesture::positionAt(s, a.t, x, y);
+        e.set("x", uitq::Json::number(std::round(x * 10) / 10));
+        e.set("y", uitq::Json::number(std::round(y * 10) / 10));
+        if (a.type != uitq::gesture::Action::Down) {
+          uitq::gesture::positionAt(s, a.t - 16, px, py);
+          e.set("vx", uitq::Json::number(std::round((x - px) / 0.016)));
+          e.set("vy", uitq::Json::number(std::round((y - py) / 0.016)));
+        }
+      }
+      UiTreeQueryTraceGestureEvent(e.dump().c_str());
+    }
+    actions.push(uitq::gesture::actionJson(a));
+  }
   out.set("actions", std::move(actions));
   out.set("done", uitq::Json::boolean(p->done()));
   out.set("next", uitq::Json::number(p->nextEventTime()));

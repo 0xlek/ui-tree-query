@@ -26,21 +26,41 @@ object NativeTree {
    */
   @Volatile var fabricView: ((Int) -> View?)? = null
 
-  /** Every scroll view on screen with its offset (dp), cheap enough to poll while content flings. */
-  fun scrollState(activity: Activity?): org.json.JSONArray {
+  /** The scroll views found by the last full scrollState, by tag: a poll for those reads only them. */
+  private val scrollCache = HashMap<Int, java.lang.ref.WeakReference<View>>()
+
+  private fun scrollEntry(v: View, d: Float): JSONObject {
+    val loc = IntArray(2).also { v.getLocationOnScreen(it) }
+    val e = JSONObject()
+      .put("offset", JSONObject().put("x", v.scrollX / d.toDouble()).put("y", v.scrollY / d.toDouble()))
+      .put("rect", JSONObject().put("x", loc[0] / d.toDouble()).put("y", loc[1] / d.toDouble()).put("w", v.width / d.toDouble()).put("h", v.height / d.toDouble()))
+    if (v.id in 1..0xFFFFFF) e.put("tag", v.id)
+    (v.getTag(com.facebook.react.R.id.react_test_id) as? String)?.let { e.put("testID", it) }
+    return e
+  }
+
+  /**
+   * Scroll views on screen with their offsets (dp). With `tags`, only those (from the last full
+   * read): cheap enough to poll every frame while content flings without taking the UI thread.
+   */
+  fun scrollState(activity: Activity?, tags: List<Int>? = null): org.json.JSONArray {
     val out = org.json.JSONArray()
     activity ?: return out
     val d = activity.resources.displayMetrics.density.takeIf { it > 0f } ?: 1f
+    if (!tags.isNullOrEmpty()) {
+      val views = tags.map { scrollCache[it]?.get()?.takeIf { v -> v.isShown && v.isAttachedToWindow } }
+      if (views.all { it != null }) {
+        for (v in views) out.put(scrollEntry(v!!, d))
+        return out
+      }
+    }
+    scrollCache.clear()
     fun find(v: View) {
       val scroller = v is android.widget.ScrollView || v is android.widget.HorizontalScrollView || v is androidx.core.widget.NestedScrollView ||
         v.javaClass.name.contains("RecyclerView")
       if (scroller && v.isShown) {
-        val loc = IntArray(2).also { v.getLocationOnScreen(it) }
-        val e = JSONObject()
-          .put("offset", JSONObject().put("x", v.scrollX / d.toDouble()).put("y", v.scrollY / d.toDouble()))
-          .put("rect", JSONObject().put("x", loc[0] / d.toDouble()).put("y", loc[1] / d.toDouble()).put("w", v.width / d.toDouble()).put("h", v.height / d.toDouble()))
-        if (v.id in 1..0xFFFFFF) e.put("tag", v.id)
-        (v.getTag(com.facebook.react.R.id.react_test_id) as? String)?.let { e.put("testID", it) }
+        val e = scrollEntry(v, d)
+        if (e.has("tag")) scrollCache[e.getInt("tag")] = java.lang.ref.WeakReference(v)
         out.put(e)
       }
       if (v is ViewGroup) for (i in 0 until v.childCount) find(v.getChildAt(i))
@@ -95,6 +115,9 @@ object NativeTree {
   /** Native nesting beyond this is cut off so the JSON stays inside the core's parse depth. */
   const val MAX_DEPTH = 240
 
+  /** Text layout per text view is the costliest part of a snapshot: off for reads that never use it. */
+  var withText = true
+
   fun snapshot(activity: Activity?, visibleOnly: Boolean): JSONObject {
     activity ?: return JSONObject().put("windows", JSONArray())
     val dm = activity.resources.displayMetrics
@@ -130,6 +153,30 @@ object NativeTree {
   private fun finite(v: Float) = if (v.isFinite()) v else 0f
 
   @Suppress("UNCHECKED_CAST")
+  /**
+   * react-native-screens' screen views on screen, where they are drawn now (translation included, so
+   * a push or pop in flight shows its current position) and whether one is animating.
+   */
+  fun screens(activity: Activity): JSONArray {
+    val out = JSONArray()
+    val d = activity.resources.displayMetrics.density.takeIf { it > 0f } ?: 1f
+    fun walk(v: View, depth: Int) {
+      if (depth > 80 || !v.isShown) return
+      if (v.javaClass.name == "com.swmansion.rnscreens.Screen") {
+        val loc = IntArray(2).also { v.getLocationOnScreen(it) }
+        val animating = v.animation?.hasEnded() == false || v.hasTransientState() ||
+          generateSequence(v.parent as? View) { it.parent as? View }.any { it.animation?.hasEnded() == false }
+        out.put(JSONObject()
+          .put("cls", v.javaClass.simpleName).put("tag", v.id)
+          .put("frame", JSONObject().put("x", rp(loc[0] / d)).put("y", rp(loc[1] / d)).put("w", rp(v.width / d)).put("h", rp(v.height / d)))
+          .put("alpha", rp(v.alpha)).put("animating", animating))
+      }
+      if (v is ViewGroup) for (i in 0 until v.childCount) walk(v.getChildAt(i), depth + 1)
+    }
+    for (root in rootViews(activity)) walk(root, 0)
+    return out
+  }
+
   internal fun rootViews(activity: Activity): List<View> = try {
     val cls = Class.forName("android.view.WindowManagerGlobal")
     val inst = cls.getMethod("getInstance").invoke(null)
@@ -141,9 +188,13 @@ object NativeTree {
 
   private fun r1(v: Float): Double = if (v.isFinite()) Math.round(v.toDouble() * 10) / 10.0 else 0.0
 
+  // Rects keep full precision (to 1/10000 dp): at a fractional density one device pixel is not a
+  // multiple of 0.1 dp, and alignment is judged in device pixels.
+  private fun rp(v: Float): Double = if (v.isFinite()) Math.round(v.toDouble() * 10000) / 10000.0 else 0.0
+
   private fun rect(r: RectF, d: Float, dx: Float = 0f, dy: Float = 0f) = JSONObject()
-    .put("x", r1((r.left + dx) / d)).put("y", r1((r.top + dy) / d))
-    .put("w", r1(r.width() / d)).put("h", r1(r.height() / d))
+    .put("x", rp((r.left + dx) / d)).put("y", rp((r.top + dy) / d))
+    .put("w", rp(r.width() / d)).put("h", rp(r.height() / d))
 
   private fun size(w: Float, h: Float, d: Float) = JSONObject()
     .put("w", r1(ceil(w / d * 10) / 10f)).put("h", r1(ceil(h / d * 10) / 10f))
@@ -193,6 +244,11 @@ object NativeTree {
 
     val measured = boundsInWindow(v)
     val frame = if (measured.left.isFinite() && measured.top.isFinite() && measured.right.isFinite() && measured.bottom.isFinite()) measured else RectF()
+    // An SVG line along one axis has a zero-size view, but its stroke is drawn: give it the pixel
+    // row (or column) it paints, as iOS's stroked frame does, so it is not reported off screen.
+    if (v.javaClass.name.startsWith("com.horcrux.svg.") && (frame.width() > 0) != (frame.height() > 0)) {
+      if (frame.height() <= 0f) frame.inset(0f, -0.5f) else frame.inset(-0.5f, 0f)
+    }
     val vis = RectF(frame)
     val hasVisible = !hidden && clip != null && vis.intersect(clip) && vis.width() > 0 && vis.height() > 0
     val childClip = if (hidden) null else if (clipsChildren(v)) (if (hasVisible) vis else null) else clip
@@ -245,7 +301,7 @@ object NativeTree {
     TextInputs.info(v)?.let { node.put("input", it) }
     (try { Styles.rendered(v, effectiveOpacity, d) } catch (_: Throwable) { null })?.takeIf { it.length() > 0 }?.let { node.put("style", it) }
     // Text fields scroll their text instead of wrapping or truncating it: no text metrics for them.
-    (if (v is android.widget.EditText) null else try { textMetrics(v, d) } catch (_: Throwable) { null })?.let {
+    (if (v is android.widget.EditText || !withText) null else try { textMetrics(v, d) } catch (_: Throwable) { null })?.let {
       val content = RectF(frame.left + v.paddingLeft, frame.top + v.paddingTop, frame.right - v.paddingRight, frame.bottom - v.paddingBottom)
       node.put("textMetrics", it.put("textFrame", rect(content, d)))
     }
@@ -291,6 +347,36 @@ object NativeTree {
       .put("ellipsized", ellipsized)
       .put("truncated", ellipsized || full.lineCount > layout.lineCount || full.height + padV > v.height + 1)
     textRuns(layout, text, v.paddingLeft, v.paddingTop, d)?.let { out.put("runs", it) }
+    // Typography for alignment: each drawn line (edges with the text alignment applied, top,
+    // baseline, bottom) in the view's coordinates, and the first run's font metrics. Android has no
+    // cap-height or x-height API: they are the measured bounds of "H" and "x".
+    val lineBoxes = JSONArray()
+    for (line in 0 until layout.lineCount) {
+      lineBoxes.put(JSONObject()
+        .put("left", rp((layout.getLineLeft(line) + v.paddingLeft) / d))
+        .put("right", rp((layout.getLineRight(line) + v.paddingLeft) / d))
+        .put("top", rp((layout.getLineTop(line) + v.paddingTop) / d))
+        .put("baseline", rp((layout.getLineBaseline(line) + v.paddingTop).toFloat() / d))
+        .put("bottom", rp((layout.getLineBottom(line) + v.paddingTop) / d)))
+    }
+    out.put("lineBoxes", lineBoxes)
+    // includeFontPadding: extra space above the first line and below the last (Layout reports it negative).
+    if (layout.topPadding != 0 || layout.bottomPadding != 0) {
+      out.put("fontPadding", JSONObject().put("top", rp(-layout.topPadding.toFloat() / d)).put("bottom", rp(layout.bottomPadding.toFloat() / d)))
+    }
+    val paint = android.text.TextPaint(layout.paint)
+    if (text is Spanned && text.isNotEmpty()) {
+      for (span in text.getSpans(0, 1, android.text.style.MetricAffectingSpan::class.java)) span.updateMeasureState(paint)
+    }
+    val fm = paint.fontMetrics
+    val hb = android.graphics.Rect().also { paint.getTextBounds("H", 0, 1, it) }
+    val xb = android.graphics.Rect().also { paint.getTextBounds("x", 0, 1, it) }
+    out.put("font", JSONObject()
+      .put("size", rp(paint.textSize / d))
+      .put("ascender", rp(-fm.ascent / d))
+      .put("descender", rp(fm.descent / d))
+      .put("capHeight", rp(hb.height().toFloat() / d))
+      .put("xHeight", rp(xb.height().toFloat() / d)))
     return out
   }
 

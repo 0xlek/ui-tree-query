@@ -638,7 +638,7 @@ Json analyze(const Decoded &d) {
     if (e.kind != KNative) continue;
     if (const Value *ev = e.get("event"); ev && ev->type == FStr) {
       if (ev->str == "mounted") mounts[e.name].push_back(e.t);
-      if (ev->str == "unmounted") unmounts[e.name].push_back(e.t);
+      if (ev->str == "left-window" || ev->str == "unmounted") unmounts[e.name].push_back(e.t);
     }
   }
 
@@ -760,6 +760,25 @@ Json analyze(const Decoded &d) {
       sj.push(std::move(seg));
     }
     j.set("segments", std::move(sj));
+    // A rendered view first seen already moving (mounted mid-transition, or found late) or removed
+    // while still moving (a native transition animates a snapshot of it): its motion was not all seen.
+    if (s.source == "view" && s.pts.size() >= 2) {
+      double eps = std::max(d.pixel, 1e-3);
+      const Pt &p0 = s.pts[0], &p1 = s.pts[1];
+      if (std::fabs(p1.v - p0.v) > eps && p1.t - p0.t <= 3 * interval && p0.t > 2 * interval) {
+        j.set("firstSeenMoving", Json::boolean(true));
+        findings.push_back({"info", "first-seen-moving", s.target + "." + s.prop,
+                            "first seen already moving (at " + fmt(r3(p0.v)) + "): the start of its motion was not recorded", p0.t});
+      }
+      const Pt &q1 = s.pts.back(), &q0 = s.pts[s.pts.size() - 2];
+      bool goneSoon = false;
+      for (double t : unmounts[s.target]) goneSoon = goneSoon || (t >= q1.t && t - q1.t <= 3 * interval);
+      if (goneSoon && std::fabs(q1.v - q0.v) > eps && q1.t - q0.t <= 3 * interval) {
+        j.set("removedMoving", Json::boolean(true));
+        findings.push_back({"warning", "removed-while-moving", s.target + "." + s.prop,
+                            "removed while still moving (last " + fmt(r3(q1.v)) + "): the rest of its motion was drawn by something else, e.g. a native screen transition animating a snapshot", q1.t});
+      }
+    }
     seriesJson.push(std::move(j));
   }
 
@@ -806,7 +825,7 @@ Json analyze(const Decoded &d) {
       j.set("why", Json::string("still moving when the recording ended"));
     } else if (unmounted) {
       j.set("applied", Json());
-      j.set("why", Json::string("the view unmounted"));
+      j.set("why", Json::string("the view left the window (unmounted, or its screen was detached)"));
     } else {
       bool applied = std::fabs(s.pts.back().v - v.pts.back().v) <= tol;
       j.set("applied", Json::boolean(applied));

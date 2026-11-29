@@ -21,6 +21,10 @@ test('formats real responses', () => {
   assert.match(measure, /visible\s+20,\d+(\.\d+)? 100×40/);
   const tree = format.tree(fixture('ios-tree.json'));
   assert.match(tree, /^\s+RCTText title/m);
+  // Nesting survives (two spaces per level), and a labelled Text shows its text too.
+  const nested = format.tree({ device: 'ios', result: { react: [{ type: 'RCTView', tag: 1, children: [{ type: 'RCTView', tag: 2, children: [{ type: 'RCTText', tag: 3, testID: 'month-label', text: 'November 2026' }] }] }] } });
+  assert.match(nested, /\n    RCTText month-label "November 2026"/);
+  assert.match(nested, /\n  RCTView/);
   const devices = format.devices(fixture('devices.json'));
   assert.match(devices, /^ID\s+APP\s+BUNDLE ID\s+VERSION\s+PLATFORM\s+OS\s+DEVICE\s+STATE/);
   assert.match(devices, /ios-[0-9a-f]{6}\s+ui-tree-query-example\s+expo\.modules\.uitreequery\.example\s+1\.0\.0 \(1\)\s+ios/);

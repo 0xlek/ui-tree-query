@@ -70,7 +70,9 @@ final class TraceSampler {
     framesSinceResolve += 1
     // Re-resolve when the watch set changed, a few frames after the tree changed (Fabric may set the
     // id before the view is in its window), or as a fallback while some pattern has no view yet.
-    if v != version || (dirty && framesSinceResolve >= 3) || (entries.count < patternCount && framesSinceResolve >= 30) {
+    // One frame after a change: a pushed screen's views are in the window by then, and waiting longer
+    // loses the start of their transition.
+    if v != version || (dirty && framesSinceResolve >= 1) || (entries.count < patternCount && framesSinceResolve >= 10) {
       // A new watch set (a recording started): views of earlier recordings did not unmount.
       if v != version { entries = [] }
       version = v
@@ -87,10 +89,12 @@ final class TraceSampler {
         }
         continue
       }
-      if entries[i].skip > 0 {
+      // A new view is skipped only until Core Animation has a presentation layer for it.
+      if entries[i].skip > 0, view.layer.presentation() == nil {
         entries[i].skip -= 1
         continue
       }
+      entries[i].skip = 0
       sample(&entries[i], view)
     }
   }

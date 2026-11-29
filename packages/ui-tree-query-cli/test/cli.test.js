@@ -80,7 +80,7 @@ test('argument errors are reported without stack traces', async () => {
 test('commands that need a server say how to start one', async () => {
   const port = await freePort();
   const r = await uitq(['devices', '--port', String(port)]);
-  assert.equal(r.code, 1);
+  assert.equal(r.code, 2, 'no server: nothing could be judged');
   assert.match(r.stderr, /No server on port \d+\. Start one with: uitq serve/);
 });
 
@@ -142,7 +142,7 @@ test('without a server, a query starts one and waits for the app to reconnect', 
 test('without a server or app, a query gives up after --wait', async () => {
   const port = await freePort();
   const r = await uitq(['ping', '--port', String(port), '--wait', '1']);
-  assert.equal(r.code, 1);
+  assert.equal(r.code, 2);  // nothing could be judged
   assert.match(r.stderr, /No matching app connected within 1s/);
 });
 
@@ -159,7 +159,7 @@ test('fuzz: arbitrary arguments exit cleanly', async () => {
       // command would wait 15 s for an app on the default port.
       const withPort = ['--port', String(port), '--wait', '0', ...args];
       const r = await uitq(withPort, { timeout: 10000 });
-      assert.ok(r.code === 0 || r.code === 1, `exit ${r.code} for ${JSON.stringify(withPort)}`);
+      assert.ok(r.code === 0 || r.code === 1 || r.code === 2, `exit ${r.code} for ${JSON.stringify(withPort)}`);
       assert.ok(!/\n\s+at /.test(r.stderr), `stack trace for ${JSON.stringify(withPort)}: ${r.stderr}`);
     }),
     { numRuns: FUZZ ? 300 : 25 },
@@ -194,10 +194,13 @@ test('tap refuses an element a user cannot reach, and reports finger warnings in
   const server = await serve(port, tmpDir());
   t.after(() => server.child.kill());
   let status = 'offscreen';
+  let hit = { tag: 7, testID: 'buy', relation: 'self' };
+  const taps = [];
   const app = await fakeApp(port, hello(), (m) => {
     const ok = (result) => ({ type: 'response', id: m.id, ok: true, result });
-    if (m.cmd === 'measure') return ok({ joined: [{ testID: 'buy', tag: 7, status, native: status === 'visible' ? { screenVisibleRect: { x: 0, y: 0, w: 100, h: 40 } } : {} }] });
-    if (m.cmd === 'layers') return ok({ touch: { hit: { tag: 9, testID: 'toast', relation: 'unrelated' }, receiver: { tag: 9, testID: 'toast', decidedIn: 'bubble', relation: 'unrelated' } } });
+    if (m.cmd === 'measure') return ok({ joined: [{ testID: 'buy', tag: 7, handlers: ['onPress'], status, native: status === 'visible' ? { screenVisibleRect: { x: 0, y: 0, w: 100, h: 40 } } : {} }] });
+    if (m.cmd === 'layers') return ok({ touch: { hit, receiver: { tag: 9, testID: 'card', decidedIn: 'bubble', relation: 'ancestor' } } });
+    if (m.cmd === 'tap') taps.push(m.params);
     if (m.cmd === 'touchmap') return ok({ nodes: [{ tag: 7, testID: 'buy' }] });
     if (m.cmd === 'tap') return ok({ ok: true, action: 'tap', testID: 'buy' });
     return ok({});
@@ -213,7 +216,17 @@ test('tap refuses an element a user cannot reach, and reports finger warnings in
   status = 'visible';
   const warned = await uitq(['tap', 'buy', '--settle', '0', '--json', '--port', String(port)]);
   assert.equal(warned.code, 0, warned.stderr);
-  assert.match(JSON.parse(warned.stdout).warning, /would reach toast/);
+  assert.match(JSON.parse(warned.stdout).warning, /would reach card/);
+  assert.equal(taps[taps.length - 1].tag, 7, 'the tap fires the copy that was checked');
+  // Under a translucent cover (a sheet's backdrop): refused like press, as JSON with --json.
+  hit = { tag: 9, testID: 'sheet-backdrop', relation: 'unrelated' };
+  const n = taps.length;
+  const covered = await uitq(['tap', 'buy', '--settle', '0', '--json', '--port', String(port)]);
+  assert.equal(covered.code, 1, covered.stdout + covered.stderr);
+  const body = JSON.parse(covered.stdout);
+  assert.equal(body.refused, true);
+  assert.match(body.reason, /under sheet-backdrop/);
+  assert.equal(taps.length, n, 'no onPress was called');
 });
 
 test('covered does not pass an element it could not judge (off screen)', async (t) => {
@@ -232,4 +245,98 @@ test('covered does not pass an element it could not judge (off screen)', async (
   assert.equal(r.code, 2, r.stdout + r.stderr);
   assert.match(r.stdout, /price is offscreen: not on screen, so nothing was judged/);
   assert.doesNotMatch(r.stdout, /Nothing is drawn over/);
+});
+
+test('press holds for --hold: the lift is scheduled with the down, not after the reads made while held', async (t) => {
+  const port = await freePort();
+  const server = await serve(port, tmpDir());
+  t.after(() => server.child.kill());
+  const touches = [];
+  let downAt = 0, lifted = null;
+  const app = await fakeApp(port, hello(), (m) => {
+    const ok = (result) => ({ type: 'response', id: m.id, ok: true, result });
+    if (m.cmd === 'touch') {
+      touches.push(m.params);
+      if (m.params.phase === 'down') {
+        downAt = Date.now();
+        // The platform lifts by itself at down + liftAfterMs.
+        lifted = new Promise((r) => setTimeout(() => r(Date.now() - downAt), m.params.liftAfterMs));
+        return ok({ ok: true, action: 'touch', phase: 'down' });
+      }
+      if (m.params.phase === 'await') return lifted.then((heldMs) => ok({ ok: true, action: 'touch', phase: 'up', heldMs }));
+      return ok({ ok: true, action: 'touch', phase: m.params.phase, heldMs: Date.now() - downAt });
+    }
+    // Every read while the finger is down is slow (an emulator under load).
+    const slow = (r) => new Promise((res) => setTimeout(() => res(ok(r)), 600));
+    if (m.cmd === 'styles') return slow({ nodes: [] });
+    if (m.cmd === 'pressstate') return slow({ nodes: [] });
+    if (m.cmd === 'layers') return ok({ screen: { w: 400, h: 800 }, touch: { hit: { tag: 7, relation: 'self' }, receiver: { tag: 7, relation: 'self', decidedIn: 'bubble' } }, target: { found: true, tag: 7, count: 1 } });
+    if (m.cmd === 'measure') return ok({ joined: [] });
+    return ok({});
+  });
+  t.after(() => app.close());
+  await new Promise((r) => setTimeout(r, 100));
+  const r = await uitq(['press', '--at', '100,100', '--hold', '300', '--json', '--port', String(port)]);
+  assert.equal(r.code, 0, r.stderr);
+  const down = touches.find((x) => x.phase === 'down');
+  assert.equal(down.liftAfterMs, 300);
+  assert.ok(touches.some((x) => x.phase === 'await'), 'waits for the native lift');
+  assert.ok(!touches.some((x) => x.phase === 'up'), 'no lift is sent after the reads');
+  const out = JSON.parse(r.stdout);
+  assert.ok(Math.abs(out.up.heldMs - 300) < 60, `held ${out.up.heldMs}`);
+  assert.ok((out.warnings || []).some((w) => /not observed while held/.test(w)), 'slow reads are reported, not stretched into the hold');
+});
+
+test('exit codes: 2 when nothing could be judged (no server), 1 for squeezed findings', async (t) => {
+  const port = await freePort();
+  const none = await uitq(['squeezed', '--port', String(port), '--wait', '1']);
+  assert.equal(none.code, 2, 'no server: could not judge');
+  const server = await serve(port, tmpDir());
+  t.after(() => server.child.kill());
+  const noApp = await uitq(['squeezed', '--port', String(port), '--wait', '1']);
+  assert.equal(noApp.code, 2, 'no app connected: could not judge');
+  const app = await fakeApp(port, hello(), (m) => ({ type: 'response', id: m.id, ok: true, result: { nodes: [{ testID: 'btn', type: 'RCTView', status: 'visible', verdict: 'squeezed', assigned: { w: 95, h: 30 }, issues: [{ kind: 'squeezed', axis: 'width', declared: 150, assigned: 95 }] }] } }));
+  t.after(() => app.close());
+  await new Promise((r) => setTimeout(r, 100));
+  const found = await uitq(['squeezed', '--port', String(port)]);
+  assert.equal(found.code, 1, 'a finding exits 1 without --allow');
+});
+
+test('nav opens a deep link and waits until the route and screens settle; back says when nothing went back', async (t) => {
+  const port = await freePort();
+  const server = await serve(port, tmpDir());
+  t.after(() => server.child.kill());
+  let opened = null, x = 390, focused = ['(tabs)', 'index'];
+  const app = await fakeApp(port, hello({ platform: 'android', os: 'Android 17' }), (m) => {
+    const ok = (result) => ({ type: 'response', id: m.id, ok: true, result });
+    if (m.cmd === 'open') { opened = m.params.url; focused = ['budgets']; return ok({ ok: true, action: 'open' }); }
+    if (m.cmd === 'route') return ok({ ok: true, found: true, focused, navigators: [{ type: 'stack', index: 0, routes: [{ name: focused[0] }] }] });
+    // The pushed screen slides in over a few polls, then rests.
+    if (m.cmd === 'screens') { x = Math.max(0, x - 150); return ok({ ok: true, screens: [{ tag: 2, frame: { x, y: 0, w: 390, h: 844 }, animating: x > 0 }] }); }
+    if (m.cmd === 'back') return ok({ ok: true, action: 'back' });
+    return ok({});
+  });
+  t.after(() => app.close());
+  await new Promise((r) => setTimeout(r, 100));
+  const r = await uitq(['nav', 'financesample://budgets', '--json', '--port', String(port)]);
+  assert.equal(r.code, 0, r.stdout + r.stderr);
+  const body = JSON.parse(r.stdout).result;
+  assert.equal(opened, 'financesample://budgets');
+  assert.deepEqual(body.before, ['(tabs)', 'index']);
+  assert.deepEqual(body.after, ['budgets']);
+  assert.equal(body.settled, true);
+  // The fake's stack has one screen: back is refused (on Android it would leave the app).
+  const b = await uitq(['back', '--port', String(port)]);
+  assert.equal(b.code, 1, b.stdout + b.stderr);
+  assert.match(b.stderr, /nothing to go back to .*leave the app/);
+  // --force sends it; the route does not change, which is said.
+  const f = await uitq(['back', '--force', '--port', String(port)]);
+  assert.equal(f.code, 1, f.stdout + f.stderr);
+  assert.match(f.stdout, /nothing went back/);
+  // swipe --back is the same named gesture.
+  const sb = await uitq(['swipe', '--back', '--port', String(port)]);
+  assert.match(sb.stderr, /nothing to go back to/);
+  const bad = await uitq(['nav', 'budgets', '--port', String(port)]);
+  assert.equal(bad.code, 1);
+  assert.match(bad.stderr, /Usage: uitq nav <deep link>/);
 });

@@ -9,6 +9,7 @@ import { AnimFixtures } from './AnimFixtures';
 import { GestureFixtures } from './GestureFixtures';
 import { LayerFixtures } from './LayerFixtures';
 import { RNGHFixtures } from './RNGHFixtures';
+import { AlignFixtures } from './AlignFixtures';
 
 export default function App() {
   const [presses, setPresses] = useState(0);
@@ -89,6 +90,7 @@ export default function App() {
             <Rect testID="chart-bar" x={10} y={10} width={30} height={40} fill="#12A150" stroke="#0E1726" strokeWidth={2} />
             <Circle testID="chart-dot" cx={80} cy={30} r={12} fill="rgba(59,91,253,0.5)" />
             <Line testID="chart-line" x1={100} y1={50} x2={150} y2={10} stroke="#D93A3A" strokeWidth={3} opacity={0.8} />
+            <Line testID="chart-hline" x1={10} y1={55} x2={150} y2={55} stroke="#0E1726" strokeWidth={1} />
           </Svg>
           <BlurView testID="blur" intensity={50} tint="dark" style={styles.effect} />
           <GlassView testID="glass" glassEffectStyle="regular" isInteractive tintColor="#3B5BFD" style={styles.effect} />
@@ -99,6 +101,7 @@ export default function App() {
           <AnimFixtures />
           <GestureFixtures />
           <RNGHFixtures />
+          <AlignFixtures />
           <View testID="offscreen" style={styles.offscreen} />
         </ScrollView>
         {/* Pinned to the bottom with no keyboard avoidance: the keyboard covers it. */}

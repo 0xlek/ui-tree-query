@@ -47,6 +47,7 @@ void UiTreeQueryTraceSample(int index, const double *values);
 void UiTreeQueryTraceSetScreen(double width, double height);
 /// A native animation event on a watched view (e.g. a Core Animation animation was added).
 void UiTreeQueryTraceNativeEvent(int index, const char *name, const char *json);
+void UiTreeQueryTraceGestureEvent(const char *json);
 void UiTreeQueryTraceReset(void);
 /// One device pixel in pt/dp (1 / screen scale): motion slower than this per frame is not a stall.
 void UiTreeQueryTraceSetPixel(double pt);

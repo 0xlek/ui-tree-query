@@ -7,7 +7,7 @@ const { EventEmitter } = require('events');
 const { WebSocketServer } = require('ws');
 const { Registry, httpError } = require('./registry');
 
-const COMMANDS = new Set(['ping', 'tree', 'measure', 'fits', 'squeezed', 'testids', 'styles', 'screenshot', 'fps', 'trace', 'covered', 'layers', 'touchmap', 'pressstate', 'scrollstate', 'touch', 'gesture', 'tap', 'scroll', 'focus', 'type', 'blur']);
+const COMMANDS = new Set(['ping', 'tree', 'measure', 'fits', 'squeezed', 'testids', 'styles', 'screenshot', 'fps', 'trace', 'covered', 'layers', 'touchmap', 'pressstate', 'align', 'scrollstate', 'route', 'screens', 'open', 'back', 'touch', 'gesture', 'tap', 'scroll', 'focus', 'type', 'blur']);
 const WEB_ROOT = path.join(__dirname, '..', 'web');
 const STATIC = { '/': 'index.html', '/app.js': 'app.js', '/geometry.js': 'geometry.js', '/style.css': 'style.css' };
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8' };
@@ -73,10 +73,14 @@ function validateFps(params) {
 function validateAction(params, cmd) {
   const out = {};
   for (const k of Object.keys(params)) {
-    if (!['testID', 'index', ...(cmd === 'scroll' ? ['x', 'y', 'to', 'animated'] : [])].includes(k)) throw httpError(400, `Unknown ${cmd} field "${k}"`);
+    if (!['testID', 'index', 'tag', ...(cmd === 'scroll' ? ['x', 'y', 'to', 'animated'] : [])].includes(k)) throw httpError(400, `Unknown ${cmd} field "${k}"`);
   }
   if (typeof params.testID !== 'string' || !params.testID || params.testID.length > 256) throw httpError(400, `${cmd} needs a testID (1-256 characters)`);
   out.testID = params.testID;
+  if (params.tag !== undefined) {
+    if (!Number.isInteger(params.tag) || params.tag < 0) throw httpError(400, 'tag must be a whole number');
+    out.tag = params.tag;
+  }
   if (params.index !== undefined) {
     if (!Number.isInteger(params.index) || params.index < 0 || params.index > 10000) throw httpError(400, 'index must be a whole number from 0 to 10000');
     out.index = params.index;
@@ -181,14 +185,22 @@ function validateTouch(params) {
   const out = {};
   for (const [k, v] of Object.entries(params)) {
     if (k === 'phase') {
-      if (!['down', 'move', 'up', 'cancel'].includes(v)) throw httpError(400, 'phase must be down, move, up or cancel');
+      if (!['down', 'move', 'up', 'cancel', 'await'].includes(v)) throw httpError(400, 'phase must be down, move, up, cancel or await');
       out.phase = v;
+    } else if (k === 'liftAfterMs') {
+      if (typeof v !== 'number' || !(v >= 0 && v <= 30000)) throw httpError(400, 'liftAfterMs must be 0 to 30000');
+      out.liftAfterMs = v;
+    } else if (k === 'liftPhase') {
+      if (v !== 'up' && v !== 'cancel') throw httpError(400, 'liftPhase must be up or cancel');
+      out.liftPhase = v;
     } else if (k === 'x' || k === 'y') {
       if (typeof v !== 'number' || !Number.isFinite(v)) throw httpError(400, `${k} must be a number`);
       out[k] = v;
     } else throw httpError(400, `Unknown touch field "${k}"`);
   }
+  if (out.phase === 'await') return { phase: 'await' };
   if (!out.phase || out.x === undefined || out.y === undefined) throw httpError(400, 'touch needs phase, x and y');
+  if (out.liftAfterMs !== undefined && out.phase !== 'down') throw httpError(400, 'liftAfterMs goes with phase down');
   return out;
 }
 
@@ -231,6 +243,21 @@ function validateParams(params, cmd) {
   if (cmd === 'trace') return validateTrace(params);
   if (cmd === 'tap' || cmd === 'scroll') return validateAction(params, cmd);
   if (cmd === 'touch') return validateTouch(params);
+  if (cmd === 'scrollstate') {
+    for (const k of Object.keys(params)) if (k !== 'tags') throw httpError(400, `Unknown scrollstate field "${k}"`);
+    if (params.tags === undefined) return {};
+    if (!Array.isArray(params.tags) || params.tags.length > 50 || !params.tags.every((t) => Number.isInteger(t) && t > 0)) throw httpError(400, 'tags must be a list of view tags');
+    return { tags: params.tags };
+  }
+  if (cmd === 'route' || cmd === 'screens' || cmd === 'back') {
+    for (const k of Object.keys(params)) throw httpError(400, `Unknown ${cmd} field "${k}"`);
+    return {};
+  }
+  if (cmd === 'open') {
+    for (const k of Object.keys(params)) if (k !== 'url') throw httpError(400, `Unknown open field "${k}"`);
+    if (typeof params.url !== 'string' || !/^[a-z][a-z0-9+.-]*:/i.test(params.url) || params.url.length > 2048) throw httpError(400, 'open needs url: a deep link such as myapp://budgets');
+    return { url: params.url };
+  }
   if (cmd === 'gesture') return validateGesture(params);
   if (cmd === 'focus' || cmd === 'type' || cmd === 'blur') return validateTextInput(params, cmd);
   const out = {};
@@ -257,6 +284,19 @@ function validateParams(params, cmd) {
     if (typeof params.target !== 'string' || !params.target) throw httpError(400, 'target must be a test id');
     out.target = params.target;
   }
+  if (params.nodes !== undefined) {
+    if (!Array.isArray(params.nodes) || params.nodes.length > 200 || !params.nodes.every((n) => typeof n === 'string' && n && n.length <= 200)) throw httpError(400, 'nodes must be a list of test ids or globs');
+    out.nodes = params.nodes;
+  }
+  if (params.axis !== undefined) {
+    if (!['x', 'y', 'both'].includes(params.axis)) throw httpError(400, 'axis must be x, y or both');
+    out.axis = params.axis;
+  }
+  if (params.expect !== undefined) {
+    if (!['left', 'center', 'right', 'top', 'bottom', 'start', 'end'].includes(params.expect)) throw httpError(400, 'expect must be left, center, right, top, bottom, start or end');
+    out.expect = params.expect;
+  }
+  if (cmd === 'align' && !out.target) throw httpError(400, 'align needs target: the parent test id');
   if (params.targetTag !== undefined) {
     if (!Number.isInteger(params.targetTag) || params.targetTag < 0) throw httpError(400, 'targetTag must be a whole number');
     out.targetTag = params.targetTag;

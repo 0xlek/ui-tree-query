@@ -162,7 +162,7 @@ object UiTreeQueryClient {
       "screenshot" -> Screenshot.capture(currentActivity(), Screenshot.Options(params)) { shot ->
         socket.send("{\"type\":\"response\",\"id\":$id,\"ok\":true,\"platform\":\"android\",\"result\":{\"screenshot\":$shot}}")
       }
-      "tree", "measure", "fits", "squeezed", "testids", "styles", "covered", "layers", "touchmap", "pressstate" -> {
+      "tree", "measure", "fits", "squeezed", "testids", "styles", "covered", "layers", "touchmap", "pressstate", "align" -> {
         // The React walk first (JS thread), then the native snapshot (and screenshot) on the main
         // thread when the walk's answer arrives: the two describe the screen within a frame of each
         // other. The C++ join then runs off the main thread.
@@ -183,10 +183,12 @@ object UiTreeQueryClient {
           } else {
             val fabric = ctx?.let { com.facebook.react.uimanager.UIManagerHelper.getUIManager(it, com.facebook.react.uimanager.common.UIManagerType.FABRIC) }
             NativeTree.fabricView = fabric?.let { f -> { tag: Int -> f.resolveView(tag) } }
+            NativeTree.withText = cmd !in setOf("layers", "touchmap", "covered")
             try {
               NativeTree.snapshot(a, params.optBoolean("visibleOnly", true)).toString()
             } finally {
               NativeTree.fabricView = null
+              NativeTree.withText = true
             }
           }
           // While a trace records, stamp this read into it: drops it causes are the tool's, not the app's.
@@ -225,7 +227,11 @@ object UiTreeQueryClient {
         socket.send("{\"type\":\"response\",\"id\":$id,\"ok\":true,\"platform\":\"android\",\"result\":$result}")
       }
       "scrollstate" -> {
-        val result = JSONObject().put("scrollers", NativeTree.scrollState(currentActivity())).toString()
+        val start = android.os.SystemClock.elapsedRealtimeNanos()
+        val tags = params.optJSONArray("tags")?.let { a -> (0 until a.length()).mapNotNull { a.optInt(it, -1).takeIf { t -> t > 0 } } }
+        val result = JSONObject().put("scrollers", NativeTree.scrollState(currentActivity(), tags)).toString()
+        // A read on the UI thread while a trace records: stamped, so its cost is the tool's.
+        if (UiTreeQueryCore.traceRunning()) UiTreeQueryCore.traceToolRead("scrollstate", (android.os.SystemClock.elapsedRealtimeNanos() - start) / 1e6, 0.0)
         socket.send("{\"type\":\"response\",\"id\":$id,\"ok\":true,\"platform\":\"android\",\"result\":$result}")
       }
       "gesture" -> {
@@ -236,10 +242,48 @@ object UiTreeQueryClient {
       }
       "touch" -> {
         params.remove("cmd")
+        if (params.optString("phase") == "await") {
+          TouchInjector.awaitLift { result -> socket.send("{\"type\":\"response\",\"id\":$id,\"ok\":true,\"platform\":\"android\",\"result\":$result}") }
+          return
+        }
         val result = TouchInjector.inject(currentActivity(), params)
         socket.send("{\"type\":\"response\",\"id\":$id,\"ok\":true,\"platform\":\"android\",\"result\":$result}")
       }
-      "tap", "scroll" -> {
+      "open" -> {
+        // A deep link into the app, the way the system delivers one (expo-router / Linking route it).
+        val a = currentActivity()
+        val url = params.optString("url")
+        val result = try {
+          if (a == null) throw IllegalStateException("no activity")
+          val intent = android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url)).setPackage(a.packageName)
+          a.startActivity(intent)
+          JSONObject().put("ok", true).put("action", "open")
+        } catch (e: Throwable) {
+          JSONObject().put("ok", false).put("error", e.message ?: "could not open $url")
+        }
+        socket.send("{\"type\":\"response\",\"id\":$id,\"ok\":true,\"platform\":\"android\",\"result\":$result}")
+      }
+      "back" -> {
+        // The system back key, sent to the window on top (a Modal is its own dialog window): the
+        // dialog or the activity handles it as it would a real back press.
+        val a = currentActivity()
+        val top = a?.let { NativeTree.rootViews(it).lastOrNull { v -> v.isShown } }
+        val result = if (top == null) JSONObject().put("ok", false).put("error", "no window") else {
+          val now = android.os.SystemClock.uptimeMillis()
+          val down = android.view.KeyEvent(now, now, android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_BACK, 0)
+          val up = android.view.KeyEvent(now, now + 50, android.view.KeyEvent.ACTION_UP, android.view.KeyEvent.KEYCODE_BACK, 0)
+          top.dispatchKeyEvent(down)
+          top.dispatchKeyEvent(up)
+          JSONObject().put("ok", true).put("action", "back").put("window", top.javaClass.simpleName)
+        }
+        socket.send("{\"type\":\"response\",\"id\":$id,\"ok\":true,\"platform\":\"android\",\"result\":$result}")
+      }
+      "screens" -> {
+        val a = currentActivity()
+        val list = if (a == null) org.json.JSONArray() else NativeTree.screens(a)
+        socket.send("{\"type\":\"response\",\"id\":$id,\"ok\":true,\"platform\":\"android\",\"result\":${JSONObject().put("ok", true).put("screens", list)}}")
+      }
+      "tap", "scroll", "route" -> {
         params.put("action", cmd)
         params.remove("cmd")
         runScript(actionsSource, "ui-tree-query-actions.js", params.toString()) { result, error ->

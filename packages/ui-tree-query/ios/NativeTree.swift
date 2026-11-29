@@ -72,6 +72,35 @@ enum NativeTree {
     return system
   }
 
+  /// react-native-screens' screen views on screen, where Core Animation draws them now (presentation
+  /// layers, so a push or pop in flight shows its current position) and whether one is animating.
+  static func screens() -> [[String: Any]] {
+    var out: [[String: Any]] = []
+    let (windows, _) = visibleWindows()
+    func walk(_ v: UIView, _ window: UIWindow, _ depth: Int) {
+      guard depth < 80, !v.isHidden else { return }
+      let cls = NSStringFromClass(type(of: v))
+      if cls == "RNSScreenView" || cls == "RNSModalScreen" || cls.hasPrefix("RNSScreenView") {
+        let p = v.layer.presentation()
+        var animating = !(v.layer.animationKeys() ?? []).isEmpty
+        var r = v.convert(v.bounds, to: window)
+        if let pl = p {
+          r = pl.convert(pl.bounds, to: window.layer.presentation() ?? window.layer)
+          animating = animating || abs(pl.position.x - v.layer.position.x) > 0.5 || abs(pl.position.y - v.layer.position.y) > 0.5
+        }
+        var up = v.superview
+        while let a = up, !animating {
+          if !(a.layer.animationKeys() ?? []).isEmpty { animating = true }
+          up = a.superview
+        }
+        out.append(["cls": cls, "tag": v.tag, "frame": rect(r), "alpha": finite(CGFloat(p?.opacity ?? v.layer.opacity)), "animating": animating])
+      }
+      for s in v.subviews { walk(s, window, depth + 1) }
+    }
+    for (w, _) in windows { walk(w, w, 0) }
+    return out
+  }
+
   static func visibleWindows() -> (windows: [(UIWindow, CGPoint)], screen: UIScreen?) {
     var windows: [(UIWindow, CGPoint)] = []
     let scenes = visibleScenes()
@@ -82,6 +111,9 @@ enum NativeTree {
     }
     return (windows, scenes.first?.screen)
   }
+
+  /// Text layout per text view is the costliest part of a snapshot: off for reads that never use it.
+  static var withText = true
 
   static func snapshot(visibleOnly: Bool, hitAt: CGPoint? = nil) -> [String: Any] {
     let (windows, screen) = visibleWindows()
@@ -95,21 +127,46 @@ enum NativeTree {
 
   /// Every scroll view on screen with its offset, without reading anything else: cheap enough to poll
   /// while content flings. Rect in screen points; tag and testID of the React view that owns it.
-  static func scrollState() -> [[String: Any]] {
+  private final class WeakScroll {
+    weak var view: UIScrollView?
+    init(_ v: UIScrollView) { view = v }
+  }
+  /// The scroll views found by the last full scrollState, by tag: a poll for those reads only them.
+  private static var scrollCache: [Int: WeakScroll] = [:]
+
+  private static func scrollEntry(_ s: UIScrollView, _ w: UIWindow) -> [String: Any] {
+    let owner = s.tag > 0 ? s : (s.superview?.tag ?? 0) > 0 ? s.superview! : s
+    let r = s.convert(s.bounds, to: nil)
+    let sr = w.convert(r, to: w.screen.coordinateSpace)
+    var e: [String: Any] = [
+      // The same offset `measure` reports (bounds origin), so before and after compare.
+      "offset": ["x": finite(s.bounds.origin.x), "y": finite(s.bounds.origin.y)],
+      "rect": ["x": finite(sr.minX), "y": finite(sr.minY), "w": finite(sr.width), "h": finite(sr.height)],
+      "tracking": s.isTracking, "decelerating": s.isDecelerating,
+    ]
+    if owner.tag > 0 { e["tag"] = owner.tag }
+    if let id = owner.accessibilityIdentifier ?? s.accessibilityIdentifier, !id.isEmpty { e["testID"] = id }
+    return e
+  }
+
+  /// Scroll views on screen with their offsets. With `tags`, only those (from the last full read):
+  /// cheap enough to poll every frame while content flings without taking the UI thread.
+  static func scrollState(tags: [Int]? = nil) -> [[String: Any]] {
+    if let tags, !tags.isEmpty {
+      var out: [[String: Any]] = []
+      var all = true
+      for t in tags {
+        guard let s = scrollCache[t]?.view, let w = s.window else { all = false; break }
+        out.append(scrollEntry(s, w))
+      }
+      if all { return out }
+    }
     var out: [[String: Any]] = []
+    scrollCache = [:]
     func find(_ v: UIView, _ w: UIWindow) {
       if let s = v as? UIScrollView, !s.isHidden {
-        let owner = s.tag > 0 ? s : (s.superview?.tag ?? 0) > 0 ? s.superview! : s
-        let r = s.convert(s.bounds, to: nil)
-        let sr = w.convert(r, to: w.screen.coordinateSpace)
-        var e: [String: Any] = [
-          // The same offset `measure` reports (bounds origin), so before and after compare.
-          "offset": ["x": finite(s.bounds.origin.x), "y": finite(s.bounds.origin.y)],
-          "rect": ["x": finite(sr.minX), "y": finite(sr.minY), "w": finite(sr.width), "h": finite(sr.height)],
-          "tracking": s.isTracking, "decelerating": s.isDecelerating,
-        ]
-        if owner.tag > 0 { e["tag"] = owner.tag }
-        if let id = owner.accessibilityIdentifier ?? s.accessibilityIdentifier, !id.isEmpty { e["testID"] = id }
+        let e = scrollEntry(s, w)
+        if let t = e["tag"] as? Int { scrollCache[t] = WeakScroll(s) }
         out.append(e)
       }
       for c in v.subviews { find(c, w) }
@@ -242,7 +299,7 @@ enum NativeTree {
       node["contents"] = true
       node["contentOpacity"] = o
     }
-    if let text = textMetrics(v, window: window) { node["textMetrics"] = text }
+    if withText, let text = textMetrics(v, window: window) { node["textMetrics"] = text }
     if let input = TextInputs.info(v) { node["input"] = input }
     let style = Styles.rendered(v, effectiveOpacity: effectiveOpacity, window: window, origin: origin)
     if !style.isEmpty { node["style"] = style }
@@ -412,7 +469,38 @@ enum NativeTree {
         out["fontScale"] = Double(after.pointSize / before.pointSize)
       }
     }
-    if let runs = textRuns(original, content: content) { out["runs"] = runs }
+    // Typography for alignment, from the layout React Native draws (its settings when readable):
+    // each drawn line (glyph extent with the text alignment applied, top, baseline, bottom) in the
+    // view's coordinates, and the first run's font metrics (after any font shrinking).
+    if content.width > 0, content.height > 0 {
+      let attrs = paragraphAttributes(v) ?? ParagraphAttrs(maxLines: 0, mode: 0)
+      let (storage, lm, tc) = rnLayout(original, content.size, attrs)
+      var lineBoxes: [[String: Any]] = []
+      lm.enumerateLineFragments(forGlyphRange: lm.glyphRange(for: tc)) { lineRect, _, _, glyphs, _ in
+        // Trailing spaces and the line break are laid out but not drawn: leave them out of the extent.
+        var drawn = glyphs
+        while drawn.length > 0 {
+          let ci = lm.characterIndexForGlyph(at: NSMaxRange(drawn) - 1)
+          guard ci < storage.length, let u = Unicode.Scalar((storage.string as NSString).character(at: ci)),
+                CharacterSet.whitespacesAndNewlines.contains(u) else { break }
+          drawn.length -= 1
+        }
+        guard drawn.length > 0 else { return }
+        let ink = lm.boundingRect(forGlyphRange: drawn, in: tc)
+        let baseline = lineRect.minY + lm.location(forGlyphAt: drawn.location).y
+        lineBoxes.append([
+          // An ellipsized line's hidden glyphs still have bounds: the drawn extent stays in the box.
+          "left": finite(content.minX + max(0, ink.minX)), "right": finite(content.minX + min(content.width, ink.maxX)),
+          "top": finite(content.minY + lineRect.minY), "baseline": finite(content.minY + baseline), "bottom": finite(content.minY + lineRect.maxY),
+        ])
+      }
+      out["lineBoxes"] = lineBoxes
+      if let f = storage.attribute(.font, at: 0, effectiveRange: nil) as? UIFont {
+        out["font"] = ["size": finite(f.pointSize), "ascender": finite(f.ascender), "descender": finite(-f.descender),
+                       "capHeight": finite(f.capHeight), "xHeight": finite(f.xHeight)]
+      }
+    }
+    if let runs = textRuns(original, content: content, attrs: paragraphAttributes(v)) { out["runs"] = runs }
     return out
   }
 
@@ -421,17 +509,17 @@ enum NativeTree {
   /// horizontally and the font's ascent to descent around the baseline, like a browser's inline box.
   /// Ranges are UTF-16 offsets; rects are in the paragraph view's own coordinates. Laid out with
   /// TextKit 1 at the paragraph's content width, as React Native's own text layout manager does.
-  private static func textRuns(_ text: NSAttributedString, content: CGRect) -> [[String: Any]]? {
+  private static func textRuns(_ text: NSAttributedString, content: CGRect, attrs: ParagraphAttrs? = nil) -> [[String: Any]]? {
     var ranges: [NSRange] = []
     text.enumerateAttributes(in: NSRange(location: 0, length: text.length)) { _, range, _ in ranges.append(range) }
     guard ranges.count > 1, ranges.count <= 64, content.width > 0 else { return nil }
-    let storage = NSTextStorage(attributedString: text)
-    let manager = NSLayoutManager()
-    let container = NSTextContainer(size: CGSize(width: content.width, height: unbounded))
-    container.lineFragmentPadding = 0
-    manager.addTextContainer(container)
-    storage.addLayoutManager(manager)
-    manager.ensureLayout(for: container)
+    // React Native's own layout (no font leading, its baseline offset for line heights), as drawn.
+    // The layout manager holds its storage weakly: keep it alive until the runs are read.
+    let (storage, manager, container) = rnLayout(text, CGSize(width: content.width, height: unbounded), attrs.map { a in
+      var a = a
+      a.maxLines = 0  // runs of every line, also the ones a line limit hides
+      return a
+    } ?? ParagraphAttrs(maxLines: 0, mode: 0))
     var runs: [[String: Any]] = []
     for range in ranges {
       let font = text.attribute(.font, at: range.location, effectiveRange: nil) as? UIFont
@@ -450,6 +538,7 @@ enum NativeTree {
       }
       if !rects.isEmpty { runs.append(["start": range.location, "end": NSMaxRange(range), "rects": rects]) }
     }
+    withExtendedLifetime(storage) {}
     return runs.isEmpty ? nil : runs
   }
 

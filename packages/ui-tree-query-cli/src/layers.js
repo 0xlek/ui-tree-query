@@ -12,7 +12,8 @@ const rect = (r) => (r && fin(r.x) ? `${r1(r.x)},${r1(r.y)} ${r1(r.w)}×${r1(r.h
 
 function who(d) {
   if (!d) return '-';
-  const id = d.testID ? d.testID : d.type || d.view || '?';
+  if (d.devOverlay) return String(d.devOverlay);
+  const id = d.testID ? d.testID : d.label ? `${d.type || 'view'} around ${d.label}` : d.type || d.view || '?';
   const extra = [d.owner, d.testID && d.type].filter(Boolean);
   return extra.length ? `${id} (${extra.join(', ')})` : id;
 }
@@ -67,8 +68,12 @@ function covered(res, c, { allowed = 0 } = {}) {
     const hidden = cv.opaque >= 0.99 ? c.red('hidden') : cv.opaque > 0 ? c.yellow(`${pct(cv.opaque)} hidden`) : cv.unknown > 0 ? '' : `${pct(cv.translucent)} tinted`;
     const maybe = cv.unknown > 0 ? c.yellow(`${pct(cv.unknown)} under content whose transparency is unknown (image, video, Skia, web): may be hidden`) : '';
     lines.push(`${c.cyan(n.testID || n.type)} ${c.dim(n.type || '')} ${rect(n.rect)}  ${[hidden, maybe].filter(Boolean).join(', ')}${(cv.opaque > 0 || cv.unknown > 0) && cv.translucent > 0 ? `, ${pct(cv.translucent)} tinted` : ''}`);
-    for (const b of cv.by || []) lines.push(`    ${b.opaque ? c.red('opaque') : b.unknown ? c.yellow('unknown opacity') : 'translucent'} ${who(b)} ${c.dim(`${b.view} #${b.order}`)} over ${pct(b.share)} of it`);
+    if (n.stack) lines.push(c.dim(`    uniform overlap ${n.stack.overlap} pt ×${n.stack.count} along ${n.stack.axis} with its siblings (a stack, likely intended: --allow '${n.testID || n.type}' accepts it)`));
+    else for (const b of cv.by || []) lines.push(`    ${b.opaque ? c.red('opaque') : b.unknown ? c.yellow('unknown opacity') : 'translucent'} ${who(b)} ${c.dim(`${b.view} #${b.order}`)} over ${pct(b.share)} of it`);
   }
+  // A dev overlay over app content is the tester's setup, not the app: said once.
+  const dev = nodes.flatMap((n) => ((n.coverage || {}).by || []).filter((b) => b.devOverlay));
+  if (dev.length) lines.push(c.yellow(`${dev[0].devOverlay} covers ${new Set(nodes.filter((n) => ((n.coverage || {}).by || []).some((b) => b.devOverlay)).map((n) => n.testID || n.type)).size} element(s): dismiss it for clean results.`));
   for (const o of r.overlays || []) {
     lines.push('', `${c.bold('Overlay')} ${c.cyan(who(o))} covers ${pct(o.coversScreen)} of the screen and is drawn over content on ${pct(o.drawnOverContent)} of it · ${o.opaque ? 'opaque' : `translucent (background ${o.background || 0})`} · ${o.blocksTouches ? c.yellow('takes the touches') : 'lets touches through'}`);
   }

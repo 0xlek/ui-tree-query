@@ -41,6 +41,12 @@ bool truthy(const Json *j) { return j && j->t == Json::T::Bool && j->b; }
 
 double round1(double v) { return std::round(v * 10) / 10; }
 
+std::string fmtNum(double v) {
+  char b[32];
+  std::snprintf(b, sizeof b, "%g", std::round(v * 1000) / 1000);
+  return b;
+}
+
 /// Length in UTF-16 code units (what NSString and Java strings index by) of UTF-8 text.
 size_t utf16Length(const std::string &s) {
   size_t n = 0;
@@ -145,11 +151,16 @@ double overlap(const Rect &a, const Rect &b) {
 }
 
 // "keyboard": on screen, but every visible point is behind the on-screen keyboard (screen coordinates).
-std::string statusOf(const Json *n, bool hasTag, const std::optional<Rect> &keyboard = std::nullopt) {
-  if (!n) return hasTag ? "flattened" : "not-mounted";
+std::string statusOf(const Json *n, bool hasTag, const std::optional<Rect> &keyboard = std::nullopt, const Json *rn = nullptr) {
+  if (!n) return !hasTag ? "not-mounted" : rn && truthy(rn->get("detached")) ? "detached" : "flattened";
   if (isHidden(*n)) return "hidden";
   auto vis = Rect::from(n->get("visibleRect"));
-  if (!vis) return "offscreen";
+  if (!vis) {
+    // Out of view where the keyboard is (a scroll view that shrank for it): the keyboard is what hides it.
+    auto sf = Rect::from(n->get("screenFrame"));
+    if (keyboard && sf && overlap(*sf, *keyboard) > 0) return "keyboard";
+    return "offscreen";
+  }
   if (keyboard) {
     auto sv = Rect::from(n->get("screenVisibleRect"));
     if (sv && sv->area() > 0 && overlap(*sv, *keyboard) + kEps >= sv->area()) return "keyboard";
@@ -308,7 +319,8 @@ Json analyzeFit(const Json *nv, const Json &style, const Json &props, const std:
                                         {"hasHeight", Json::number(round1(frame->h))},
                                         {"ellipsized", Json::boolean(ellipsized)},
                                         // a single rendered line is cut along its width: the width it would need
-                                        {"needsWidth", num(tm->get("renderedLines")) == 1 && natural ? Json::number(round1(natural->w)) : Json()},
+                                        // (only when it is wider than the box: otherwise the line is cut by height)
+                                        {"needsWidth", num(tm->get("renderedLines")) == 1 && natural && natural->w > frame->w + kEps ? Json::number(round1(natural->w)) : Json()},
                                         {"hasWidth", Json::number(round1(frame->w))},
                                         {"ellipsizeMode", ellipsized ? Json::string(mode ? *mode : "tail") : Json()},
                                         {"ellipsisSource", Json::string(source)}}));
@@ -375,7 +387,7 @@ Json testIDs(const std::vector<size_t> &hosts, std::unordered_map<size_t, Json> 
     if (nv) claimed.insert(nv);
     auto id = str(rn.get("testID"));
     if (!id) continue;
-    std::string status = statusOf(nv, rn.get("tag") != nullptr, keyboard);
+    std::string status = statusOf(nv, rn.get("tag") != nullptr, keyboard, &rn);
     Json e = Json::object();
     e.set("testID", Json::string(*id));
     auto source = str(rn.get("testIDSource"));
@@ -554,6 +566,7 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
     double wx = 0, wy = 0, sx = 0, sy = 0;
   };
   std::unordered_map<size_t, RootPlacement> placement;
+  std::unordered_map<size_t, std::pair<double, double>> nativeShift;  // host -> offset its native container adds
   auto placementOf = [&](size_t root) -> RootPlacement {
     if (auto it = placement.find(root); it != placement.end()) return it->second;
     RootPlacement p;
@@ -614,6 +627,41 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
     if (auto it = texts.find((long)i); it != texts.end()) node.set("text", Json::string(it->second));
 
     RootPlacement rp = placementOf(rootOf[i]);
+    // Containers the platform positions itself (an iOS page sheet sits 47 pt down, a screen moves
+    // during its transition): Yoga does not know, so everything inside is shifted by the container's
+    // native offset from its React layout.
+    std::pair<double, double> shift{0, 0};
+    if (long hp = hostParent[i]; hp >= 0) {
+      if (auto it = nativeShift.find((size_t)hp); it != nativeShift.end()) shift = it->second;
+    }
+    // React Native's Modal: its host view stays where it is declared, and the platform moves its
+    // children into the presented window or sheet, so the offset is taken at the first child.
+    // (the first host inside it that has a native view: RN wraps the content in a View that may be flattened).
+    bool modalChild = false;
+    if (nativeOf(f.get("tag"))) {
+      for (long a = hostParent[i]; a >= 0; a = hostParent[(size_t)a]) {
+        auto aty = str(fibers[(size_t)a].get("type"));
+        if (aty && (*aty == "RCTModalHostView" || *aty == "ModalHostView")) { modalChild = true; break; }
+        if (nativeOf(fibers[(size_t)a].get("tag"))) break;
+      }
+    }
+    if (auto ty = str(f.get("type")); modalChild || (ty && (ty->rfind("RNSModalScreen", 0) == 0 || ty->rfind("RNSScreen", 0) == 0 || ty->rfind("RNSFullWindowOverlay", 0) == 0))) {
+      auto nv = nativeOf(f.get("tag"));
+      auto nf = nv ? Rect::from(nv->get("frame")) : std::nullopt;
+      auto r = Rect::from(f.get("rect"));
+      if (nf && r) {
+        double dx = nf->x - (r->x + rp.wx), dy = nf->y - (r->y + rp.wy);
+        if (std::fabs(dx) > kEps || std::fabs(dy) > kEps) {
+          shift = {dx, dy};
+          node.set("nativeOffset", Rect{dx, dy, 0, 0}.json());
+        }
+      }
+    }
+    if (shift.first != 0 || shift.second != 0) nativeShift[i] = shift;
+    rp.wx += shift.first;
+    rp.wy += shift.second;
+    rp.sx += shift.first;
+    rp.sy += shift.second;
     if (auto r = Rect::from(f.get("rect"))) {
       Rect w = r->offset(rp.wx, rp.wy);
       node.set("layout", w.json());
@@ -638,6 +686,38 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
       node.set("box", b->offset(rp.wx - sx, rp.wy - sy).json());
     }
     reactNodes.emplace(i, std::move(node));
+  }
+
+  // A host without a native view is flattened (merged into a drawn ancestor) only when every host
+  // between it and its nearest drawn ancestor can be flattened (plain views, Text inside Text). A
+  // screen that is not in the window (an inactive tab, a screen under a pushed one) has its views
+  // removed: its elements are "detached", not flattened.
+  {
+    auto flattenable = [&](size_t h) {
+      auto ty = str(reactNodes[h].get("type"));
+      if (!ty || *ty == "RCTView" || *ty == "View") return true;
+      long p = hostParent[h];
+      return isTextHost(ty) && p >= 0 && isTextHost(str(reactNodes[(size_t)p].get("type")));
+    };
+    for (size_t i : hosts) {
+      if (!reactNodes[i].get("tag") || nativeOf(reactNodes[i].get("tag"))) continue;
+      bool detached = !flattenable(i);
+      long a = hostParent[i];
+      while (!detached && a >= 0 && !nativeOf(reactNodes[(size_t)a].get("tag"))) {
+        if (!flattenable((size_t)a)) detached = true;
+        a = hostParent[(size_t)a];
+      }
+      if (detached) reactNodes[i].set("detached", Json::boolean(true));
+    }
+  }
+  // React Native's dev overlays (the LogBox toast and inspector): not the app's views.
+  for (size_t i : hosts) {
+    for (auto &o : owners[i]) {
+      if (o.find("LogBox") != std::string::npos) {
+        reactNodes[i].set("devOverlay", Json::string("React Native LogBox toast (dev only)"));
+        break;
+      }
+    }
   }
 
   struct HostGeom {
@@ -680,6 +760,8 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
     // Nested Text is laid out inside its paragraph, and SVG shapes inside their canvas; neither has a
     // layout box of its own that could overflow the parent.
     if (isTextHost(str(reactNodes[*it].get("type")))) continue;
+    // A Modal's content is drawn in the presented window, not around its placeholder.
+    if (auto mty = str(reactNodes[*it].get("type")); mty && (*mty == "ModalHostView" || *mty == "RCTModalHostView")) continue;
     for (size_t c : hostChildren[(long)*it]) {
       const HostGeom &cg = geom[c];
       if (cg.hidden || !cg.frame || cg.inSvg) continue;
@@ -774,6 +856,7 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
       if (auto t = rn.get("type")) d.set("type", *t);
       if (auto t = rn.get("tag")) d.set("tag", *t);
       if (auto t = rn.get("text"); t && t->isStr() && !t->s.empty()) d.set("text", Json::string(t->s.substr(0, 60)));
+      if (auto dv = rn.get("devOverlay")) d.set("devOverlay", *dv);
     } else if (auto id = p.node->get("testID")) {
       d.set("testID", *id);
     }
@@ -875,8 +958,23 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
       auto who = [&](size_t h) {
         Json r = Json::object();
         if (auto id = reactNodes[h].get("testID")) r.set("testID", *id);
+        else {
+          // No test id (a Gesture Handler detector, a wrapper): named by the first one inside it.
+          std::vector<size_t> stack;
+          if (auto hc = hostChildren.find((long)h); hc != hostChildren.end()) stack.assign(hc->second.rbegin(), hc->second.rend());
+          for (int guard = 0; !stack.empty() && guard < 200; guard++) {
+            size_t c = stack.back();
+            stack.pop_back();
+            if (auto id = str(reactNodes[c].get("testID")); id && !id->empty()) {
+              r.set("label", Json::string(*id));
+              break;
+            }
+            if (auto hc = hostChildren.find((long)c); hc != hostChildren.end()) stack.insert(stack.end(), hc->second.rbegin(), hc->second.rend());
+          }
+        }
         if (auto ty = reactNodes[h].get("type")) r.set("type", *ty);
         if (auto tg = reactNodes[h].get("tag")) r.set("tag", *tg);
+        if (auto dv = reactNodes[h].get("devOverlay")) r.set("devOverlay", *dv);
         if (auto o = reactNodes[h].get("owners"); o && o->isArr() && !o->a.empty()) r.set("owner", o->a.back());
         if (auto hs = fibers[h].get("handlers")) r.set("handlers", *hs);
         if (isDisabled(h)) r.set("disabled", Json::boolean(true));
@@ -1097,12 +1195,326 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
     return out;
   }
 
+  // Alignment of elements inside a parent, judged in device pixels. Measured on React's layout box
+  // (Yoga's frame: exact, on the pixel grid, without transforms), relative to the parent's content
+  // box (inside its border and padding). For each axis and each node: its offset from the content
+  // box's start edge, centre and end edge; which of them hold; which one the nodes share.
+  if (cmd == "align") {
+    auto tid = str(params.get("target"));
+    if (!tid || tid->empty()) {
+      out.set("error", Json::string("align needs a parent test id"));
+      return out;
+    }
+    double scale = 1;
+    if (auto sc = native.get("screen"); sc && sc->isObj()) scale = num(sc->get("scale"), 1);
+    if (!(scale > 0) || !std::isfinite(scale)) scale = 1;
+    long want = std::max(0LL, asInt(params.get("targetIndex")).value_or(0));
+    long parent = -1, count = 0;
+    for (size_t i : hosts) {
+      if (auto id = str(reactNodes[i].get("testID")); id && *id == *tid) {
+        if (count == want) parent = (long)i;
+        count++;
+      }
+    }
+    if (parent < 0) {
+      out.set("error", Json::string("no element has testID \"" + *tid + "\""));
+      return out;
+    }
+    out.set("count", Json::number(double(count)));
+    auto styleNum = [&](size_t h, std::initializer_list<const char *> keys) -> std::optional<double> {
+      const Json *st = reactNodes[h].get("style");
+      if (!st) return std::nullopt;
+      for (const char *k : keys) {
+        if (auto v = st->get(k); v && v->isNum() && std::isfinite(v->n)) return v->n;
+      }
+      return std::nullopt;
+    };
+    auto styleStr = [&](size_t h, const char *k) -> std::string {
+      const Json *st = reactNodes[h].get("style");
+      auto v = st ? str(st->get(k)) : nullptr;
+      return v ? *v : std::string();
+    };
+    // React Native's precedence: the side, then the axis shorthand, then the all-sides value.
+    auto side = [&](size_t h, const char *prefix, const char *edge, const char *axisKey) {
+      std::string p(prefix);
+      std::string e = p + edge, a = p + axisKey;
+      const char *s1 = e.c_str(), *s2 = a.c_str(), *s3 = p.c_str();
+      return styleNum(h, {s1, s2, s3}).value_or(0.0);
+    };
+    auto border = [&](size_t h, const char *edge) {
+      std::string k = std::string("border") + edge + "Width";
+      return styleNum(h, {k.c_str(), "borderWidth"}).value_or(0.0);
+    };
+    auto boxOf = [&](size_t h) { return Rect::from(fibers[h].get("box")); };
+    auto pb = boxOf((size_t)parent);
+    if (!pb) {
+      out.set("error", Json::string(*tid + " has no layout"));
+      return out;
+    }
+    Rect content{pb->x + border((size_t)parent, "Left") + side((size_t)parent, "padding", "Left", "Horizontal"),
+                 pb->y + border((size_t)parent, "Top") + side((size_t)parent, "padding", "Top", "Vertical"), 0, 0};
+    content.w = pb->right() - border((size_t)parent, "Right") - side((size_t)parent, "padding", "Right", "Horizontal") - content.x;
+    content.h = pb->bottom() - border((size_t)parent, "Bottom") - side((size_t)parent, "padding", "Bottom", "Vertical") - content.y;
+
+    // The nodes: matching descendants (--nodes), or the parent's own in-flow children.
+    std::vector<std::string> globs;
+    if (auto ns = params.get("nodes"); ns && ns->isArr()) {
+      for (auto &g : ns->a) if (g.isStr() && !g.s.empty()) globs.push_back(g.s);
+    }
+    auto inside = [&](size_t h) {
+      for (long a = hostParent[h]; a >= 0; a = hostParent[(size_t)a]) if (a == parent) return true;
+      return false;
+    };
+    std::vector<size_t> nodes;
+    Json skipped = Json::array();
+    for (size_t i : hosts) {
+      if ((long)i == parent) continue;
+      if (globs.empty()) {
+        if (hostParent[i] != parent) continue;
+      } else {
+        auto id = str(reactNodes[i].get("testID"));
+        bool hit = false;
+        for (auto &g : globs) hit = hit || (id && uitq::globMatch(g, *id));
+        if (!hit || !inside(i)) continue;
+      }
+      auto b = boxOf(i);
+      std::string why;
+      if (styleStr(i, "position") == "absolute" && globs.empty()) why = "absolutely positioned (not laid out by the parent)";
+      else if (styleStr(i, "display") == "none") why = "display none";
+      else if (!b || b->w <= 0 || b->h <= 0) why = "zero size";
+      if (!why.empty()) {
+        Json sk = Json::object();
+        if (auto id = reactNodes[i].get("testID")) sk.set("testID", *id);
+        sk.set("type", reactNodes[i].get("type") ? *reactNodes[i].get("type") : Json());
+        sk.set("why", Json::string(why));
+        skipped.push(std::move(sk));
+        continue;
+      }
+      nodes.push_back(i);
+    }
+    for (auto &g : globs) {
+      bool any = false;
+      for (size_t i : nodes) if (auto id = str(reactNodes[i].get("testID")); id && uitq::globMatch(g, *id)) any = true;
+      if (!any) {
+        Json sk = Json::object();
+        sk.set("testID", Json::string(g));
+        sk.set("why", Json::string("no element with this test id inside " + *tid));
+        skipped.push(std::move(sk));
+      }
+    }
+
+    auto px = [&](double pt) { return std::round(pt * scale * 1000) / 1000; };
+    auto fractional = [&](double pt) { double v = pt * scale; return std::fabs(v - std::round(v)) > 0.01; };
+    auto r3 = [](double v) { return std::round(v * 1000) / 1000; };
+    std::string flexDir = styleStr((size_t)parent, "flexDirection");
+    if (flexDir.empty()) flexDir = "column";
+    bool rowDir = flexDir.rfind("row", 0) == 0;
+
+    Json axes = Json::object();
+    // A parent's own children are stacked along its main axis, so by default only the cross axis
+    // is an alignment question (the main axis is spacing); named nodes are checked on both.
+    std::string axisParam = str(params.get("axis")) ? *str(params.get("axis")) : globs.empty() ? (rowDir ? "y" : "x") : "both";
+    for (int ax = 0; ax < 2; ax++) {
+      bool isX = ax == 0;
+      if ((axisParam == "x" && !isX) || (axisParam == "y" && isX)) continue;
+      const char *names[3] = {isX ? "left" : "top", "center", isX ? "right" : "bottom"};
+      const char *startEdge = isX ? "Left" : "Top", *endEdge = isX ? "Right" : "Bottom", *axisKey = isX ? "Horizontal" : "Vertical";
+      double c0 = isX ? content.x : content.y, c1 = isX ? content.right() : content.bottom();
+      Json list = Json::array();
+      int holds[3] = {0, 0, 0};
+      double lo[3] = {INFINITY, INFINITY, INFINITY}, hi[3] = {-INFINITY, -INFINITY, -INFINITY};
+      bool allText = true;
+      for (size_t i : nodes) {
+        Rect b = *boxOf(i);
+        // Text is aligned by its type, not its box: the box holds line height and font padding
+        // above and below the letters, and a stretched Text with textAlign center has its box at
+        // the start but its letters in the middle. Horizontally: the extent of its drawn lines;
+        // vertically: the first line's cap height to the last line's baseline (what designers align).
+        std::optional<Rect> textBody;
+        if (auto nv = nativeOf(fibers[i].get("tag"))) {
+          if (auto tm = nv->get("textMetrics"); tm && tm->isObj()) {
+            auto lines = tm->get("lineBoxes");
+            auto font = tm->get("font");
+            if (lines && lines->isArr() && !lines->a.empty() && font && font->isObj()) {
+              double l = INFINITY, r = -INFINITY;
+              for (auto &ln : lines->a) {
+                l = std::min(l, num(ln.get("left"), INFINITY));
+                r = std::max(r, num(ln.get("right"), -INFINITY));
+              }
+              double firstBase = num(lines->a.front().get("baseline"), NAN), lastBase = num(lines->a.back().get("baseline"), NAN);
+              double cap = num(font->get("capHeight"), NAN);
+              if (std::isfinite(l) && std::isfinite(r) && r > l && std::isfinite(firstBase) && std::isfinite(lastBase) && cap > 0) {
+                textBody = Rect{b.x + l, b.y + firstBase - cap, r - l, lastBase - (firstBase - cap)};
+              }
+            }
+          }
+        }
+        Rect m = textBody ? *textBody : b;
+        double n0 = isX ? m.x : m.y, n1 = isX ? m.right() : m.bottom();
+        // Offsets in device pixels: start edge, centre, end edge (positive = towards the end).
+        double d[3] = {px(n0) - px(c0), (px(n0) + px(n1)) / 2 - (px(c0) + px(c1)) / 2, px(n1) - px(c1)};
+        for (int k = 0; k < 3; k++) {
+          lo[k] = std::min(lo[k], d[k]);
+          hi[k] = std::max(hi[k], d[k]);
+        }
+        allText = allText && textBody.has_value();
+        double bd[3] = {px(isX ? b.x : b.y) - px(c0), (px(isX ? b.x : b.y) + px(isX ? b.right() : b.bottom())) / 2 - (px(c0) + px(c1)) / 2,
+                        px(isX ? b.right() : b.bottom()) - px(c1)};
+        // Rounding: Yoga rounds every edge to the pixel grid, so a 1 px difference is rounding
+        // when the ideal position was not on a pixel (a fractional padding, margin, border or free
+        // space in pixels); a half pixel off centre is rounding when the free space is odd.
+        double margin0 = side(i, "margin", startEdge, axisKey), margin1 = side(i, "margin", endEdge, axisKey);
+        bool frac0 = fractional(c0) || fractional(margin0) || fractional(side((size_t)parent, "padding", startEdge, axisKey));
+        bool frac1 = fractional(c1) || fractional(margin1) || fractional(side((size_t)parent, "padding", endEdge, axisKey));
+        double freePx = px(c1) - px(c0) - (px(n1) - px(n0));
+        bool oddFree = std::fabs(std::fmod(std::fabs(freePx), 2.0) - 1.0) < 0.01 || std::fabs(freePx - std::round(freePx)) > 0.01;
+        Json n = Json::object();
+        if (auto id = reactNodes[i].get("testID")) n.set("testID", *id);
+        if (auto ty = reactNodes[i].get("type")) n.set("type", *ty);
+        if (auto t = reactNodes[i].get("text"); t && t->isStr() && !t->s.empty()) n.set("text", Json::string(t->s.substr(0, 40)));
+        Json rel = Json::object();
+        n.set("measuredOn", Json::string(textBody ? (isX ? "text lines (the letters' extent)" : "text (cap height to baseline)") : "layout box"));
+        for (int k = 0; k < 3; k++) {
+          double a = std::fabs(d[k]);
+          bool roundingOk = k == 1 ? (a <= 0.5 + 1e-6 && oddFree) || (a <= 1 + 1e-6 && (frac0 || frac1)) : a <= 1 + 1e-6 && (k == 0 ? frac0 : frac1);
+          // Glyphs are not snapped to pixels: half a pixel is the same place.
+          // Its box is snapped to the pixel grid (Yoga floors a text's position), so up to 1 px is rounding.
+          std::string verdict = a < 0.01 ? "ok" : textBody ? (a <= 0.5 + 1e-6 ? "subpixel" : a <= 1 + 1e-6 ? "rounding" : "off") : roundingOk ? "rounding" : "off";
+          if (verdict != "off") holds[k]++;
+          Json r = Json::object();
+          r.set("px", Json::number(r3(d[k])));
+          r.set("pt", Json::number(r3(d[k] / scale)));
+          r.set("verdict", Json::string(verdict));
+          rel.set(names[k], std::move(r));
+        }
+        n.set("offsets", std::move(rel));
+        if (textBody) {
+          // The box's own offsets, so "box at the start, letters centred" is explicit.
+          Json boxRel = Json::object();
+          for (int k = 0; k < 3; k++) {
+            Json r = Json::object();
+            r.set("px", Json::number(r3(bd[k])));
+            r.set("pt", Json::number(r3(bd[k] / scale)));
+            boxRel.set(names[k], std::move(r));
+          }
+          n.set("boxOffsets", std::move(boxRel));
+        }
+        // What moves it, so a report can say why.
+        Json causes = Json::array();
+        if (margin0 != 0) causes.push(Json::string(std::string("margin") + startEdge + " " + fmtNum(margin0)));
+        if (margin1 != 0) causes.push(Json::string(std::string("margin") + endEdge + " " + fmtNum(margin1)));
+        if (auto as = styleStr(i, "alignSelf"); !as.empty()) causes.push(Json::string("alignSelf " + as));
+        if (styleStr(i, "position") == "absolute") causes.push(Json::string("position absolute"));
+        if (textBody) {
+          if (auto ta = styleStr(i, "textAlign"); !ta.empty() && isX) causes.push(Json::string("textAlign " + ta));
+          if (auto lh = styleNum(i, {"lineHeight"}); lh && !isX) causes.push(Json::string("lineHeight " + fmtNum(*lh) + " (space above and below the letters)"));
+          if (!isX) {
+            const Json *nvt = nativeOf(fibers[i].get("tag"));
+            if (auto fp = nvt ? at(*nvt, "textMetrics", "fontPadding") : nullptr; fp && fp->isObj()) {
+              causes.push(Json::string("Android font padding (includeFontPadding) adds " + fmtNum(num(fp->get("top"))) + " pt above and " +
+                                       fmtNum(num(fp->get("bottom"))) + " pt below the letters"));
+            }
+          }
+        }
+        if (auto t = at(reactNodes[i], "style", "transform"); t && t->isArr() && !t->a.empty()) causes.push(Json::string("transform (the drawn position differs from the layout)"));
+        // Wrappers between the parent and the node that shift it.
+        for (long a = hostParent[i]; a >= 0 && a != parent; a = hostParent[(size_t)a]) {
+          double off = side((size_t)a, "padding", startEdge, axisKey) + side((size_t)a, "margin", startEdge, axisKey) + border((size_t)a, startEdge);
+          if (off != 0) {
+            auto wid = str(reactNodes[(size_t)a].get("testID"));
+            auto wty = str(reactNodes[(size_t)a].get("type"));
+            causes.push(Json::string("inside " + (wid ? *wid : wty ? *wty : std::string("a view")) + " with " + fmtNum(off) + " pt of padding/margin/border at the " +
+                                     std::string(isX ? "left" : "top")));
+          }
+        }
+        if (!causes.a.empty()) n.set("causes", std::move(causes));
+        list.push(std::move(n));
+      }
+      Json a = Json::object();
+      a.set("nodes", std::move(list));
+      // The relation most nodes share (ties: start, centre, end).
+      int best = 0;
+      for (int k = 1; k < 3; k++) if (holds[k] > holds[best]) best = k;
+      std::string expect = str(params.get("expect")) ? *str(params.get("expect")) : "";
+      if (expect == "start") expect = names[0];
+      if (expect == "end") expect = names[2];
+      int chosen = best;
+      for (int k = 0; k < 3; k++) if (expect == names[k]) chosen = k;
+      a.set("shared", Json::string(names[chosen]));
+      a.set("sharedBy", Json::number(holds[chosen]));
+      a.set("aligned", Json::boolean(!nodes.empty() && holds[chosen] == (int)nodes.size()));
+      // Aligned with each other, wherever that line is in the parent (texts on one baseline, icons
+      // centred on one line): the edge whose offsets agree best.
+      if (nodes.size() >= 2) {
+        int k = 0;
+        for (int j = 1; j < 3; j++) if (hi[j] - lo[j] < hi[k] - lo[k] - 1e-9) k = j;
+        double spread = hi[k] - lo[k];
+        Json line = Json::object();
+        line.set("edge", Json::string(names[k]));
+        line.set("spreadPx", Json::number(r3(spread)));
+        line.set("atPx", Json::number(r3((hi[k] + lo[k]) / 2)));
+        line.set("verdict", Json::string(spread < 0.01 ? "ok" : spread <= 0.5 + 1e-6 ? "subpixel" : spread <= 1 + 1e-6 ? "rounding" : "off"));
+        // Texts measured cap height to baseline: their bottom is the (last) baseline.
+        if (allText && !isX && k == 2) line.set("edge", Json::string("baseline"));
+        a.set("together", std::move(line));
+      }
+      axes.set(isX ? "x" : "y", std::move(a));
+    }
+    out.set("axes", std::move(axes));
+
+    // Spacing along the parent's main axis between its in-flow children (when they are direct).
+    if (globs.empty() && nodes.size() >= 2) {
+      std::vector<std::pair<double, double>> spans;  // start, end on the main axis (pt)
+      for (size_t i : nodes) {
+        Rect b = *boxOf(i);
+        spans.push_back(rowDir ? std::make_pair(b.x, b.right()) : std::make_pair(b.y, b.bottom()));
+      }
+      std::sort(spans.begin(), spans.end());
+      Json gaps = Json::array();
+      double lo = INFINITY, hi = -INFINITY;
+      for (size_t k = 1; k < spans.size(); k++) {
+        double g = px(spans[k].first) - px(spans[k - 1].second);
+        lo = std::min(lo, g);
+        hi = std::max(hi, g);
+        gaps.push(Json::number(r3(g)));
+      }
+      Json sp = Json::object();
+      sp.set("axis", Json::string(rowDir ? "x" : "y"));
+      sp.set("gapsPx", std::move(gaps));
+      double declared = styleNum((size_t)parent, {rowDir ? "columnGap" : "rowGap", "gap"}).value_or(NAN);
+      if (std::isfinite(declared)) sp.set("declaredGap", Json::number(declared));
+      double spread = hi - lo;
+      sp.set("spreadPx", Json::number(r3(spread)));
+      sp.set("verdict", Json::string(spread < 0.01 ? "ok" : spread <= 1 + 1e-6 ? "rounding" : "off"));
+      out.set("spacing", std::move(sp));
+    }
+
+    Json pj = Json::object();
+    pj.set("testID", Json::string(*tid));
+    pj.set("box", pb->json());
+    pj.set("content", content.json());
+    pj.set("scale", Json::number(scale));
+    Json flex = Json::object();
+    flex.set("flexDirection", Json::string(flexDir));
+    for (const char *k : {"justifyContent", "alignItems", "flexWrap"}) {
+      auto v = styleStr((size_t)parent, k);
+      if (!v.empty()) flex.set(k, Json::string(v));
+    }
+    if (auto g = styleNum((size_t)parent, {"gap"})) flex.set("gap", Json::number(*g));
+    pj.set("flex", std::move(flex));
+    out.set("parent", std::move(pj));
+    if (!skipped.a.empty()) out.set("skipped", std::move(skipped));
+    return out;
+  }
+
   // Every element with touch handlers that is on screen: the point a finger would press (the middle
   // of its visible part) and the view that point hits after paint order and pointerEvents.
   if (cmd == "touchmap") {
     auto match = params.get("match");
     // Hosts that take a tap natively (an RNGH button or single tap, a native control).
     std::unordered_map<size_t, std::string> nativeTapHosts;
+    std::unordered_map<size_t, std::vector<std::string>> dragKinds;
+    std::unordered_map<size_t, const Json *> dragOffsets;
     for (size_t k = 0; k < lm.nodes.size(); k++) {
       const Json *gs = lm.nodes[k].node ? lm.nodes[k].node->get("gestures") : nullptr;
       if (!gs || !gs->isArr()) continue;
@@ -1114,8 +1526,58 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
         bool tapTaker = kind == "button" || (kind == "tap" && num(g.get("taps"), 1) <= 1 && num(g.get("pointers"), 1) <= 1) ||
                         (kind == "control" && !truthy(g.get("continuous")));
         if (tapTaker && (!g.get("enabled") || truthy(g.get("enabled")))) nativeTapHosts.emplace((size_t)h, kind);
+        else if (!tapTaker && !kind.empty() && (!g.get("enabled") || truthy(g.get("enabled")))) {
+          dragKinds[(size_t)h].push_back(kind);
+          if (auto off = g.get("offsets"); off && off->isObj()) dragOffsets[(size_t)h] = off;
+        }
       }
     }
+    // Elements that take drags (Gesture Handler pans and pinches, sliders): not tap targets, listed
+    // so a swipe there is known to go to them.
+    Json dragHosts = Json::array();
+    for (size_t i : hosts) {
+      auto dk = dragKinds.find(i);
+      if (dk == dragKinds.end() || !matches(reactNodes[i], match)) continue;
+      Json e = Json::object();
+      for (const char *k : {"testID", "type", "tag"}) {
+        if (auto x = reactNodes[i].get(k)) e.set(k, *x);
+      }
+      // A Gesture Handler detector has no test id of its own: name it by the first one inside.
+      if (!e.get("testID")) {
+        std::vector<size_t> stack{i};
+        while (!stack.empty() && !e.get("label")) {
+          size_t h = stack.back();
+          stack.pop_back();
+          if (h != i) {
+            if (auto id = str(reactNodes[h].get("testID")); id && !id->empty()) e.set("label", Json::string(*id));
+          }
+          if (auto hc = hostChildren.find((long)h); hc != hostChildren.end()) {
+            for (auto it = hc->second.rbegin(); it != hc->second.rend(); ++it) stack.push_back(*it);
+          }
+        }
+      }
+      Json ks = Json::array();
+      for (auto &k : dk->second) ks.push(Json::string(k));
+      e.set("gestures", std::move(ks));
+      if (auto it = dragOffsets.find(i); it != dragOffsets.end()) e.set("offsets", *it->second);
+      // Inside a scroll view, a drag goes to one of the two: the pan's offsets decide which.
+      for (long a = hostParent[i]; a >= 0; a = hostParent[(size_t)a]) {
+        auto aty = str(reactNodes[(size_t)a].get("type"));
+        if (aty && aty->find("ScrollView") != std::string::npos) {
+          auto aid = str(reactNodes[(size_t)a].get("testID"));
+          e.set("inScrollView", Json::string(aid ? *aid : *aty));
+          break;
+        }
+      }
+      if (auto t = asInt(reactNodes[i].get("tag")); t) {
+        if (auto it = lm.byTag.find(*t); it != lm.byTag.end() && lm.nodes[it->second].vis) {
+          auto &v = *lm.nodes[it->second].vis;
+          e.set("visibleRect", Rect{v.x, v.y, v.w, v.h}.json());
+        }
+      }
+      dragHosts.push(std::move(e));
+    }
+    if (!dragHosts.a.empty()) out.set("dragHosts", std::move(dragHosts));
     Json list = Json::array();
     for (size_t i : hosts) {
       const Json &rn = reactNodes[i];
@@ -1125,6 +1587,19 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
       bool js = !rngh && handlersJ && handlersJ->isArr() && !handlersJ->a.empty();
       auto nt = nativeTapHosts.find(i);
       if ((!js && nt == nativeTapHosts.end()) || !matches(rn, match)) continue;
+      if (auto dv = rn.get("devOverlay")) {
+        // Not one of the app's touchables (no a11y or conflict findings): said once, with where it is.
+        if (auto t = asInt(rn.get("tag")); t && !out.get("devOverlay")) {
+          if (auto it = lm.byTag.find(*t); it != lm.byTag.end() && lm.nodes[it->second].vis) {
+            auto &v = *lm.nodes[it->second].vis;
+            Json o = Json::object();
+            o.set("what", *dv);
+            o.set("rect", Rect{v.x, v.y, v.w, v.h}.json());
+            out.set("devOverlay", std::move(o));
+          }
+        }
+        continue;
+      }
       Json nativeHandlers = Json::array();
       if (nt != nativeTapHosts.end()) nativeHandlers.push(Json::string((nt->second == "control" ? "native:" : "rngh:") + nt->second));
       const Json *handlers = js ? handlersJ : &nativeHandlers;
@@ -1185,7 +1660,21 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
       };
       Json touch = touchAt(cx, cy);
       auto ownTag = asInt(rn.get("tag"));
+      // What takes the middle instead, by name; React Native's dev overlay (LogBox) said as such.
+      auto takerName = [&](const Json &t) {
+        const Json *w = t.get("receiver") ? t.get("receiver") : t.get("hit");
+        if (!w) return std::string("nothing that handles touches");
+        if (auto tg = asInt(w->get("tag")); tg) {
+          if (auto it = hostByTag.find(*tg); it != hostByTag.end()) {
+            for (auto &o : owners[it->second]) if (o.find("LogBox") != std::string::npos) return std::string("the dev overlay (LogBox)");
+          }
+        }
+        if (auto id = str(w->get("testID"))) return *id;
+        if (auto ty = str(w->get("type"))) return *ty;
+        return std::string("another element");
+      };
       if (ownTag && receiverTag(touch) != ownTag) {
+        std::string taker = takerName(touch);
         std::vector<std::pair<double, std::pair<double, double>>> grid;
         for (int gy = 0; gy < 7; gy++) {
           for (int gx = 0; gx < 7; gx++) {
@@ -1197,7 +1686,7 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
         for (auto &[d, pt] : grid) {
           Json t2 = touchAt(pt.first, pt.second);
           if (receiverTag(t2) == ownTag) {
-            e.set("atReason", Json::string("the middle goes to another element; pressed where this one takes the touch"));
+            e.set("atReason", Json::string("the middle goes to " + taker + "; pressed where this one takes the touch"));
             cx = pt.first;
             cy = pt.second;
             touch = std::move(t2);
@@ -1244,10 +1733,47 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
       for (const char *k : {"testID", "type", "tag", "text"}) {
         if (auto v = rn.get(k)) e.set(k, *v);
       }
-      e.set("status", Json::string(statusOf(nativeOf(rn.get("tag")), true, keyboard)));
+      e.set("status", Json::string(statusOf(nativeOf(rn.get("tag")), true, keyboard, &rn)));
       auto v = lm.nodes[it->second].vis;
       e.set("rect", Rect{v->x, v->y, v->w, v->h}.json());
       e.set("coverage", coverageJson(c));
+      // An intentional stack (avatars with marginLeft -8, stacked cards): covered only by its own
+      // siblings, which overlap their neighbours by the same amount along one axis.
+      if (long par = hostParent[i]; par >= 0 && !c.by.empty()) {
+        auto insideSibling = [&](size_t view) {
+          for (long h = hostOfView(view); h >= 0; h = hostParent[(size_t)h]) {
+            if (hostParent[(size_t)h] == par) return (size_t)h != i;
+          }
+          return false;
+        };
+        bool siblingsOnly = true;
+        for (auto &b : c.by) siblingsOnly = siblingsOnly && insideSibling(b.index);
+        std::vector<Rect> boxes;
+        if (siblingsOnly) {
+          for (size_t k : hostChildren[par]) {
+            if (auto b = Rect::from(fibers[k].get("box")); b && b->w > 0 && b->h > 0) boxes.push_back(*b);
+          }
+        }
+        for (int ax = 0; ax < 2 && boxes.size() >= 2; ax++) {
+          bool horizontal = ax == 0;
+          auto sorted = boxes;
+          std::sort(sorted.begin(), sorted.end(), [&](const Rect &a, const Rect &b) { return horizontal ? a.x < b.x : a.y < b.y; });
+          double lo = INFINITY, hi = -INFINITY;
+          for (size_t k = 1; k < sorted.size(); k++) {
+            double o = horizontal ? sorted[k - 1].right() - sorted[k].x : sorted[k - 1].bottom() - sorted[k].y;
+            lo = std::min(lo, o);
+            hi = std::max(hi, o);
+          }
+          if (lo > kEps && hi - lo <= kEps) {
+            Json st = Json::object();
+            st.set("overlap", Json::number(round1((lo + hi) / 2)));
+            st.set("count", Json::number(double(sorted.size() - 1)));
+            st.set("axis", Json::string(horizontal ? "x" : "y"));
+            e.set("stack", std::move(st));
+            break;
+          }
+        }
+      }
       list.push(std::move(e));
     }
     out.set("nodes", std::move(list));
@@ -1344,7 +1870,7 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
     const Json &rn = reactNodes[i];
     auto tagJ = rn.get("tag");
     const Json *nv = nativeOf(tagJ);
-    std::string status = statusOf(nv, tagJ != nullptr, keyboard);
+    std::string status = statusOf(nv, tagJ != nullptr, keyboard, &rn);
     // On screen, but hidden behind opaque views drawn over it (a header, a sheet, another screen).
     if (status == "visible" && cmd != "tree") {
       if (auto t = asInt(tagJ); t) {
@@ -1380,8 +1906,16 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
     }
     Json fit = analyzeFit(nv, *rn.get("style"), *rn.get("props"), box ? box : layout, g.frame, g.clips, g.scroll,
                           g.inSvg ? std::nullopt : g.painted, bounds, g.inSvg ? kScrollX | kScrollY : g.scrollAxes, input, keyboard, moved);
+    // A screen that is not shown (an inactive tab, under a pushed screen) has no native views: its
+    // layout says nothing about what a user sees, so it is not judged.
+    if (status == "detached") {
+      fit = Json::object();
+      fit.set("verdict", Json::string("not-judged"));
+      fit.set("why", Json::string("its screen is not shown (an inactive tab, or under another screen)"));
+      fit.set("issues", Json::array());
+    }
     std::string verdict = *str(fit.get("verdict"));
-    if (cmd == "squeezed" && (verdict == "fits" || (verdict == "wraps" && !wraps))) continue;
+    if (cmd == "squeezed" && (verdict == "fits" || verdict == "not-judged" || (verdict == "wraps" && !wraps))) continue;
 
     Json j = Json::object();
     for (const char *k : {"tag", "type", "testID", "text", "pressState"}) {

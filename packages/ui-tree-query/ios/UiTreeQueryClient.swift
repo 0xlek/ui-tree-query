@@ -128,7 +128,7 @@ final class UiTreeQueryClient: NSObject {
     case "screenshot":
       let shot = Self.json(Screenshot.capture(Screenshot.Options(params))) ?? "null"
       send(t, raw: "{\"type\":\"response\",\"id\":\(id),\"ok\":true,\"platform\":\"ios\",\"result\":{\"screenshot\":\(shot)}}")
-    case "tree", "measure", "fits", "squeezed", "testids", "styles", "covered", "layers", "touchmap", "pressstate":
+    case "tree", "measure", "fits", "squeezed", "testids", "styles", "covered", "layers", "touchmap", "pressstate", "align":
       // The React walk first (JS thread), then the native snapshot in the same main-thread turn as
       // the walk's answer arrives: the two describe the screen within a frame of each other, rather
       // than up to the walk's duration apart. The C++ join then runs off the main thread.
@@ -147,9 +147,11 @@ final class UiTreeQueryClient: NSObject {
         // The screenshot goes first: after the snapshot has read every view, drawHierarchy without a
         // screen update draws black.
         let shot = shotOptions != nil ? Self.json(Screenshot.capture(Screenshot.Options(shotOptions))) : nil
+        NativeTree.withText = !["layers", "touchmap", "covered"].contains(cmd)
         let native: Any = cmd == "pressstate"
           ? ["jsResponderTag": NativeTree.jsResponderTag() ?? 0] as [String: Any]
           : NativeTree.snapshot(visibleOnly: params["visibleOnly"] as? Bool ?? true, hitAt: hitAt)
+        NativeTree.withText = true
         let nativeJson = Self.json(native) ?? "null"
         // While a trace records, stamp this read into it: drops it causes are the tool's, not the app's.
         if tracing { UiTreeQueryTraceToolRead(cmd, (CACurrentMediaTime() - uiStart) * 1000, jsMs) }
@@ -166,7 +168,11 @@ final class UiTreeQueryClient: NSObject {
       let result = Self.json(TextInputs.command(cmd, params)) ?? "{\"ok\":false,\"error\":\"result not serializable\"}"
       send(t, raw: "{\"type\":\"response\",\"id\":\(id),\"ok\":true,\"platform\":\"ios\",\"result\":\(result)}")
     case "scrollstate":
-      let result = Self.json(["scrollers": NativeTree.scrollState()]) ?? "{}"
+      let start = CACurrentMediaTime()
+      let tags = (params["tags"] as? [Any])?.compactMap { ($0 as? NSNumber)?.intValue }
+      let result = Self.json(["scrollers": NativeTree.scrollState(tags: tags)]) ?? "{}"
+      // A read on the UI thread while a trace records: stamped, so its cost is the tool's.
+      if UiTreeQueryTraceRunning() != 0 { UiTreeQueryTraceToolRead("scrollstate", (CACurrentMediaTime() - start) * 1000, 0) }
       send(t, raw: "{\"type\":\"response\",\"id\":\(id),\"ok\":true,\"platform\":\"ios\",\"result\":\(result)}")
     case "gesture":
       GesturePlayer.play(params) { [weak self] r in
@@ -175,9 +181,28 @@ final class UiTreeQueryClient: NSObject {
       }
     case "touch":
       params.removeValue(forKey: "cmd")
+      if (params["phase"] as? String) == "await" {
+        TouchInjector.awaitLift { [weak self] r in
+          let result = Self.json(r) ?? "{\"ok\":false,\"error\":\"result not serializable\"}"
+          self?.send(t, raw: "{\"type\":\"response\",\"id\":\(id),\"ok\":true,\"platform\":\"ios\",\"result\":\(result)}")
+        }
+        return
+      }
       let result = Self.json(TouchInjector.inject(params)) ?? "{\"ok\":false,\"error\":\"result not serializable\"}"
       send(t, raw: "{\"type\":\"response\",\"id\":\(id),\"ok\":true,\"platform\":\"ios\",\"result\":\(result)}")
-    case "tap", "scroll":
+    case "open":
+      // A deep link into the app, the way the system delivers one (expo-router / Linking route it).
+      guard let raw = params["url"] as? String, let url = URL(string: raw) else {
+        send(t, raw: "{\"type\":\"response\",\"id\":\(id),\"ok\":true,\"platform\":\"ios\",\"result\":{\"ok\":false,\"error\":\"url is not a valid URL\"}}")
+        return
+      }
+      UIApplication.shared.open(url, options: [:]) { [weak self] opened in
+        self?.send(t, raw: "{\"type\":\"response\",\"id\":\(id),\"ok\":true,\"platform\":\"ios\",\"result\":{\"ok\":\(opened),\"action\":\"open\"\(opened ? "" : ",\"error\":\"no app handles this URL\"")}}")
+      }
+    case "screens":
+      let result = Self.json(["ok": true, "screens": NativeTree.screens()]) ?? "{\"ok\":false}"
+      send(t, raw: "{\"type\":\"response\",\"id\":\(id),\"ok\":true,\"platform\":\"ios\",\"result\":\(result)}")
+    case "tap", "scroll", "route":
       params["action"] = cmd
       params.removeValue(forKey: "cmd")
       runScript(actionsSource, "ui-tree-query-actions.js", arg: Self.json(params) ?? "{}") { [weak self] result, error in

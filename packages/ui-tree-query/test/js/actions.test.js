@@ -64,7 +64,7 @@ test('tap calls the nearest onPress with an event-like object', () => {
 test('tap refuses disabled, missing, handler-less and ambiguous targets', () => {
   const { globals, calls } = app();
   assert.match(act(globals, { action: 'tap', testID: 'off' }).error, /disabled/);
-  assert.match(act(globals, { action: 'tap', testID: 'nope' }).error, /No mounted element/);
+  assert.match(act(globals, { action: 'tap', testID: 'nope' }).error, /No element has testID "nope"/);
   assert.match(act(globals, { action: 'tap', testID: 'plain' }).error, /no onPress/);
   assert.match(act(globals, { action: 'tap', testID: 'dup' }).error, /2 mounted elements/);
   assert.equal(act(globals, { action: 'tap', testID: 'dup', index: 1 }).ok, true);
@@ -101,4 +101,26 @@ test('fuzz: any params and any fiber shapes return JSON and never throw', () => 
     }),
     { numRuns: FUZZ ? 3000 : 200 },
   );
+});
+
+test('route reads the focused route path and every navigator from the navigation state', () => {
+  // expo-router: a root stack whose first route is a tab navigator; Budgets pushed on top of tabs.
+  const state = {
+    type: 'stack', index: 1, key: 'stack-1',
+    routes: [
+      { name: '(tabs)', key: 'tabs-1', state: { type: 'tab', index: 0, key: 'tab-1', routes: [{ name: 'index', key: 'i-1' }, { name: 'cards', key: 'c-1' }] } },
+      { name: 'budgets', key: 'b-1', params: { month: '2026-11' } },
+    ],
+  };
+  const navigator = fiber(0, function NativeStackView() {}, { state, navigation: {}, descriptors: {} });
+  const root = link(fiber(3, null, null), link(navigator, fiber(5, 'RCTView', { testID: 'budgets-screen' })));
+  const r = act({ __REACT_DEVTOOLS_GLOBAL_HOOK__: { renderers: new Map([[1, {}]]), getFiberRoots: () => new Set([{ current: root }]) } }, { action: 'route' });
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.focused, ['budgets']);
+  assert.equal(r.navigators[0].type, 'stack');
+  assert.deepEqual(r.navigators[0].routes.map((x) => x.name), ['(tabs)', 'budgets']);
+  assert.deepEqual(r.navigators[0].routes[1].params, { month: '2026-11' });
+  // Without a navigator: found false, not an error.
+  const bare = act({ __REACT_DEVTOOLS_GLOBAL_HOOK__: { renderers: new Map([[1, {}]]), getFiberRoots: () => new Set([{ current: link(fiber(3, null, null), fiber(5, 'RCTView', {})) }]) } }, { action: 'route' });
+  assert.equal(bare.found, false);
 });

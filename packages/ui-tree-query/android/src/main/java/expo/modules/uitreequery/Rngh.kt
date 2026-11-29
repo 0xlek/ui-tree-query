@@ -31,6 +31,49 @@ object Rngh {
     return try { m.invoke(o) } catch (_: Throwable) { null }
   }
 
+  /**
+   * A pan's activation: it starts only past activeOffset and fails past failOffset (dp from the
+   * touch-down point). Unset ones hold Float.MAX_VALUE / Float.MIN_VALUE and are left out.
+   */
+  private fun panOffsets(h: Any): JSONObject? {
+    val d = android.content.res.Resources.getSystem().displayMetrics.density.takeIf { it > 0f } ?: 1f
+    val out = JSONObject()
+    for (k in listOf("activeOffsetXStart", "activeOffsetXEnd", "activeOffsetYStart", "activeOffsetYEnd",
+                     "failOffsetXStart", "failOffsetXEnd", "failOffsetYStart", "failOffsetYEnd")) {
+      val f = try { h.javaClass.getDeclaredField(k).apply { isAccessible = true } } catch (_: Throwable) { null } ?: continue
+      val v = (try { f.get(h) } catch (_: Throwable) { null } as? Float) ?: continue
+      if (v == Float.MAX_VALUE || v == Float.MIN_VALUE || !v.isFinite()) continue
+      out.put(k, Math.round(v / d * 100) / 100.0)
+    }
+    return if (out.length() > 0) out else null
+  }
+
+  /** Gesture Handler handlers attached to a view, each with its kind (for watching their state). */
+  fun handlers(v: View): List<Pair<Any, String>> {
+    val regs = registries?.invoke() ?: return emptyList()
+    val get = forTag ?: return emptyList()
+    if (v.id <= 0) return emptyList()
+    val out = ArrayList<Pair<Any, String>>()
+    for (reg in regs.values) {
+      val list = (reg?.let { try { get.invoke(it, v.id) } catch (_: Throwable) { null } } as? List<*>) ?: continue
+      for (h in synchronized(list) { ArrayList(list) }) {
+        h ?: continue
+        if ((call(h, "getTag") as? Int ?: 0) <= 0) continue
+        out.add(h to h.javaClass.simpleName.removeSuffix("GestureHandler").replaceFirstChar { it.lowercase() })
+      }
+    }
+    return out
+  }
+
+  /** A handler's state by name: active, ended, failed or cancelled (null while undetermined). */
+  fun stateName(h: Any): String? = when (call(h, "getState") as? Int) {
+    2, 4 -> "active"  // BEGAN, ACTIVE
+    5 -> "ended"
+    1 -> "failed"
+    3 -> "cancelled"
+    else -> null
+  }
+
   fun gestures(v: View): JSONArray? {
     val out = JSONArray()
     val regs = registries?.invoke()
@@ -56,8 +99,10 @@ object Rngh {
             n.startsWith("NativeView") -> "native"
             else -> "manual"
           }
-          out.put(JSONObject().put("kind", kind).put("tag", tag).put("enabled", call(h, "isEnabled") != false)
-            .put("continuous", kind != "button" && call(h, "isContinuous") == true))
+          val entry = JSONObject().put("kind", kind).put("tag", tag).put("enabled", call(h, "isEnabled") != false)
+            .put("continuous", kind != "button" && call(h, "isContinuous") == true)
+          if (kind == "pan") panOffsets(h)?.let { entry.put("offsets", it) }
+          out.put(entry)
         }
       }
     }

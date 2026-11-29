@@ -41,8 +41,8 @@
     var p = params && typeof params === 'object' ? params : {};
     var action = p.action;
     var id = p.testID;
-    if (action !== 'tap' && action !== 'scroll') return fail('unknown action');
-    if (typeof id !== 'string' || !id) return fail('testID is required');
+    if (action !== 'tap' && action !== 'scroll' && action !== 'route') return fail('unknown action');
+    if (action !== 'route' && (typeof id !== 'string' || !id)) return fail('testID is required');
 
     var hook = read(g, '__REACT_DEVTOOLS_GLOBAL_HOOK__');
     var roots = [];
@@ -65,6 +65,55 @@
     } catch (e) {}
     if (!roots.length) return fail('no React roots found');
 
+    // The navigation state (React Navigation, which expo-router uses): the outermost navigator view
+    // gets it as its `state` prop, nested navigators' states inside its routes. Read only.
+    if (action === 'route') {
+      var isState = function (st) {
+        var rs = read(st, 'routes');
+        return rs && typeof rs.length === 'number' && rs.length > 0 && typeof read(st, 'index') === 'number' && typeof read(rs[0], 'name') === 'string';
+      };
+      var rootState = null;
+      var rstack = [];
+      var rvisited = 0;
+      for (var rr = 0; rr < roots.length; rr++) rstack.push(read(roots[rr], 'current'));
+      while (rstack.length && rvisited < MAX_FIBERS && !rootState) {
+        var rf = rstack.pop();
+        if (!rf || typeof rf !== 'object') continue;
+        rvisited++;
+        var st = read(read(rf, 'memoizedProps'), 'state');
+        if (isState(st)) { rootState = st; break; }
+        var rsib = read(rf, 'sibling');
+        if (rsib) rstack.push(rsib);
+        var rchild = read(rf, 'child');
+        if (rchild) rstack.push(rchild);
+      }
+      if (!rootState) return out({ ok: true, action: 'route', found: false });
+      var paramsOf = function (pv) {
+        try {
+          var j = JSON.stringify(pv);
+          return j && j.length <= 500 ? JSON.parse(j) : undefined;
+        } catch (e) {
+          return undefined;
+        }
+      };
+      var navigators = [];
+      var focused = [];
+      for (var level = 0, cur = rootState; cur && isState(cur) && level < 12; level++) {
+        var routes = read(cur, 'routes');
+        var index = read(cur, 'index');
+        var list = [];
+        for (var ri = 0; ri < routes.length && ri < 50; ri++) {
+          list.push({ name: String(read(routes[ri], 'name')), key: String(read(routes[ri], 'key')), params: paramsOf(read(routes[ri], "params")) });
+        }
+        navigators.push({ type: String(read(cur, 'type') || 'unknown'), index: index, routes: list });
+        var top = routes[index];
+        if (!top) break;
+        focused.push(String(read(top, 'name')));
+        cur = read(top, 'state');
+      }
+      return out({ ok: true, action: 'route', found: true, focused: focused, navigators: navigators });
+    }
+
     // Mounted host elements (fiber tag 5) whose testID matches exactly.
     var found = [];
     var visited = new Set();
@@ -80,8 +129,13 @@
       var child = read(f, 'child');
       if (child) stack.push(child);
     }
-    if (!found.length) return fail('No mounted element has testID "' + id + '"');
-    var index = typeof p.index === 'number' ? p.index : null;
+    if (!found.length) return fail('No element has testID "' + id + '"');
+    // A native tag picks one exact copy (the one the caller checked), whatever the walk order.
+    if (typeof p.tag === 'number') {
+      found = found.filter(function (f) { return read(read(read(f, 'stateNode'), 'canonical'), 'nativeTag') === p.tag; });
+      if (!found.length) return fail('The element with testID "' + id + '" and tag ' + p.tag + ' is no longer mounted');
+    }
+    var index = typeof p.index === 'number' && typeof p.tag !== 'number' ? p.index : null;
     if (found.length > 1 && index === null) {
       return fail(found.length + ' mounted elements have testID "' + id + '"; pick one with index 0-' + (found.length - 1));
     }

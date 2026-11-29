@@ -17,9 +17,36 @@ object TouchInjector {
   private var downTime = 0L
   private var target: View? = null
 
+  // A press's lift, timed here (down + hold on the input clock) so reads made while the finger is
+  // down cannot stretch the hold into a long press.
+  private val handler = android.os.Handler(android.os.Looper.getMainLooper())
+  private var generation = 0
+  private var liftPending = false
+  private var lastLift: String? = null
+  private val waiters = ArrayList<(String) -> Unit>()
+
+  /** Replies with the scheduled lift's result once the finger is up (at once when it already is). */
+  fun awaitLift(reply: (String) -> Unit) {
+    if (!liftPending) return reply(lastLift ?: JSONObject().put("ok", true).put("action", "touch").put("phase", "await").put("lifted", true).toString())
+    waiters.add(reply)
+  }
+
+  private fun finishLift(result: String) {
+    liftPending = false
+    lastLift = result
+    val ws = ArrayList(waiters)
+    waiters.clear()
+    ws.forEach { it(result) }
+  }
+
   fun inject(activity: Activity?, params: JSONObject): String {
     activity ?: return error("no activity")
     val phase = params.optString("phase")
+    if (phase != "move") {
+      // Any down, up or cancel sent by the caller replaces a scheduled lift.
+      generation++
+      if (liftPending && phase != "down") liftPending = false
+    }
     val d = activity.resources.displayMetrics.density.takeIf { it > 0f } ?: 1f
     val sx = params.optDouble("x", Double.NaN).toFloat() * d
     val sy = params.optDouble("y", Double.NaN).toFloat() * d
@@ -60,6 +87,24 @@ object TouchInjector {
       .put("window", root.javaClass.simpleName)
       .put("heldMs", now - downTime)
       .toString()
+      .also { r ->
+        if (action == MotionEvent.ACTION_DOWN) {
+          val after = params.optDouble("liftAfterMs", Double.NaN)
+          if (after.isFinite() && after >= 0) {
+            val gen = generation
+            val liftParams = JSONObject().put("phase", params.optString("liftPhase", "up").takeIf { it == "cancel" } ?: "up")
+              .put("x", params.optDouble("x")).put("y", params.optDouble("y"))
+            liftPending = true
+            lastLift = null
+            handler.postAtTime({
+              if (gen == generation) finishLift(inject(activity, liftParams))
+            }, downTime + Math.round(after))
+          }
+        } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+          if (!liftPending) lastLift = r
+          if (waiters.isNotEmpty() && !liftPending) finishLift(r)
+        }
+      }
   }
 
   fun windowAt(activity: Activity, sx: Float, sy: Float): View? {

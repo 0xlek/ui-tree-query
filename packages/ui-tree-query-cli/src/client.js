@@ -18,7 +18,11 @@ async function call(port, path, init) {
   } catch {
     throw new Error(`Unexpected response from port ${port} (HTTP ${res.status}). Is something else listening there?`);
   }
-  if (!res.ok) throw new Error(body && body.error ? body.error : `HTTP ${res.status}`);
+  if (!res.ok) {
+    const e = new Error(body && body.error ? body.error : `HTTP ${res.status}`);
+    e.status = res.status;
+    throw e;
+  }
   return body;
 }
 

@@ -295,6 +295,12 @@ async function main() {
         assert.ok(f.h > 15 && f.h < 24, `ascent + descent of a 16 pt font, got ${f.h}`);
       });
       const svgM = await run(platform, 'measure', { visibleOnly: false, match: { testID: 'chart*' } });
+      check(`${platform}: a horizontal SVG line (a zero-height view) is on screen, not off screen`, () => {
+        const h = svgM.result.joined.find((j) => j.testID === 'chart-hline');
+        const chart = svgM.result.joined.find((j) => j.testID === 'chart');
+        assert.ok(h, 'chart-hline measured');
+        assert.equal(h.status, chart.status, JSON.stringify(h));
+      });
       check(`${platform}: SVG shapes report their geometry without the stroke`, () => {
         const chart = svgM.result.joined.find((j) => j.testID === 'chart' && j.native);
         const bar = svgM.result.joined.find((j) => j.testID === 'chart-bar');
@@ -555,6 +561,31 @@ async function main() {
         assert.notEqual(shrunk && shrunk.verdict, 'truncated', JSON.stringify(shrunk));
       });
 
+      const al = async (target, extra = {}) => (await run(platform, 'align', { target, visibleOnly: false, ...extra })).result;
+      const card = await al('al-card', { nodes: ['al-title', 'al-price', 'al-icon', 'al-badge'], axis: 'x' });
+      const row = await al('al-row');
+      const centred = await al('al-centred');
+      const base = await al('al-baseline', { nodes: ['al-b-big', 'al-b-small'], axis: 'y' });
+      check(`${platform}: align finds the 1 pt badge offset with its cause, and the 1 pt wider gap`, () => {
+        const x = card.axes.x;
+        assert.equal(x.shared, 'left', JSON.stringify(x));
+        assert.equal(x.aligned, false);
+        const badge = x.nodes.find((n) => n.testID === 'al-badge');
+        assert.equal(badge.offsets.left.pt, 1, JSON.stringify(badge));
+        assert.ok((badge.causes || []).includes('marginLeft 1'), JSON.stringify(badge));
+        for (const id of ['al-title', 'al-price', 'al-icon']) assert.equal(x.nodes.find((n) => n.testID === id).offsets.left.verdict, 'ok');
+        const g = row.spacing.gapsPx;
+        assert.equal(row.spacing.verdict, 'off', JSON.stringify(row.spacing));
+        assert.ok(Math.abs(g[2] - g[0] - row.parent.scale) < 0.01, JSON.stringify(row.spacing));
+      });
+      check(`${platform}: align measures text by its letters (centred text in a stretched box; baselines)`, () => {
+        const t = centred.axes.x.nodes.find((n) => n.testID === 'al-c-text');
+        assert.match(t.measuredOn, /text lines/, JSON.stringify(t));
+        assert.notEqual(t.offsets.center.verdict, 'off', JSON.stringify(t));
+        assert.equal(base.axes.y.together.edge, 'baseline', JSON.stringify(base.axes.y));
+        assert.notEqual(base.axes.y.together.verdict, 'off', JSON.stringify(base.axes.y));
+      });
+
       // The CLI's press, run as a user would: --at without a test id, and a test id whose middle is a child.
       const { execFileSync } = require('child_process');
       const cli = (...args) => {
@@ -565,6 +596,12 @@ async function main() {
         }
       };
       const atPress = cli('press', '--at', `${btnAt.x},${btnAt.y}`, '--cancel');
+      // The lift is timed natively: the hold is what was asked, whatever the reads while held cost.
+      const timedPress = cli('press', '--at', `${btnAt.x},${btnAt.y}`, '--cancel', '--hold', '200', '--json');
+      check(`${platform}: a press is held for the planned time (lifted natively, not after the reads)`, () => {
+        const r = JSON.parse(timedPress.out);
+        assert.ok(Math.abs(r.up.heldMs - 200) <= 40, `held ${r.up.heldMs} ms`);
+      });
       const idPress = cli('press', 'press-card', '--at', `${btnAt.x},${btnAt.y}`, '--cancel');
       // While a trace records, uitq's own reads are stamped into it (to tell its drops from the app's).
       await run(platform, 'trace', { action: 'start', tag: 'reads', max: 5000 });
@@ -674,6 +711,8 @@ async function main() {
       const tapLog = await padLog();
       check(`${platform}: a native swipe arrives as planned: path, speed and timing`, () => {
         assert.equal(swipeRes.ok, true, JSON.stringify(swipeRes));
+        // A touchscreen's rate (about 120 samples a second), however fast the display draws.
+        assert.ok(swipeRes.events >= 0.09 * swipeRes.durationMs, `${swipeRes.events} events in ${swipeRes.durationMs} ms`);
         assert.equal(swipeLog.starts, 1);
         assert.equal(swipeLog.ends, 1);
         assert.ok(swipeLog.moves >= 10, `${swipeLog.moves} moves in 300 ms`);
@@ -752,8 +791,46 @@ async function main() {
         if (platform === 'ios') assert.ok(ys.samples >= 6 && ys.first - ys.last > 200, JSON.stringify(ys));
       });
 
+      await scrollIntoView('al-avatars', 300);
+      const stack = (await run(platform, 'covered', { match: { testID: 'al-av-*' }, all: true })).result;
+      check(`${platform}: covered recognises an avatar stack (marginLeft -8) as a uniform overlap`, () => {
+        const a0 = (stack.nodes || []).find((n) => n.testID === 'al-av-0');
+        assert.ok(a0, JSON.stringify(stack.nodes));
+        assert.deepEqual(a0.stack, { overlap: 8, count: 3, axis: 'x' }, JSON.stringify(a0));
+      });
+      // A page sheet: iOS moves it 47 pt down itself; React's rects must follow (no mismatch, no false
+      // overflow). Dismissed like a person: dragged down on iOS, the system back on Android.
+      await run(platform, 'tap', { testID: 'sheet-open' });
+      await sleep(1200);
+      const sheetBox = (await run(platform, 'measure', { visibleOnly: false, match: { testID: 'sheet-box' } })).result.joined.find((j) => j.native);
+      // Only the sheet's own content (the fixtures behind it are squeezed on purpose).
+      const sheetSqueezed = ((await run(platform, 'squeezed', { visibleOnly: true })).result.nodes || [])
+        .filter((n) => /exceeds|overflow/.test(String(n.verdict)) && (/^sheet/.test(String(n.testID)) || /Modal/.test(String(n.type))));
+      const sheetClose = platform === 'ios' ? cli('swipe', 'sheet-body', '--dismiss') : cli('back', '--force');
+      await sleep(1200);
+      const sheetAfter = (await run(platform, 'measure', { visibleOnly: true, match: { testID: 'sheet-box' } })).result.joined;
+      check(`${platform}: a page sheet's React rects follow the platform's offset, and the sheet is dismissed like a person does`, () => {
+        assert.ok(sheetBox, 'sheet-box measured');
+        assert.equal(sheetBox.mismatch, false, JSON.stringify({ react: sheetBox.react, native: sheetBox.native && sheetBox.native.frame }));
+        assert.deepEqual(sheetSqueezed.map((n) => n.testID || n.type), [], 'no false overflow in the sheet');
+        assert.equal(sheetClose.code === 0 || sheetClose.code === 1, true, sheetClose.out);
+        assert.equal(sheetAfter.length, 0, `still shown after dismissing: ${sheetClose.out}`);
+      });
+
       // Gesture Handler and native controls: the predicted receivers must be what a real tap fires.
       await scrollIntoView('g-tap');
+      // A drag on the pan fixture: the platform's own record says the Gesture Handler pan took it.
+      {
+        const j = (await run(platform, 'measure', { visibleOnly: false, match: { testID: 'g-pan' } })).result.joined.find((x) => x.native && x.native.screenVisibleRect);
+        const r = j.native.screenVisibleRect;
+        const from = { x: r.x + r.w / 2 - 60, y: r.y + r.h / 2 }, to = { x: r.x + r.w / 2 + 60, y: r.y + r.h / 2 };
+        const panRes = (await run(platform, 'gesture', gestures.path([from, to], { duration: 300, release: 'hold' }))).result;
+        check(`${platform}: a gesture reports who took it (the Gesture Handler pan), from the platform's recognizer states`, () => {
+          const pan = (panRes.recognizers || []).find((x) => /gesture handler pan/.test(x.kind));
+          assert.ok(pan && pan.took, JSON.stringify(panRes.recognizers));
+        });
+        await sleep(400);
+      }
       const rnghCounts = async () => JSON.parse((await run(platform, 'measure', { visibleOnly: false, match: { testID: 'rngh-counts' } })).result.joined[0].text);
       const expectations = {
         'g-tap': { receiver: 'rngh-tap', also: null, fires: { tap: 1 } },

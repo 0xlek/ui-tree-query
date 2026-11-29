@@ -45,8 +45,8 @@ function appFrames(measureResult) {
       frames.set(j.testID, { rect: j.textSpan.screenFrame, status: j.status });
       continue;
     }
-    if (j.status === 'flattened') {
-      frames.set(j.testID, { rect: null, status: 'flattened' });
+    if (j.status === 'flattened' || j.status === 'detached') {
+      frames.set(j.testID, { rect: null, status: j.status });
       continue;
     }
     // SVG shapes use their geometry (no stroke, like SVG getBBox() and browser references); the view

@@ -2,7 +2,7 @@
 
 // Whether a reply was built from a complete React walk. Pure, for the CLI and its tests.
 
-const WALK = new Set(['tree', 'measure', 'fits', 'squeezed', 'testids', 'styles', 'covered', 'layers', 'touchmap', 'pressstate']);
+const WALK = new Set(['tree', 'measure', 'fits', 'squeezed', 'testids', 'styles', 'covered', 'layers', 'touchmap', 'pressstate', 'align']);
 
 const REASONS = {
   truncated: 'the React tree is larger than the walker reads at once, so part of it (the most recently mounted screens) is missing',

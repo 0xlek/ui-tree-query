@@ -22,8 +22,15 @@ object GesturePlayer {
   fun play(activity: Activity?, spec: String, reply: (String) -> Unit) {
     if (activity == null) return reply(error("no activity"))
     if (running) return reply(error("a gesture is already playing"))
+    // The display's current refresh rate decides the touch sampling: a touchscreen samples at least
+    // as fast as the screen draws (twice as fast on most phones: 120 Hz at 60, 240 Hz at 120).
+    @Suppress("DEPRECATION")
+    val refresh = (if (android.os.Build.VERSION.SDK_INT >= 30) activity.display?.refreshRate else activity.windowManager.defaultDisplay.refreshRate)
+      ?.takeIf { it.isFinite() && it >= 30f } ?: 60f
+    val sampleHz = Math.round(refresh * 2).coerceIn(120, 240)
+    val planned = try { JSONObject(spec).put("sampleHz", sampleHz).toString() } catch (_: Throwable) { spec }
     val handle = try {
-      UiTreeQueryCore.gestureCreate(spec)
+      UiTreeQueryCore.gestureCreate(planned)
     } catch (e: IllegalArgumentException) {
       return reply(error(e.message ?: "invalid gesture"))
     }
@@ -55,7 +62,11 @@ object GesturePlayer {
         val step = JSONObject(UiTreeQueryCore.gestureStep(handle, (now - state.start).toDouble()))
         if (fromFrame) state.frames++
         val actions = step.optJSONArray("actions") ?: JSONArray()
-        for (i in 0 until actions.length()) state.dispatch(actions.getJSONObject(i))
+        for (i in 0 until actions.length()) {
+          state.dispatch(actions.getJSONObject(i))
+          state.sampleStates()
+        }
+        if (fromFrame) state.sampleStates()
         if (step.optBoolean("done")) {
           finish(
             JSONObject()
@@ -64,6 +75,10 @@ object GesturePlayer {
               .put("durationMs", now - state.start)
               .put("events", state.events)
               .put("frames", state.frames)
+              .put("recognizers", state.takers())
+              .put("recognizersWatched", state.watchedCount())
+              .put("refreshHz", Math.round(refresh))
+              .put("sampleHz", sampleHz)
               .put("window", state.root?.javaClass?.simpleName ?: JSONObject.NULL)
               .toString()
           )
@@ -94,6 +109,40 @@ object GesturePlayer {
     var frames = 0
     var events = 0
     private var active = 0
+    // Who took the gesture: Gesture Handler handlers on the views under the first finger, and every
+    // state each one went through.
+    private val watched = ArrayList<Triple<Any, String, String>>()
+    private val states = LinkedHashMap<Any, ArrayList<String>>()
+
+    // Every view under the finger (not only the topmost child: React Native's full-screen
+    // DebuggingOverlay sits on top of the app and takes no touches).
+    private fun watch(v: View, x: Float, y: Float, depth: Int = 0) {
+      if (depth > 80 || !v.isShown) return
+      val loc = IntArray(2).also { v.getLocationOnScreen(it) }
+      if (x < loc[0] || y < loc[1] || x >= loc[0] + v.width || y >= loc[1] + v.height) return
+      val label = (v.getTag(com.facebook.react.R.id.react_test_id) as? String) ?: v.javaClass.simpleName
+      for ((h, kind) in Rngh.handlers(v)) watched.add(Triple(h, "gesture handler $kind", label))
+      if (v is android.view.ViewGroup) for (i in 0 until v.childCount) watch(v.getChildAt(i), x, y, depth + 1)
+    }
+
+    fun sampleStates() {
+      for ((h, _, _) in watched) {
+        val name = Rngh.stateName(h) ?: continue
+        val list = states.getOrPut(h) { ArrayList() }
+        if (list.lastOrNull() != name) list.add(name)
+      }
+    }
+
+    fun watchedCount() = watched.size
+
+    fun takers(): JSONArray {
+      val out = JSONArray()
+      for ((h, kind, view) in watched) {
+        val st = states[h] ?: continue
+        out.put(JSONObject().put("kind", kind).put("view", view).put("states", JSONArray(st)).put("took", "active" in st || "ended" in st))
+      }
+      return out
+    }
 
     fun cancelAll() {
       val target = root ?: return
@@ -112,7 +161,10 @@ object GesturePlayer {
       if (type == "down" && active == 0) {
         // The window on top under the first finger receives the whole contact (a Modal is its own window).
         val f = fingers.getJSONObject(0)
-        root = TouchInjector.windowAt(activity, (f.getDouble("x") * density).toFloat(), (f.getDouble("y") * density).toFloat())
+        val fx = (f.getDouble("x") * density).toFloat()
+        val fy = (f.getDouble("y") * density).toFloat()
+        root = TouchInjector.windowAt(activity, fx, fy)
+        if (watched.isEmpty()) root?.let { watch(it, fx, fy) }
         downTime = eventTime
       }
       val target = root ?: return

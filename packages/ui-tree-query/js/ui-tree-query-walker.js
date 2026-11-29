@@ -96,15 +96,19 @@
         }
       } else {
         out = {};
+        var frozen = Object.isFrozen(v);
         var keys = Object.keys(v);
         var count = 0;
         for (var j = 0; j < keys.length && count < MAX_KEYS; j++) {
           var k = keys[j];
           if (k === 'children' || k.charAt(0) === '_') continue;
           // Accessors are app code (a Reanimated shared value's .value reads the UI runtime from
-          // here): never call them.
+          // here): never call them, except on frozen objects. React Native's dev builds freeze
+          // every prop object they render (deepFreezeAndThrowOnMutationInDev), turning each key of
+          // an inline object (style={[s.a, {fontSize: 11}]}, accessibilityState={{disabled}}) into
+          // an identity getter with a throwing setter; a frozen object cannot be a shared value.
           var desc = Object.getOwnPropertyDescriptor(v, k);
-          if (desc && (desc.get || desc.set)) continue;
+          if (desc && (desc.get || desc.set) && !(desc.get && desc.enumerable && frozen)) continue;
           var value = json(read(v, k), depth + 1, seen);
           if (value !== undefined) {
             out[k] = value;

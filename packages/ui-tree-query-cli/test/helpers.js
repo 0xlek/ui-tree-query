@@ -27,8 +27,10 @@ function fakeApp(port, helloMsg = hello(), answer = (m) => ({ type: 'response', 
       resolve(ws);
     });
     ws.on('message', (data) => {
-      const reply = answer(JSON.parse(data.toString()));
-      if (reply) ws.send(typeof reply === 'string' ? reply : JSON.stringify(reply));
+      // An answer may be a promise: a slow app, or one that replies later (a native timer).
+      Promise.resolve(answer(JSON.parse(data.toString()))).then((reply) => {
+        if (reply) ws.send(typeof reply === 'string' ? reply : JSON.stringify(reply));
+      });
     });
   });
 }

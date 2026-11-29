@@ -265,3 +265,36 @@ test('props are read only from host views, and app getters are never called', ()
   assert.equal(h.props.expensive, undefined);
   assert.ok(JSON.stringify(result).length < 5000, `output stays small: ${JSON.stringify(result).length}`);
 });
+
+// React Native dev (deepFreezeAndThrowOnMutationInDev): every key of an unfrozen object becomes an
+// identity getter plus a throwing setter, then the object is frozen. As in the canary.21 audit's
+// walker-json-test.js.
+function devFreeze(o) {
+  if (typeof o !== 'object' || o === null || Object.isFrozen(o)) return o;
+  for (const k of Object.keys(o)) {
+    const v = o[k];
+    Object.defineProperty(o, k, { get: () => v });
+    Object.defineProperty(o, k, { set() { throw new Error('frozen'); } });
+  }
+  Object.freeze(o);
+  for (const k of Object.keys(o)) devFreeze(o[k]);
+  return o;
+}
+
+test('dev-frozen inline style and accessibilityState are copied; unfrozen accessors are never called', () => {
+  const sheet = Object.freeze({ fontSize: 12, lineHeight: 12, height: 12, fontWeight: '600' });
+  const props = devFreeze({
+    testID: 'avatar-more',
+    style: [Object.freeze({ overflow: 'hidden' }), [sheet, { color: '#fff', fontSize: 11, lineHeight: 11, height: 11 }]],
+    accessibilityState: { disabled: true },
+  });
+  let called = false;
+  const shared = {};
+  Object.defineProperty(shared, 'value', { enumerable: true, get: () => { called = true; return 1; } });
+  const root = { current: link(fiber(3, null, null), host('RCTView', 2, { ...props, animated: shared }, [0, 0, 1, 1])) };
+  const { result } = walk({ __REACT_DEVTOOLS_GLOBAL_HOOK__: hookWith(root), nativeFabricUIManager: fum });
+  const node = result.nodes.find((n) => n.kind === 5);
+  assert.deepEqual(node.props.style, [{ overflow: 'hidden' }, [{ fontSize: 12, lineHeight: 12, height: 12, fontWeight: '600' }, { color: '#fff', fontSize: 11, lineHeight: 11, height: 11 }]]);
+  assert.deepEqual(node.props.accessibilityState, { disabled: true });
+  assert.equal(called, false, "a shared value's getter is not called");
+});

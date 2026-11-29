@@ -28,6 +28,17 @@ enum Rngh {
       "enabled": (value(h, "enabled") as? Bool) ?? true,
       "continuous": (value(h, "isContinuous") as? Bool) ?? false,
     ]
+    // A pan's activation: it starts only past activeOffset and fails past failOffset (pt from the
+    // touch-down point; unset ones are NaN). What decides whether it or a scroll view / the back
+    // swipe gets a drag.
+    if let r, e["kind"] as? String == "pan" {
+      var offsets: [String: Any] = [:]
+      for k in ["activeOffsetXStart", "activeOffsetXEnd", "activeOffsetYStart", "activeOffsetYEnd",
+                "failOffsetXStart", "failOffsetXEnd", "failOffsetYStart", "failOffsetYEnd"] where r.responds(to: NSSelectorFromString(k)) {
+        if let n = r.value(forKey: k) as? NSNumber, n.doubleValue.isFinite { offsets[k] = n.doubleValue }
+      }
+      if !offsets.isEmpty { e["offsets"] = offsets }
+    }
     if let r, r.responds(to: NSSelectorFromString("numberOfTaps")) {
       e["taps"] = (r.value(forKey: "numberOfTaps") as? NSNumber)?.intValue ?? 1
       if r.responds(to: NSSelectorFromString("minPointers")) { e["pointers"] = (r.value(forKey: "minPointers") as? NSNumber)?.intValue ?? 1 }

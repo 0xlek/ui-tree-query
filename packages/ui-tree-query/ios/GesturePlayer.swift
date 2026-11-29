@@ -19,12 +19,73 @@ final class GesturePlayer: NSObject {
   private var window: UIWindow?
   private var frames = 0
   private var events = 0
+  private var refreshHz = 60
+  private var sampleHz = 120
+  // Who took the gesture: the recognizers on the views under the first finger (Gesture Handler's,
+  // scroll views', the navigation back swipe) and every state each one went through.
+  private var watched: [(r: UIGestureRecognizer, kind: String, view: String)] = []
+  private var states: [ObjectIdentifier: [String]] = [:]
+
+  private static func stateName(_ s: UIGestureRecognizer.State) -> String? {
+    switch s {
+    case .began, .changed: return "active"
+    case .ended: return "ended"
+    case .cancelled: return "cancelled"
+    case .failed: return "failed"
+    default: return nil
+    }
+  }
+
+  private func watch(from hit: UIView) {
+    var v: UIView? = hit
+    var depth = 0
+    while let view = v, depth < 60 {
+      for r in view.gestureRecognizers ?? [] where r.isEnabled {
+        let cls = NSStringFromClass(type(of: r))
+        let kind: String
+        if let d = r.delegate as? NSObject, let base = Rngh.base, d.isKind(of: base) { kind = "gesture handler \(Rngh.kind(d))" }
+        else if r is UIScreenEdgePanGestureRecognizer || cls.contains("ParallaxTransitionPan") || cls.contains("EdgePan") { kind = "back swipe" }
+        else if let sv = view as? UIScrollView, r === sv.panGestureRecognizer { kind = "scroll" }
+        else if let sv = view as? UIScrollView, r === sv.pinchGestureRecognizer { kind = "zoom" }
+        else { continue }  // UIKit's private helpers (delayed touches, hover) are not who takes a gesture
+        let id = view.accessibilityIdentifier.flatMap { $0.isEmpty ? nil : $0 } ?? NSStringFromClass(type(of: view))
+        watched.append((r, kind, id))
+      }
+      v = view.superview
+      depth += 1
+    }
+  }
+
+  private func sampleStates() {
+    for w in watched {
+      guard let name = Self.stateName(w.r.state) else { continue }
+      let k = ObjectIdentifier(w.r)
+      if states[k]?.last != name { states[k, default: []].append(name) }
+    }
+  }
+
+  private func takers() -> [[String: Any]] {
+    var out: [[String: Any]] = []
+    var seen = Set<ObjectIdentifier>()
+    for w in watched {
+      let k = ObjectIdentifier(w.r)
+      guard !seen.contains(k), let st = states[k], !st.isEmpty else { continue }
+      seen.insert(k)
+      out.append(["kind": w.kind, "view": w.view, "states": st, "took": st.contains("active") || st.contains("ended")])
+    }
+    return out
+  }
 
   /// Main thread. `reply` gets the result when the gesture ends.
   static func play(_ params: [String: Any], reply: @escaping ([String: Any]) -> Void) {
     if current != nil { return reply(["ok": false, "error": "a gesture is already playing"]) }
     var spec = params
     spec.removeValue(forKey: "cmd")
+    // The display's refresh rate decides the touch sampling: a touchscreen samples at least as fast as
+    // the screen draws (twice as fast on iPhones: 120 Hz at 60, 240 Hz on ProMotion).
+    let screen = UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.screen }.first ?? UIScreen.main
+    let refresh = max(30, screen.maximumFramesPerSecond)
+    spec["sampleHz"] = min(240, max(120, 2 * refresh))
     guard let data = try? JSONSerialization.data(withJSONObject: spec), let json = String(data: data, encoding: .utf8) else {
       return reply(["ok": false, "error": "gesture is not valid JSON"])
     }
@@ -37,7 +98,15 @@ final class GesturePlayer: NSObject {
     let p = GesturePlayer(handle: h, reply: reply)
     current = p
     let link = CADisplayLink(target: p, selector: #selector(tick(_:)))
+    // Every frame the display can draw (ProMotion idles at lower rates unless asked); on iPhone above
+    // 60 Hz the app also needs CADisableMinimumFrameDurationOnPhone in its Info.plist.
+    if #available(iOS 15.0, *) {
+      let r = Float(refresh)
+      link.preferredFrameRateRange = CAFrameRateRange(minimum: min(r, 60), maximum: r, preferred: r)
+    }
     p.link = link
+    p.refreshHz = refresh
+    p.sampleHz = spec["sampleHz"] as? Int ?? 120
     link.add(to: .main, forMode: .common)
   }
 
@@ -48,6 +117,7 @@ final class GesturePlayer: NSObject {
 
   @objc private func tick(_ l: CADisplayLink) {
     frames += 1
+    sampleStates()
     step(at: CACurrentMediaTime())
   }
 
@@ -62,6 +132,7 @@ final class GesturePlayer: NSObject {
     guard let step = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any] else { return finish(error: "gesture step failed") }
     for a in step["actions"] as? [[String: Any]] ?? [] {
       if let problem = apply(a) { return finish(error: problem) }
+      sampleStates()
     }
     if step["done"] as? Bool == true { return finish(error: nil) }
     timed?.cancel()
@@ -89,7 +160,7 @@ final class GesturePlayer: NSObject {
     if let error {
       reply(["ok": false, "error": error])
     } else {
-      reply(["ok": true, "action": "gesture", "durationMs": Int(((CACurrentMediaTime() - start) * 1000).rounded()), "events": events, "frames": frames,
+      reply(["ok": true, "action": "gesture", "durationMs": Int(((CACurrentMediaTime() - start) * 1000).rounded()), "events": events, "frames": frames, "refreshHz": refreshHz, "sampleHz": sampleHz, "recognizers": takers(),
               "window": window.map { String(describing: type(of: $0)) } ?? NSNull()])
     }
   }
@@ -104,6 +175,8 @@ final class GesturePlayer: NSObject {
             let x = (f["x"] as? NSNumber)?.doubleValue, let y = (f["y"] as? NSNumber)?.doubleValue,
             let w = TouchInjector.windowAt(CGPoint(x: x, y: y)) else { return "no window under the finger" }
       window = w
+      let p0 = w.convert(CGPoint(x: x, y: y), from: w.screen.coordinateSpace)
+      if watched.isEmpty, let hit = w.hitTest(p0, with: nil) { watch(from: hit) }
     }
     guard let w = window else { return nil }
     var hidFingers: [(id: Int, location: CGPoint, touching: Bool, moved: Bool, changed: Bool)] = []

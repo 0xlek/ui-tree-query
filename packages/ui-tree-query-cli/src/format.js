@@ -152,12 +152,14 @@ function measure(res) {
       ['visible', rect(native.screenVisibleRect)],
       ['delta', j.delta ? `${str(delta.x) || 0},${str(delta.y) || 0} ${str(delta.w) || 0}×${str(delta.h) || 0}` : '-'],
     ];
-    if (native.geometry) rows.push(['geometry', `${rect(native.geometry)}   ${c.dim('SVG shape without stroke; compare uses this')}`]);
+    if (native.geometry) rows.push(['geometry', `${rect(native.geometry)}   ${c.dim('the SVG shape\'s own bounds, stroke not included; compare uses this')}`]);
     if (j.textSpan) {
       const ts = obj(j.textSpan);
       rows.push(['span', `${rect(ts.screenFrame)}   ${c.dim(`characters ${str(ts.start)}-${str(ts.end)} of its paragraph${arr(ts.rects).length > 1 ? `, ${arr(ts.rects).length} lines` : ''}`)}`]);
-    } else if (j.status === 'flattened') {
+    } else if (j.status === 'flattened' && /Text/.test(String(j.type)) && j.type !== 'RCTText') {
       rows.push(['span', c.dim('nested Text without measurable runs in its paragraph')]);
+    } else if (j.status === 'detached') {
+      rows.push(['status', c.dim('on a screen that is not shown (an inactive tab, or under another screen): navigate there first')]);
     }
     if (j.contentRect) rows.push(['content', rect(j.contentRect)]);
     if (j.input) rows.push(['input', inputText(j.input)]);
@@ -182,9 +184,12 @@ function tree(res) {
       const n = obj(raw);
       const j = byTag.get(n.tag);
       const t = clean(n.text);
-      const name = n.testID ? c.cyan(clean(n.testID)) : t ? c.dim(`"${t.length > 30 ? t.slice(0, 29) + '…' : t}"`) : '';
+      // Both the test id and the text: a labelled Text shows what it says.
+      const quoted = t ? c.dim(`"${t.length > 30 ? t.slice(0, 29) + '…' : t}"`) : '';
+      const name = [n.testID ? c.cyan(clean(n.testID)) : '', quoted].filter(Boolean).join(' ');
       const state = j ? `${j.status === 'visible' ? '' : c.gray(clean(j.status)) + ' '}${verdict(j)}` : '';
-      out.push(`${'  '.repeat(depth)}${clean(n.type) || '?'} ${name} ${state} ${c.dim(rect(n.screenLayout))}`.replace(/ +/g, ' '));
+      // Spaces are collapsed in the line, never in the indent that shows the nesting.
+      out.push('  '.repeat(depth) + `${clean(n.type) || '?'} ${name} ${state} ${c.dim(rect(n.screenLayout))}`.replace(/ +/g, ' ').trim());
       walk(n.children, depth + 1);
     }
   })(result.react, 0);
@@ -260,7 +265,8 @@ function fps(res, { csv = false } = {}) {
     return `${head}${note}\n${lines.join('\n')}`;
   }
   const recs = arr(result.recordings).map(obj);
-  const status = `${c.bold(`${num(result.fps) ?? 0} fps`)} · ${num(result.refreshRate) ?? '?'} Hz display · overlay ${result.overlay === true ? 'on' : 'off'}`;
+  // No frame drawn in the last second is an idle screen (nothing changed), not a frozen one.
+  const status = `${num(result.fps) ? c.bold(`${num(result.fps)} fps`) : `${c.bold('idle')} ${c.dim('(no frame drawn in the last second: nothing on screen changed)')}`} · ${num(result.refreshRate) ?? '?'} Hz display · overlay ${result.overlay === true ? 'on' : 'off'}`;
   return `${header(res)}\n${status}${recs.length ? '\n' + recs.map((r) => '  ' + fpsRecordingSummary(r)).join('\n') : ''}`;
 }
 
