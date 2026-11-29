@@ -107,3 +107,21 @@ test('styles output marks declared vs rendered differences', () => {
   assert.doesNotMatch(format.styles(res, { diffsOnly: true }), /opacity/);
   assert.match(format.styles({ result: { nodes: [] } }, { diffsOnly: true }), /No differences/);
 });
+
+test('compareStyles: a background at reduced opacity matches the same color with that alpha', () => {
+  const ref = { 'sheet-backdrop': { backgroundColor: '#0E172666' }, scrim: { backgroundColor: '#0E1726FF', opacity: 0.4 } };
+  const nodes = [
+    { testID: 'sheet-backdrop', native: { backgroundColor: '#0E1726FF', opacity: 0.4 } },
+    { testID: 'scrim', native: { backgroundColor: '#0E172666', opacity: 1 } },
+  ];
+  const rows = compareStyles(ref, nodes);
+  const bg = rows.find((r) => r.id === 'sheet-backdrop' && r.prop === 'backgroundColor');
+  assert.equal(bg.status, 'ok');
+  assert.match(bg.note, /same after opacity/);
+  const op = rows.find((r) => r.id === 'scrim' && r.prop === 'opacity');
+  assert.equal(op.status, 'ok', JSON.stringify(op));
+  assert.match(op.note, /folded/);
+  // A real difference stays off.
+  const off = compareStyles({ x: { backgroundColor: '#0E172666' } }, [{ testID: 'x', native: { backgroundColor: '#FF0000FF', opacity: 0.4 } }]);
+  assert.equal(off.find((r) => r.prop === 'backgroundColor').status, 'off');
+});

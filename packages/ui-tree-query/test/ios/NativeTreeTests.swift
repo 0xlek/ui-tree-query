@@ -75,6 +75,38 @@ final class NativeTreeTests: XCTestCase {
     return json
   }
 
+  /// The trace sampler's hooks must change UIView only: React Native gives UIImages (border
+  /// drawing) and other non-view objects accessibility identifiers too.
+  func testMountHooksLeaveNonViewsAlone() {
+    _ = TraceSampler.swizzleOnce
+    _ = TraceSampler.swizzleOnce  // idempotent
+    let image = UIGraphicsImageRenderer(size: CGSize(width: 2, height: 2)).image { _ in }
+    image.accessibilityIdentifier = "border"
+    XCTAssertEqual(image.accessibilityIdentifier, "border")
+    // The setter RN reaches on any NSObject (NSObject(UIAccessibility) implements it).
+    let obj = NSObject()
+    let setter = NSSelectorFromString("setAccessibilityIdentifier:")
+    XCTAssertTrue(obj.responds(to: setter))
+    obj.perform(setter, with: "plain")
+    XCTAssertEqual(obj.value(forKey: "accessibilityIdentifier") as? String, "plain")
+    let element = UIAccessibilityElement(accessibilityContainer: NSObject())
+    element.accessibilityIdentifier = "element"
+    XCTAssertEqual(element.accessibilityIdentifier, "element")
+    // Views still store the id, and a running recording marks the tree dirty.
+    UiTreeQueryTraceReset()
+    if let r = UiTreeQueryTraceCommand(#"{"action":"start","tag":"hooks"}"#, Date().timeIntervalSince1970 * 1000) { UiTreeQueryFree(r) }
+    XCTAssertEqual(UiTreeQueryTraceRunning(), 1)
+    TraceSampler.shared.dirty = false
+    let view = UIView()
+    view.accessibilityIdentifier = "row"
+    XCTAssertEqual(view.accessibilityIdentifier, "row")
+    XCTAssertTrue(TraceSampler.shared.dirty)
+    let label = UILabel()
+    label.accessibilityIdentifier = "label"
+    XCTAssertEqual(label.accessibilityIdentifier, "label")
+    UiTreeQueryTraceReset()
+  }
+
   func testFramesAreInWindowAndScreenCoordinates() {
     let w = window()
     let a = add(w, CGRect(x: 10, y: 20, width: 100, height: 100), tag: 2)

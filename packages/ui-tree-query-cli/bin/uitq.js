@@ -42,7 +42,8 @@ Commands
   testids     Every test id on screen (React and native), top to bottom; --plain prints one id per line
   tap         Press an element like a user would: uitq tap <testID> [--index n]
               (calls the onPress of the element or its nearest pressable ancestor)
-  scroll      Scroll a ScrollView: uitq scroll <testID> [--to end|start] [--x n] [--y n] [--animated]
+  scroll      Scroll a ScrollView: uitq scroll <testID> [--to end|start] [--x n] [--y n] [--dx n] [--dy n] [--animated]
+              (--x/--y are offsets from the top; --dx/--dy scroll by an amount from where it is, negative = back)
               (onScroll fires on both platforms; Android fires no momentum-end events for it)
   focus       Focus a text field (shows the keyboard): uitq focus <testID>
   type        Type like a keyboard does: uitq type <testID> "text" [--clear] [--submit]
@@ -70,10 +71,14 @@ Commands
   press       A native touch, like a finger: uitq press <testID> | --at x,y [--hold ms] [--drag x,y [--steps n]]
               [--cancel]. Prints who takes the touch, the pressed styles while held, and what changed after.
               --cancel ends with a cancelled touch (no onPress). Exits 1 when another element took the touch.
-  touches     Every element with touch handlers and who a touch at its middle reaches: conflicts such as a
-              card that takes its button's press. --verify presses each one natively and cancels.
+              An element under a sheet or scrim is not pressed (the cover would fire) unless --cancel or --force.
+              While a trace records, styles are not read (the reads would take the UI thread).
+  touches     Every element with touch handlers and who a touch reaches, pressed where the element itself
+              takes it (not a nested button): conflicts such as a card that takes its button's press;
+              disabled elements and elements under a sheet are listed, not conflicts; missing a11y role or
+              name. --verify presses each one natively and cancels.
   trace       Record values over time (animations, worklet styles, gestures, rendered views):
-                uitq trace start <tag> [--watch 'sheet,backdrop'] [--props frame,opacity,transform,backgroundColor,radius]
+                uitq trace start <tag> [--watch 'sheet,backdrop'] [--props frame,opacity,transform,backgroundColor,radius,shadow] [--max ms]
                                  [--max ms] [--capacity slots] [--keep first|last] [--no-interpolations]
                 uitq trace watch <tag> <testID>...   also sample these views natively on every frame
                 uitq trace stop [tag]                stop one recording, or all
@@ -192,6 +197,9 @@ async function main() {
       drag: { type: 'string' },
       steps: { type: 'string' },
       cancel: { type: 'boolean', default: false },
+      force: { type: 'boolean', default: false },
+      dx: { type: 'string' },
+      dy: { type: 'string' },
       verify: { type: 'boolean', default: false },
       min: { type: 'string' },
       watch: { type: 'string', multiple: true },
@@ -397,6 +405,12 @@ async function main() {
       const targetTag = targetNode && targetNode.tag;
       const related = { self: new Set(targetTag !== undefined ? [targetTag] : []), ancestors: new Set((targetNode && targetNode.ancestors) || []), inside: new Set() };
       for (const n of nodes) if (targetTag !== undefined && (n.ancestors || []).includes(targetTag)) related.inside.add(n.tag);
+      // A press on an element under a sheet or scrim lands on that cover and, released, fires it.
+      const coverHit = prediction && prediction.hit && prediction.hit.tag !== undefined && targetTag !== undefined &&
+        prediction.hit.tag !== targetTag && !related.inside.has(prediction.hit.tag) && !related.ancestors.has(prediction.hit.tag);
+      if (coverHit && !cancel && !o.force) {
+        throw new Error(`${id} is under ${layersFmt.who(prediction.hit)}: a press here would ${prediction.receiver ? `press ${layersFmt.who(prediction.receiver)}` : 'land on it'} instead. Add --cancel to probe without firing it, or --force to press anyway.`);
+      }
       const before = await stylesNow(layer.device);
       const down = await ask('touch', { phase: 'down', x: at.x, y: at.y }, layer.device);
       if (!down.result || down.result.ok !== true) throw new Error((down.result && down.result.error) || 'touch down failed');
@@ -421,7 +435,15 @@ async function main() {
       const up = await ask('touch', { phase: cancel ? 'cancel' : 'up', x: end.x, y: end.y }, layer.device);
       lifted = up.result && up.result.ok === true;
       await sleepMs(cancel ? 150 : 350);
-      const after = await stylesNow(layer.device);
+      // Read "after" once styles stop changing (a spring back to rest), not mid-motion.
+      let after = await stylesNow(layer.device);
+      for (let waited = 0; after && waited < 1500; waited += 120) {
+        await sleepMs(120);
+        const next = await stylesNow(layer.device);
+        const moving = layersFmt.styleChanges(after, next).length > 0;
+        after = next;
+        if (!moving) break;
+      }
       const held = layersFmt.styleChanges(before, during);
       const released = layersFmt.styleChanges(before, after);
       const targetEntry = ((duringTouch.result && duringTouch.result.nodes) || []).find((n) => n.tag === targetTag);
@@ -478,8 +500,9 @@ async function main() {
       // Screen readers announce the role and the label (visible text is the fallback label).
       const a11y = [];
       if (!n.role) a11y.push('no accessibilityRole');
-      if (!n.label && !(typeof n.text === 'string' && n.text.trim())) a11y.push('no accessibilityLabel and no text');
-      const row = { testID: n.testID, type: n.type, owner: n.owner, at: n.at, hit: t.hit, receiver, role: n.role, label: n.label, disabled: !!n.disabled, coveredBy: n.coveredBy, problem, note, a11y };
+      const spoken = n.label || (typeof n.text === 'string' && n.text.trim()) || n.contentText;
+      if (!spoken) a11y.push('no accessibilityLabel and no text inside');
+      const row = { testID: n.testID, type: n.type, owner: n.owner, at: n.at, hit: t.hit, receiver, role: n.role, label: n.label || null, spoken: spoken || null, disabled: !!n.disabled, coveredBy: n.coveredBy, problem, note, a11y };
       if (o.verify && n.testID && !note) {
         const r = await pressOnce(n.testID, { at: n.at, hold: 150, cancel: true });
         row.verified = { reacted: r.verdict.reacted, responders: r.verdict.responders, conflict: r.verdict.conflict };
@@ -495,7 +518,7 @@ async function main() {
     for (const r of rows) {
       const name = c.cyan(r.testID || r.type);
       const verified = r.verified ? c.dim(` · responder while held: ${r.verified.responders.join(', ') || 'none seen'}`) : '';
-      const a11y = r.a11y.length ? c.yellow(` · a11y: ${r.a11y.join(', ')}`) : c.dim(` · ${[r.role, r.label && `"${r.label}"`].filter(Boolean).join(' ')}`);
+      const a11y = r.a11y.length ? c.yellow(` · a11y: ${r.a11y.join(', ')}`) : c.dim(` · ${[r.role, r.spoken && `"${String(r.spoken).slice(0, 40)}"`].filter(Boolean).join(' ')}`);
       const owner = r.owner ? c.dim(` (${r.owner})`) : '';
       if (r.problem) console.log(`  ${c.red('✗')} ${name}${owner}: ${r.problem}${verified}${a11y}`);
       else if (r.note) console.log(`  ${c.dim('-')} ${name}${owner}: ${c.dim(r.note)}${a11y}`);
@@ -515,14 +538,49 @@ async function main() {
         if (o.to !== 'end' && o.to !== 'start') throw new Error('--to must be "end" or "start"');
         params.to = o.to;
       }
-      for (const k of ['x', 'y']) {
+      for (const k of ['x', 'y', 'dx', 'dy']) {
         if (o[k] === undefined) continue;
         if (!/^-?\d*\.?\d+$/.test(o[k])) throw new Error(`--${k} must be a number`);
-        params[k] = Number(o[k]);
+      }
+      if (o.x !== undefined) params.x = Number(o.x);
+      if (o.y !== undefined) params.y = Number(o.y);
+      // --dx / --dy scroll by an amount from where the view is now (negative = back).
+      if (o.dx !== undefined || o.dy !== undefined) {
+        if (o.x !== undefined || o.y !== undefined || o.to !== undefined) throw new Error('--dx/--dy cannot be combined with --x, --y or --to');
+        const m = await query({ port, device, cmd: 'measure', params: { visibleOnly: false, match: { testID } }, waitMs: Number(o.wait) * 1000 });
+        const j = ((m.result && m.result.joined) || []).find((e) => e.native && e.native.scroll);
+        if (!j) throw new Error(`No scroll view with testID "${testID}"`);
+        const off = j.native.contentOffset || { x: 0, y: 0 };
+        params.x = off.x + Number(o.dx || 0);
+        params.y = off.y + Number(o.dy || 0);
       }
       if (o.animated) params.animated = true;
     }
     const settle = wholeNumber(o.settle, '--settle');
+    // Read before acting: reads right after the tap would land in the middle of the animation it
+    // starts, taking the UI thread and causing the very stalls a trace is recording.
+    let warning = '';
+    if (cmd === 'tap') {
+      // tap calls onPress directly; say so when a real finger at the element's middle goes elsewhere.
+      try {
+        const m = await query({ port, device: device, cmd: 'measure', params: { visibleOnly: false, match: { testID } }, waitMs: 5000 });
+        const j = ((m.result && m.result.joined) || []).find((x) => x.native && x.native.screenVisibleRect && x.native.screenVisibleRect.w > 0);
+        if (j) {
+          const r = j.native.screenVisibleRect;
+          const l = await query({ port, device: device, cmd: 'layers', params: { at: { x: r.x + r.w / 2, y: r.y + r.h / 2 } }, waitMs: 5000 });
+          const t = l.result && l.result.touch;
+          const rec = t && t.receiver;
+          // An element with its own handlers must get the touch itself; one without (a label inside a
+          // Pressable) is fine when an ancestor gets it, as tap does too.
+          const tm = await query({ port, device: device, cmd: 'touchmap', params: { match: { testID } }, waitMs: 5000 });
+          const ownHandlers = ((tm.result && tm.result.nodes) || []).some((n) => n.tag === j.tag);
+          const ok = rec && (rec.tag === j.tag || (!ownHandlers && (j.ancestors || []).includes(rec.tag)));
+          if (t && !ok) {
+            warning = format.c.yellow(`\nA real finger at its middle would reach ${rec ? `${layersFmt.who(rec)} (${rec.decidedIn})` : `${layersFmt.who(t.hit)}, which has no handlers`}, not this onPress. Use \`uitq press ${testID}\` to touch it like a user.`);
+          }
+        }
+      } catch {}
+    }
     const res = await query({ port, device, cmd, params, waitMs: Number(o.wait) * 1000 });
     if (o.json) return console.log(JSON.stringify(res, null, 2));
     if (res.ok === false) throw new Error(res.error || 'The app returned an error');
@@ -543,28 +601,6 @@ async function main() {
           requested: params.to ? undefined : { x: params.x, y: params.y },
         };
       }
-    }
-    let warning = '';
-    if (cmd === 'tap' && res.result && res.result.ok === true) {
-      // tap calls onPress directly; say so when a real finger at the element's middle goes elsewhere.
-      try {
-        const m = await query({ port, device: res.device, cmd: 'measure', params: { visibleOnly: false, match: { testID } }, waitMs: 5000 });
-        const j = ((m.result && m.result.joined) || []).find((x) => x.native && x.native.screenVisibleRect && x.native.screenVisibleRect.w > 0);
-        if (j) {
-          const r = j.native.screenVisibleRect;
-          const l = await query({ port, device: res.device, cmd: 'layers', params: { at: { x: r.x + r.w / 2, y: r.y + r.h / 2 } }, waitMs: 5000 });
-          const t = l.result && l.result.touch;
-          const rec = t && t.receiver;
-          // An element with its own handlers must get the touch itself; one without (a label inside a
-          // Pressable) is fine when an ancestor gets it, as tap does too.
-          const tm = await query({ port, device: res.device, cmd: 'touchmap', params: { match: { testID } }, waitMs: 5000 });
-          const ownHandlers = ((tm.result && tm.result.nodes) || []).some((n) => n.tag === j.tag);
-          const ok = rec && (rec.tag === j.tag || (!ownHandlers && (j.ancestors || []).includes(rec.tag)));
-          if (t && !ok) {
-            warning = format.c.yellow(`\nA real finger at its middle would reach ${rec ? `${layersFmt.who(rec)} (${rec.decidedIn})` : `${layersFmt.who(t.hit)}, which has no handlers`}, not this onPress. Use \`uitq press ${testID}\` to touch it like a user.`);
-          }
-        }
-      } catch {}
     }
     return console.log(format.action(res, position) + warning);
   }

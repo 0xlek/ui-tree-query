@@ -372,7 +372,7 @@ function compareStyles(res, rows, { all = false } = {}) {
   const body = shown.length
     ? table(shown.map((r) => [
       r.status === 'ok' ? c.green('ok') : r.status === 'off' ? c.red('OFF') : c.yellow('MISSING'),
-      c.cyan(clean(r.id)), c.dim(clean(r.prop)), value(r.ref), value(r.app), c.dim(clean(r.source || '')),
+      c.cyan(clean(r.id)), c.dim(clean(r.prop)), value(r.ref), value(r.app), c.dim(clean([r.source, r.note].filter(Boolean).join('; '))),
       r.delta === null || r.delta === undefined ? '' : (String(r.prop).includes('olor') || /^svg\.(fill|stroke)$/.test(r.prop) ? `ΔE ${r.delta}` : `${r.delta >= 0 ? '+' : ''}${r.delta}`),
     ]), ['', 'TEST ID', 'PROPERTY', 'DESIGN', 'APP', 'FROM', 'DELTA'])
     : '';

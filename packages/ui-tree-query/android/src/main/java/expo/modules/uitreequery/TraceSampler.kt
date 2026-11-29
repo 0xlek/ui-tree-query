@@ -79,6 +79,8 @@ object TraceSampler {
       }
     }
     if (v != version || (dirty && framesSinceResolve >= 3) || (entries.size < patternCount && framesSinceResolve >= 30)) {
+      // A new watch set (a recording started): views of earlier recordings did not unmount.
+      if (v != version) entries = emptyList()
       version = v
       dirty = false
       resolve()

@@ -563,6 +563,15 @@ async function main() {
       const lateDump = (await run(platform, 'trace', { action: 'dump', tag: 'late' })).result;
       await run(platform, 'touch', { phase: 'down', ...mountAt });
       await run(platform, 'touch', { phase: 'up', ...mountAt });
+      await sleep(400);
+      // A new recording of a view that is not mounted now (it was in the previous one): no events.
+      await run(platform, 'trace', { action: 'start', tag: 'late-again', watch: { ids: ['late-box'], props: ['frame'] } });
+      await sleep(500);
+      await run(platform, 'trace', { action: 'stop', tag: 'late-again' });
+      const againDump = (await run(platform, 'trace', { action: 'dump', tag: 'late-again' })).result;
+      check(`${platform}: a new recording does not report earlier recordings' views as unmounted`, () => {
+        assert.deepEqual((againDump.nativeEvents || []).filter((e) => e.name === 'late-box'), []);
+      });
       check(`${platform}: a trace picks up a watched view as soon as it mounts`, () => {
         const mounted = (lateDump.nativeEvents || []).find((e) => e.name === 'late-box' && e.data && e.data.event === 'mounted');
         assert.ok(mounted, JSON.stringify(lateDump.nativeEvents));

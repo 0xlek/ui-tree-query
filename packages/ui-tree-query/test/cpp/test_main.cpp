@@ -506,6 +506,9 @@ TEST(touchmap_disabled_pointer_events_hit_slop_and_sheets) {
   // x 330 is 10 pt left of the chevron, inside its slop: the chevron takes it.
   Json l = query("layers", R"({"at":{"x":330,"y":130}})", native, r);
   CHECK_EQ(str(at(&l, {"touch", "receiver", "testID"})), "chevron");
+  CHECK(truthyJ(at(&l, {"touch", "viaHitSlop"})));
+  Json ld = query("layers", R"({"at":{"x":100,"y":220}})", native, r);
+  CHECK(truthyJ(at(&ld, {"touch", "receiver", "disabled"})));
   Json l2 = query("layers", R"({"at":{"x":300,"y":130}})", native, r);
   CHECK_EQ(str(at(&l2, {"touch", "receiver", "testID"})), "row");
   Json m = query("touchmap", "{}", native, r);
@@ -515,6 +518,45 @@ TEST(touchmap_disabled_pointer_events_hit_slop_and_sheets) {
   CHECK(find(*nodes, "list-row") && str(at(find(*nodes, "list-row"), {"coveredBy", "testID"})) == "sheet");
   CHECK(find(*nodes, "row") && !find(*nodes, "row")->get("coveredBy"));
   CHECK(find(*nodes, "chevron") && !find(*nodes, "chevron")->get("coveredBy"));
+}
+
+TEST(touchmap_presses_where_the_element_takes_the_touch) {
+  const char *press = R"(,"handlers":["onStartShouldSetResponder","onResponderGrant","onResponderRelease"])";
+  // A row (20) whose middle is a "Show more" button (21); a nav bar (22) drawn over the row's top half.
+  std::string native = window(
+      nv(20, 0, 100, 400, 100, R"(,"order":2,"backgroundColor":"#FFFFFFFF")", nv(21, 100, 140, 200, 30, R"(,"order":3)")) + "," +
+      nv(22, 0, 0, 400, 150, R"(,"order":9,"backgroundColor":"#FFFFFFFF")"));
+  std::string r = react({fiber(-1, 3, nullptr, 0, "null"),
+                         fiber(0, 5, "RCTView", 20, R"({"testID":"row","accessibilityRole":"button"})", arr4(0, 100, 400, 100), press),
+                         fiber(1, 5, "RCTView", 21, R"({"testID":"more"})", arr4(100, 140, 200, 30), press),
+                         fiber(0, 5, "RCTView", 22, R"({"testID":"nav"})", arr4(0, 0, 400, 150), press)});
+  Json m = query("touchmap", "{}", native, r);
+  auto row = find(*m.get("nodes"), "row");
+  CHECK(row != nullptr);
+  if (row) {
+    CHECK_EQ(str(at(row, {"touch", "receiver", "testID"})), "row");
+    double x = num(at(row, {"at", "x"})), y = num(at(row, {"at", "y"}));
+    CHECK(y >= 150 && y < 200);                 // below the nav
+    CHECK(!(x >= 100 && x < 300 && y >= 140 && y < 170));  // not on the button
+    CHECK(row->get("atReason") != nullptr);
+    CHECK(!row->get("coveredBy"));
+  }
+}
+
+TEST(touchmap_names_from_text_inside_and_implicit_roles) {
+  const char *press = R"(,"handlers":["onStartShouldSetResponder","onResponderGrant","onResponderRelease"])";
+  std::string native = window(nv(30, 0, 0, 200, 50, R"(,"order":2)", nv(31, 10, 10, 100, 20, R"(,"order":3)")) + "," +
+                              nv(32, 0, 100, 200, 40, R"(,"order":4)"));
+  std::string r = react({fiber(-1, 3, nullptr, 0, "null"),
+                         fiber(0, 5, "RCTView", 30, R"({"testID":"send"})", arr4(0, 0, 200, 50), press),
+                         fiber(1, 5, "RCTText", 31, R"({})", arr4(10, 10, 100, 20)),
+                         fiber(2, 6, nullptr, 0, "null", "null", ",\"text\":\"Send\""),
+                         fiber(0, 5, "RCTSinglelineTextInputView", 32, R"({"testID":"amount","accessibilityLabel":"Amount"})", arr4(0, 100, 200, 40), press)});
+  Json m = query("touchmap", "{}", native, r);
+  auto send = find(*m.get("nodes"), "send");
+  auto amount = find(*m.get("nodes"), "amount");
+  CHECK(send && str(send->get("contentText")) == "Send");
+  CHECK(amount && str(amount->get("role")) == "implicit");
 }
 
 TEST(query_malformed_parent_cycles_and_huge_numbers_terminate) {
@@ -744,7 +786,8 @@ TEST(styles_normalize_every_color_form) {
 TEST(styles_animated_components_skip_stale_declared_diffs) {
   // Reanimated moved the sheet to opacity 1; React's props still hold the initial 0.
   std::string native = window(nv(140, 0, 0, 200, 40, R"(,"style":{"opacity":1,"backgroundColor":"#FFFFFFFF"})") + "," +
-                              nv(141, 0, 50, 200, 40, R"(,"style":{"opacity":1,"backgroundColor":"#FFFFFFFF"})"));
+                              nv(141, 0, 50, 200, 40, R"(,"style":{"opacity":1,"backgroundColor":"#FFFFFFFF"})") + "," +
+                              nv(142, 0, 100, 200, 40, R"(,"style":{"opacity":1,"backgroundColor":"#FFFFFFFF"})"));
   std::string r = react({
       fiber(-1, 3, nullptr, 0, "null"),
       fiber(0, 1, "AnimatedComponent(View)", 0, "{}"),
@@ -752,6 +795,12 @@ TEST(styles_animated_components_skip_stale_declared_diffs) {
       fiber(2, 5, "RCTView", 140, R"({"testID":"sheet","style":{"opacity":0,"backgroundColor":"#fff"}})", arr4(0, 0, 200, 40)),
       fiber(0, 1, "AnimatedNumber", 0, "{}"),
       fiber(4, 5, "RCTView", 141, R"({"testID":"plain","style":{"opacity":0,"backgroundColor":"#fff"}})", arr4(0, 50, 200, 40)),
+      // createAnimatedComponent(Pressable): the animated wrapper is three components above the host.
+      fiber(0, 1, "AnimatedComponent(Pressable)", 0, "{}"),
+      fiber(6, 1, "Pressable", 0, "{}"),
+      fiber(7, 1, "Memo", 0, "{}"),
+      fiber(8, 1, "View", 0, "{}"),
+      fiber(9, 5, "RCTView", 142, R"({"testID":"row","style":{"opacity":0,"backgroundColor":"#fff"}})", arr4(0, 100, 200, 40)),
   });
   Json j = query("styles", R"({"visibleOnly":false})", native, r);
   auto sheet = find(*j.get("nodes"), "sheet");
@@ -760,6 +809,8 @@ TEST(styles_animated_components_skip_stale_declared_diffs) {
   CHECK(sheet && sheet->get("diffs")->a.empty());
   CHECK(plain && !plain->get("animated"));
   CHECK(plain && !plain->get("diffs")->a.empty());
+  auto row = find(*j.get("nodes"), "row");
+  CHECK(row && row->get("animated") && row->get("animated")->b);
 }
 
 TEST(styles_declared_vs_rendered) {
@@ -1862,6 +1913,116 @@ TEST(motion_declared_vs_rendered_lag_and_applied) {
   CHECK(hasFinding(tr::analyze(f), "not-applied"));
 }
 
+TEST(motion_unchanged_declared_value_is_judged_even_at_the_end) {
+  // A worklet returns opacity 1 on every frame up to the end of the recording; it never moved, so
+  // "applied" is judged (true), not left as "still moving".
+  tr::Decoded d;
+  d.durationMs = 400;
+  d.refreshHz = 60;
+  d.watched = {"sheet"};
+  for (int i = 0; i < 24; i++) {
+    tr::Event e;
+    e.t = 2 + i * 1000.0 / 60;
+    e.kind = tr::KStyle;
+    e.name = "sheet";
+    tr::Value v;
+    v.type = tr::FNum;
+    v.num = 1;
+    e.fields.emplace_back("opacity", v);
+    d.events.push_back(e);
+  }
+  tr::Event s;
+  s.t = 1;
+  s.kind = tr::KSample;
+  s.name = "sheet";
+  tr::Value v;
+  v.type = tr::FNum;
+  v.num = 1;
+  s.fields.emplace_back("opacity", v);
+  d.events.insert(d.events.begin(), s);
+  Json a = tr::analyze(d);
+  const Json *j = nullptr;
+  for (auto &x : a.get("joins")->a) if (x.get("prop")->s == "opacity") j = &x;
+  CHECK(j && j->get("applied")->t == Json::T::Bool && j->get("applied")->b);
+}
+
+TEST(motion_instant_steps_far_apart_are_separate) {
+  // Reduced motion: a bar's width jumps without animating, seconds apart, logged only on change
+  // (and, the second time, logged again unchanged on every frame for a while).
+  for (int repeated = 0; repeated < 2; repeated++) {
+    tr::Decoded d;
+    d.durationMs = 15000;
+    d.refreshHz = 60;
+    std::vector<std::pair<double, double>> steps = {{100, 0}, {600, 100}, {4200, 96}, {9000, 97.43}, {14600, 96}};
+    for (auto [t, v] : steps) {
+      int copies = repeated ? 30 : 1;
+      for (int k = 0; k < copies; k++) {
+        tr::Event e;
+        e.t = t + k * 1000.0 / 60;
+        e.kind = tr::KStyle;
+        e.name = "fill";
+        tr::Value x;
+        x.type = tr::FNum;
+        x.num = v;
+        e.fields.emplace_back("width", x);
+        d.events.push_back(e);
+      }
+    }
+    Json a = tr::analyze(d);
+    const Json &segs = *sim::series(a, "style:fill.width")->get("segments");
+    if (segs.a.size() != 4) std::fprintf(stderr, "  repeated=%d: %s\n", repeated, segs.dump().c_str());
+    CHECK_EQ(segs.a.size(), size_t(4));
+    for (auto &sg : segs.a) {
+      CHECK(sg.get("durationMs")->n <= 20);
+      CHECK(sg.get("overshoot")->n == 0);
+    }
+  }
+}
+
+TEST(motion_long_frame_drop_near_the_end_stays_one_motion) {
+  // The device stops delivering frames for ~130 ms while an animation runs; when frames come back
+  // the motion has finished, so the catch-up lands on its end value. Still one motion.
+  for (int startDrop : {6, 8, 10}) {
+    sim::Options o;
+    o.kind = tr::KSample;
+    o.name = "anim-native";
+    o.prop = "translateX";
+    for (int k = startDrop; k < startDrop + 8; k++) o.drop.push_back(k);
+    Json a = tr::analyze(sim::run({{100, 300, 0, 120, sim::quadInOut()}}, o));
+    const Json &segs = *sim::series(a, "view:anim-native.translateX")->get("segments");
+    if (segs.a.size() != 1) std::fprintf(stderr, "  drop from %d: %s\n", startDrop, segs.dump().c_str());
+    CHECK_EQ(segs.a.size(), size_t(1));
+  }
+}
+
+TEST(motion_held_frame_then_catch_up_stays_one_motion) {
+  // Recorded on an Android emulator: a spring whose rendered view held one frame at its first value
+  // (the unchanged frame is not stored), then caught up over two frames.
+  std::vector<std::pair<double, double>> pts = {{32.06, 0}, {332.01, 1.015}, {366.3, 42.902}, {380.81, 72.103}, {396.93, 98.397},
+                                                {415.65, 118.628}, {431.1, 131.754}, {451.39, 138.245}, {464.43, 139.466}, {479.83, 137.129},
+                                                {498.67, 132.896}, {512.78, 128.132}, {533.12, 123.791}, {550, 120.5}, {566.7, 118.9},
+                                                {583.3, 118.6}, {600, 119.1}, {616.7, 119.7}, {633.3, 120.1}, {650, 120.2}, {666.7, 120.1}, {683.3, 120}};
+  tr::Decoded d;
+  d.refreshHz = 60;
+  d.durationMs = 1200;
+  for (double t = 0; t <= 1200; t += 1000.0 / 60) d.vsyncMs.push_back(t + 15.3);
+  for (auto [t, v] : pts) {
+    tr::Event e;
+    e.t = t;
+    e.kind = tr::KSample;
+    e.name = "anim-box";
+    tr::Value x;
+    x.type = tr::FNum;
+    x.num = v;
+    e.fields.emplace_back("translateX", x);
+    d.events.push_back(e);
+  }
+  Json a = tr::analyze(d);
+  const Json &segs = *sim::series(a, "view:anim-box.translateX")->get("segments");
+  if (segs.a.size() != 1) std::fprintf(stderr, "  %s\n", segs.dump().c_str());
+  CHECK_EQ(segs.a.size(), size_t(1));
+}
+
 TEST(motion_values_with_units_are_numbers) {
   tr::Decoded d;
   d.durationMs = 1000;
@@ -1950,6 +2111,34 @@ TEST(trace_lifetime_events_reset_the_sampler) {
   CHECK_EQ(unmounted, 1);
   CHECK(sim::series(d, "view:card.shadowRadius") != nullptr);
   tr::reset();
+}
+
+TEST(trace_watch_patterns_are_not_repeated_and_drops_have_times) {
+  tr::reset();
+  traceCmd(R"J({"action":"start","tag":"dup","max":5000,"watch":{"ids":["row*","sheet"],"props":["frame"]}})J");
+  int h = tr::find("dup", 3);
+  tr::watch(h, {"row*", "sheet"}, tr::POpacity);  // a screen re-rendering its trace.watch call
+  tr::watch(h, {"row*"}, tr::POpacity);
+  Json l = traceCmd(R"J({"action":"list"})J");
+  const Json &rec = l.get("recordings")->a.at(0);
+  CHECK_EQ(rec.get("watch")->a.size(), size_t(2));
+  CHECK_EQ(rec.get("maxMs")->n, 5000);
+  unsigned props = 0;
+  UiTreeQueryTraceResolve("row-1", &props);
+  CHECK_EQ(props, unsigned(tr::PFrame | tr::POpacity));
+  tr::reset();
+  // Drop times: frames at 60 Hz with a 50 ms hole after 100 ms.
+  tr::Decoded d;
+  d.refreshHz = 60;
+  d.durationMs = 300;
+  for (double t = 0; t <= 300; t += 1000.0 / 60) if (!(t > 101 && t < 150)) d.vsyncMs.push_back(t);
+  Json a = tr::analyze(d);
+  const Json *drops = a.get("frames")->get("drops");
+  CHECK(drops && drops->a.size() == 1);
+  if (drops && !drops->a.empty()) {
+    CHECK(std::fabs(drops->a[0].get("at")->n - 100) < 0.5);
+    CHECK_EQ(drops->a[0].get("frames")->n, 2);
+  }
 }
 
 TEST(motion_randomized_programs_are_recovered) {

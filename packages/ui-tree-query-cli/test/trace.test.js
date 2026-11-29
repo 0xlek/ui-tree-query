@@ -125,3 +125,21 @@ test('raw events print one line each', () => {
   assert.match(out, /3 more not shown/);
   assert.match(out, /1\.5ms .* style\s+sheet translateY=392\.123/);
 });
+
+test('summary shows drop times, the max-duration stop, not-judged joins and lag p90', () => {
+  const t = require('../src/trace');
+  const out = t.summary({
+    tag: 'x', status: 'stopped', stopReason: 'max-duration', maxMs: 10000, durationMs: 10000, refreshHz: 60,
+    frames: { count: 10, dropped: 2, drops: [{ at: 120.5, gapMs: 50, frames: 2 }] },
+    joins: [
+      { target: 'sheet', prop: 'translateY', applied: null, why: 'still moving when the recording ended', declared: 0.7, rendered: 0.9, lag: [{ lagFrames: 1.1, p90Frames: 1.4 }] },
+      { target: 'sheet', prop: 'opacity', applied: true, declared: 1, rendered: 1 },
+    ],
+  });
+  assert.match(out, /drops at: 120\.5 ms \(\+50 ms, 2 lost\)/);
+  assert.match(out, /10000 ms limit/);
+  assert.match(out, /not judged: still moving/);
+  assert.doesNotMatch(out, /not applied/);
+  assert.match(out, /1\.1 frames \(p90 1\.4\)/);
+  assert.match(t.list({ recordings: [{ tag: 'a', status: 'recording', maxMs: 10000, durationMs: 1, slots: 0, capacity: 1, frames: 0 }] }), /stops after 10 s/);
+});

@@ -85,6 +85,14 @@ function appValue(node, prop) {
  * Compares design reference styles ({id: style block in the same schema}) with the app's `styles`
  * nodes. Rows: {id, prop, ref, app, source, delta, status: ok|off|missing}.
  */
+/** #RRGGBBAA with its alpha multiplied by `opacity` (what a plain view with that opacity shows). */
+function withOpacity(hex, opacity) {
+  const c = parseHex(hex);
+  if (!c || !fin(opacity)) return hex;
+  const a = Math.round(Math.max(0, Math.min(1, c.a * opacity)) * 255).toString(16).padStart(2, '0').toUpperCase();
+  return hex.slice(0, 7).toUpperCase() + a;
+}
+
 function compareStyles(refStyles, nodes, { colorTolerance = 2.3, only } = {}) {
   const byId = new Map();
   for (const n of Array.isArray(nodes) ? nodes : []) if (n && typeof n.testID === 'string' && !byId.has(n.testID)) byId.set(n.testID, n);
@@ -109,17 +117,39 @@ function compareStyles(refStyles, nodes, { colorTolerance = 2.3, only } = {}) {
       }
       let delta;
       let off;
+      let note;
+      // A background drawn at reduced opacity looks like the same color with that alpha: compare what
+      // shows, so #0E1726 at opacity 0.4 matches a design's #0E172666.
+      const opacityOf = (o) => (fin(o) ? o : 1);
+      const refOpacity = opacityOf(ref.opacity);
+      const appOpacity = opacityOf((appValue(node, 'opacity') || {}).value);
+      const plain = !(node.descendantText || flatten(node.native)['text.color'] || flatten(node.native)['svg.fill']);
       if (tol === 'color') {
         delta = deltaE(ref[prop], got.value);
         off = delta === null ? ref[prop] !== got.value : delta > colorTolerance;
+        if (off && prop === 'backgroundColor' && (refOpacity !== 1 || appOpacity !== 1)) {
+          const shown = deltaE(withOpacity(ref[prop], refOpacity), withOpacity(got.value, appOpacity));
+          if (shown !== null && shown <= colorTolerance) {
+            off = false;
+            delta = shown;
+            note = `same after opacity (app ${appOpacity}, design ${refOpacity})`;
+          }
+        }
+      } else if (prop === 'opacity' && plain && fin(got.value) && fin(ref[prop]) && Math.abs(got.value - ref[prop]) > tol &&
+                 parseHex(ref.backgroundColor) && parseHex((appValue(node, 'backgroundColor') || {}).value) &&
+                 deltaE(withOpacity(ref.backgroundColor, ref[prop]), withOpacity(appValue(node, 'backgroundColor').value, got.value)) <= colorTolerance) {
+        // Opacity on a view that only draws its background is the background's alpha.
+        delta = Math.round((got.value - ref[prop]) * 100) / 100;
+        off = false;
+        note = 'folded into the background color, which matches';
       } else {
         delta = fin(ref[prop]) && fin(got.value) ? Math.round((got.value - ref[prop]) * 100) / 100 : null;
         off = delta === null ? ref[prop] !== got.value : Math.abs(delta) > tol;
       }
-      rows.push({ id, prop, ref: ref[prop], app: got.value, source: got.source, delta: delta === null ? null : Math.round(delta * 100) / 100, status: off ? 'off' : 'ok' });
+      rows.push({ id, prop, ref: ref[prop], app: got.value, source: got.source, delta: delta === null ? null : Math.round(delta * 100) / 100, status: off ? 'off' : 'ok', ...(note ? { note } : {}) });
     }
   }
   return rows;
 }
 
-module.exports = { flatten, deltaE, compareStyles, appValue, parseHex, CHECKS };
+module.exports = { flatten, deltaE, compareStyles, appValue, parseHex, withOpacity, CHECKS };

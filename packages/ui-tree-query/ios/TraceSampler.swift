@@ -27,7 +27,7 @@ final class TraceSampler {
   private var version: UInt32 = 0
   private var patternCount = 0
   private var framesSinceResolve = 0
-  fileprivate var dirty = false
+  var dirty = false
   private var values = [Double](repeating: .nan, count: 21)
 
   // Field indices: keep in sync with SampleField in cpp/Trace.hpp.
@@ -44,14 +44,23 @@ final class TraceSampler {
     }
   }
 
-  private static let swizzleOnce: Void = {
-    for (original, replacement) in [(#selector(setter: UIView.accessibilityIdentifier), #selector(UIView.uitq_setAccessibilityIdentifier(_:))),
-                                    (#selector(UIView.didMoveToWindow), #selector(UIView.uitq_didMoveToWindow))] {
-      if let a = class_getInstanceMethod(UIView.self, original), let b = class_getInstanceMethod(UIView.self, replacement) {
-        method_exchangeImplementations(a, b)
-      }
-    }
+  static let swizzleOnce: Void = {
+    swizzle(UIView.self, #selector(setter: UIView.accessibilityIdentifier), #selector(UIView.uitq_setAccessibilityIdentifier(_:)))
+    swizzle(UIView.self, #selector(UIView.didMoveToWindow), #selector(UIView.uitq_didMoveToWindow))
   }()
+
+  /// Replaces `original` on `cls` only. When `cls` inherits the method (setAccessibilityIdentifier:
+  /// comes from NSObject), exchanging the inherited implementation would change it for every
+  /// object, and a UIImage given an identifier would call a method it does not have. So the method
+  /// is first added to `cls` with the replacement, and the replacement given the inherited one.
+  static func swizzle(_ cls: AnyClass, _ original: Selector, _ replacement: Selector) {
+    guard let o = class_getInstanceMethod(cls, original), let r = class_getInstanceMethod(cls, replacement) else { return }
+    if class_addMethod(cls, original, method_getImplementation(r), method_getTypeEncoding(r)) {
+      class_replaceMethod(cls, replacement, method_getImplementation(o), method_getTypeEncoding(o))
+    } else {
+      method_exchangeImplementations(o, r)
+    }
+  }
 
   /// Main thread, from the display link tick, only while a recording runs.
   func tick() {
@@ -62,6 +71,8 @@ final class TraceSampler {
     // Re-resolve when the watch set changed, a few frames after the tree changed (Fabric may set the
     // id before the view is in its window), or as a fallback while some pattern has no view yet.
     if v != version || (dirty && framesSinceResolve >= 3) || (entries.count < patternCount && framesSinceResolve >= 30) {
+      // A new watch set (a recording started): views of earlier recordings did not unmount.
+      if v != version { entries = [] }
       version = v
       dirty = false
       resolve()

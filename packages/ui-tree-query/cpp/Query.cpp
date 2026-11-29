@@ -784,11 +784,19 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
     }
     return true;
   };
+  auto isDisabled = [&](size_t h) {
+    const Json &rn = reactNodes[h];
+    bool d = truthy(at(rn, "props", "disabled")) || truthy(at(rn, "props", "aria-disabled"));
+    if (auto st = at(rn, "props", "accessibilityState"); st && st->isObj()) d = d || truthy(st->get("disabled"));
+    return d;
+  };
   auto touchAt = [&](double x, double y) -> Json {
     Json t = Json::object();
     for (size_t v : layers::touchStackAt(lm, x, y)) {
       if (!hittable(v)) continue;
       t.set("hit", describeView(v));
+      // Taken through hitSlop: the view is not under the point, but its touch area reaches it.
+      if (lm.nodes[v].vis && !lm.nodes[v].vis->contains(x, y)) t.set("viaHitSlop", Json::boolean(true));
       // The responder React Native's negotiation would pick, from the handlers each element has:
       // capture from the root down (onStartShouldSetResponderCapture), then bubble from the hit
       // element up (onStartShouldSetResponder). Elements with other touch handlers along the way are
@@ -810,6 +818,7 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
         if (auto tg = reactNodes[h].get("tag")) r.set("tag", *tg);
         if (auto o = reactNodes[h].get("owners"); o && o->isArr() && !o->a.empty()) r.set("owner", o->a.back());
         if (auto hs = fibers[h].get("handlers")) r.set("handlers", *hs);
+        if (isDisabled(h)) r.set("disabled", Json::boolean(true));
         return r;
       };
       // Capture handlers answer at run time (a ScrollView captures only while it is scrolling), so
@@ -901,26 +910,77 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
       // pointerEvents on it or an ancestor that keeps touches off it: not a touch target at all.
       if (!hittable(it->second)) continue;
       Json e = Json::object();
-      bool disabled = truthy(at(rn, "props", "disabled")) || truthy(at(rn, "props", "aria-disabled"));
-      if (auto st = at(rn, "props", "accessibilityState"); st && st->isObj()) disabled = disabled || truthy(st->get("disabled"));
-      if (disabled) e.set("disabled", Json::boolean(true));
+      if (isDisabled(i)) e.set("disabled", Json::boolean(true));
       for (const char *k : {"testID", "type", "tag", "text", "pressState"}) {
         if (auto x = rn.get(k)) e.set(k, *x);
       }
       if (auto o = rn.get("owners"); o && o->isArr() && !o->a.empty()) e.set("owner", o->a.back());
       e.set("handlers", *handlers);
-      // What assistive technology sees: role and label (the visible text is the fallback label).
+      // What assistive technology sees: role and label. An accessible element without a label is
+      // announced by the text inside it (React Native joins its descendants' text), and text fields,
+      // switches and sliders have a role of their own.
       auto role = str(at(rn, "props", "accessibilityRole"));
       if (!role) role = str(at(rn, "props", "role"));
       if (role) e.set("role", Json::string(*role));
+      else if (auto ty = str(rn.get("type")); ty && (ty->find("TextInput") != std::string::npos || ty->find("Switch") != std::string::npos ||
+                                                     ty->find("Slider") != std::string::npos)) {
+        e.set("role", Json::string("implicit"));
+      }
+      {
+        std::string content;
+        std::function<void(size_t)> collect = [&](size_t h) {
+          if (content.size() >= 120) return;
+          if (auto it = texts.find((long)h); it != texts.end() && !it->second.empty()) {
+            if (!content.empty()) content += ", ";
+            content += it->second;
+          } else if (auto l = str(at(reactNodes[h], "props", "accessibilityLabel")); l && !l->empty() && h != i) {
+            if (!content.empty()) content += ", ";
+            content += *l;
+            return;
+          }
+          if (auto hc = hostChildren.find((long)h); hc != hostChildren.end()) {
+            for (size_t c : hc->second) collect(c);
+          }
+        };
+        collect(i);
+        if (!content.empty()) e.set("contentText", Json::string(content.substr(0, 120)));
+      }
       auto label = str(at(rn, "props", "accessibilityLabel"));
       if (!label) label = str(at(rn, "props", "aria-label"));
       if (label) e.set("label", Json::string(*label));
+      // The point to press: the middle of the visible part, unless the touch there goes to something
+      // else (a nested button, a header drawn over it); then the point nearest the middle, on a 7x7
+      // grid over the visible part, where the element itself takes the touch.
+      auto receiverTag = [](const Json &t) -> std::optional<long long> {
+        auto r = t.get("receiver");
+        return r ? asInt(r->get("tag")) : std::nullopt;
+      };
+      Json touch = touchAt(cx, cy);
+      auto ownTag = asInt(rn.get("tag"));
+      if (ownTag && receiverTag(touch) != ownTag) {
+        std::vector<std::pair<double, std::pair<double, double>>> grid;
+        for (int gy = 0; gy < 7; gy++) {
+          for (int gx = 0; gx < 7; gx++) {
+            double px = v.x + (gx + 0.5) / 7 * v.w, py = v.y + (gy + 0.5) / 7 * v.h;
+            grid.push_back({std::hypot(px - cx, py - cy), {px, py}});
+          }
+        }
+        std::sort(grid.begin(), grid.end(), [](auto &a, auto &b) { return a.first < b.first; });
+        for (auto &[d, pt] : grid) {
+          Json t2 = touchAt(pt.first, pt.second);
+          if (receiverTag(t2) == ownTag) {
+            e.set("atReason", Json::string("the middle goes to another element; pressed where this one takes the touch"));
+            cx = pt.first;
+            cy = pt.second;
+            touch = std::move(t2);
+            break;
+          }
+        }
+      }
       Json c = Json::object();
       c.set("x", Json::number(std::round(cx * 10) / 10));
       c.set("y", Json::number(std::round(cy * 10) / 10));
       e.set("at", std::move(c));
-      Json touch = touchAt(cx, cy);
       // The touch lands on something that is not part of this element and not an ancestor of it:
       // the element is under another one (a sheet, a scrim, a header), not in a responder conflict.
       if (auto hit = touch.get("hit")) {
@@ -1110,10 +1170,12 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
       styles.set("react", react);
       styles.set("native", native);
       // Reanimated / Animated drive the native view directly; React's props keep the initial style, so
-      // a declared value that differs from the rendered one is stale, not a mismatch.
+      // a declared value that differs from the rendered one is stale, not a mismatch. `owners` is the
+      // chain of components between the nearest host above and this host: the ones that render it
+      // (Animated.View, or createAnimatedComponent(Pressable) -> Pressable -> View).
       bool animated = false;
       if (auto o = rn.get("owners"); o && o->isArr()) {
-        for (size_t k = o->a.size() > 2 ? o->a.size() - 2 : 0; k < o->a.size(); k++) {
+        for (size_t k = 0; k < o->a.size(); k++) {
           animated = animated || (o->a[k].isStr() && (o->a[k].s.rfind("AnimatedComponent(", 0) == 0 || o->a[k].s.rfind("Animated(", 0) == 0));
         }
       }

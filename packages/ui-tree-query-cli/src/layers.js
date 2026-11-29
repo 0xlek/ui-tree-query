@@ -38,7 +38,13 @@ function layers(res, c) {
 function touchLines(t, c) {
   const out = [];
   if (!t || !t.hit) return [c.yellow('A touch here reaches nothing that takes touches.')];
-  out.push(`Touch: lands on ${c.cyan(who(t.hit))}${t.receiver ? `, handled by ${c.bold(who(t.receiver))} (${t.receiver.decidedIn})` : c.yellow(', which has no touch handlers: a tap does nothing')}`);
+  const via = t.viaHitSlop ? ' (within its hitSlop: the view itself is not under the point)' : '';
+  const handled = t.receiver
+    ? t.receiver.disabled
+      ? `, whose handler ${c.bold(who(t.receiver))} is disabled: it refuses the touch`
+      : `, handled by ${c.bold(who(t.receiver))} (${t.receiver.decidedIn})`
+    : c.yellow(', which has no touch handlers: a tap does nothing');
+  out.push(`Touch: lands on ${c.cyan(who(t.hit))}${via}${handled}`);
   if (t.mayCapture && t.mayCapture.length) out.push(c.yellow(`  may be captured first by ${t.mayCapture.map(who).join(', ')} (onStartShouldSetResponderCapture); press it to see`));
   if (t.competitors && t.competitors.length) out.push(c.dim(`  also listening on the way: ${t.competitors.map(who).join(', ')}`));
   return out;
@@ -93,6 +99,11 @@ function styleChanges(before, after) {
  * the element the press was aimed at (`targetTag`, with its ancestors and descendants by tag path).
  */
 function verdict({ target, prediction, held, related, pressing = [], drag = false, disabled = false }) {
+  // A press at coordinates only (no test id) has no target to judge: just report who reacted.
+  if (!related.self.size) {
+    const responders = pressing.filter((p) => typeof p.pressState === 'string' && p.pressState.startsWith('RESPONDER_ACTIVE'));
+    return { reacted: held.map((ch) => ch.id), own: [], ancestors: [], responders: responders.map((r) => r.testID || r.type), conflict: null, note: null };
+  }
   const reacted = held.map((ch) => ch.id);
   const own = held.filter((ch) => related.self.has(ch.tag) || related.inside.has(ch.tag));
   const ancestors = held.filter((ch) => related.ancestors.has(ch.tag));

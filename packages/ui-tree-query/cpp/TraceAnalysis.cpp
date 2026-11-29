@@ -219,6 +219,13 @@ std::vector<Seg> segments(const std::vector<Pt> &p, double interval, const std::
         // then an ease-out, is two motions).
         hitch = std::fabs(beforeSigned) >= 0.6 * medSoFar && expected * actual > 0 && std::fabs(actual - expected) <= 0.5 * std::fabs(expected);
       }
+      // The device delivered no frames for most of the gap: the value could not update, so this is
+      // a drop inside one motion, not a rest between two.
+      if (gap > settle && !hitch && changed && vsyncs && !vsyncs->empty()) {
+        auto x = std::upper_bound(vsyncs->begin(), vsyncs->end(), p[lastChange].t + 0.25 * interval);
+        auto y = std::lower_bound(vsyncs->begin(), vsyncs->end(), p[i].t - 0.25 * interval);
+        hitch = double(y - x) < 0.5 * (gap / interval - 1);
+      }
       if ((gap > settle && !hitch) || mountBetween(p[lastChange].t, p[i].t)) {
         stretches.push_back({(size_t)open, lastChange});
         open = -1;
@@ -277,8 +284,20 @@ std::vector<Seg> segments(const std::vector<Pt> &p, double interval, const std::
       double nextNext = k + 2 <= b ? std::fabs(p[k + 2].v - p[k + 1].v) : 0;
       double predicted = k + 2 <= b ? std::max(nextStep, nextStep + (nextStep - nextNext)) : 2 * nextStep;
       bool reversalAfter = nextSigned != 0 && signedStep * nextSigned < 0;
+      // Frames the device did not deliver: the step covers all of them, so it is held against the
+      // trend per frame (a long drop ends in a large catch-up step that is still on the trend).
+      bool framesMissing = false;
+      if (frames >= 2 && vsyncs && !vsyncs->empty()) {
+        auto x = std::upper_bound(vsyncs->begin(), vsyncs->end(), p[k - 1].t + 0.25 * interval);
+        auto y = std::lower_bound(vsyncs->begin(), vsyncs->end(), p[k].t - 0.25 * interval);
+        framesMissing = double(y - x) < 0.5 * (frames - 1);
+      }
+      // So is a step after a held frame (the value did not change for a frame, so it was not stored):
+      // a view that rendered one frame late catches up over two.
+      bool heldThenCaughtUp = frames == 2 && !reversal && prevSigned != 0 && nextSigned != 0;
+      double trendStep = framesMissing || heldThenCaughtUp ? step / frames : step;
       bool jump = k - 1 > cur && step / frames > 2 * local &&
-                  ((step > 5 * local && step > 1.25 * std::max(predicted, eps)) ||        // off its own trend
+                  ((trendStep > 5 * local && trendStep > 1.25 * std::max(predicted, eps)) ||  // off its own trend
                    (reversal && step > 1.2 * neighbor && step > 0.5 * med) ||             // a big step at a turn
                    (reversalAfter && step > 2 * local && nextStep > 2 * local));         // a spike: set, then animated back
       bool pause = false;
@@ -331,7 +350,9 @@ std::vector<Seg> segments(const std::vector<Pt> &p, double interval, const std::
       double amp = std::fabs(p[prev.second].v - p[prev.first].v);
       double tailAmp = std::fabs(p[pr.second].v - p[pr.first].v);
       bool near = std::fabs(p[pr.first].v - p[prev.second].v) <= 0.08 * amp && std::fabs(p[pr.second].v - p[prev.second].v) <= 0.08 * amp;
-      if (p[pr.first].t - p[prev.second].t <= 250 && tailAmp <= 0.08 * amp && near && !mountBetween(p[prev.second].t, p[pr.first].t)) {
+      // The tail's first point is usually the previous motion's last one: time it by its first change.
+      size_t firstChange = std::min(pr.first + 1, pr.second);
+      if (p[firstChange].t - p[prev.second].t <= 250 && tailAmp <= 0.08 * amp && near && !mountBetween(p[prev.second].t, p[pr.first].t)) {
         prev.second = pr.second;
         continue;
       }
@@ -770,9 +791,14 @@ Json analyze(const Decoded &d) {
     // Applied: judged only once the declared value has settled and while the view is still there
     // (a recording that stops mid-motion, or a view that unmounts, says nothing about it).
     double settle = std::max(100.0, 6 * interval);
-    double lastDeclared = ssegs.empty() ? s.pts.back().t : ssegs.back().t1;
+    // When the declared value last changed (a worklet may log the same value every frame).
+    double lastDeclared = s.pts.front().t;
+    for (size_t k = s.pts.size(); k-- > 1;) {
+      if (std::fabs(s.pts[k].v - s.pts[k - 1].v) > 1e-9) { lastDeclared = s.pts[k].t; break; }
+    }
+    if (!ssegs.empty()) lastDeclared = std::max(lastDeclared, ssegs.back().t1);
     bool unmounted = false;
-    double lastStart = ssegs.empty() ? s.pts.back().t : ssegs.back().t0;
+    double lastStart = ssegs.empty() ? lastDeclared : ssegs.back().t0;
     for (double t : unmounts[s.target]) unmounted = unmounted || t >= lastStart - settle;
     if (d.durationMs - lastDeclared < settle) {
       j.set("applied", Json());
@@ -818,6 +844,7 @@ Json analyze(const Decoded &d) {
       l.set("lagMs", Json::number(r2(med)));
       l.set("lagFrames", Json::number(r2(med / interval)));
       l.set("p90Ms", Json::number(r2(p90)));
+      l.set("p90Frames", Json::number(r2(p90 / interval)));
       l.set("matched", Json::number(double(found.size())));
       l.set("declaredSteps", Json::number(double(declaredSteps)));
       lags.push(std::move(l));
@@ -942,11 +969,23 @@ Json analyze(const Decoded &d) {
   Json frames = Json::object();
   int dropped = 0;
   double longest = 0;
+  Json drops = Json::array();  // when: the frame before each gap, its length and the frames it lost
   for (size_t i = 1; i < d.vsyncMs.size(); i++) {
     double gap = d.vsyncMs[i] - d.vsyncMs[i - 1];
     longest = std::max(longest, gap);
-    if (gap > 1.5 * interval) dropped += int(std::lround(gap / interval)) - 1;
+    if (gap > 1.5 * interval) {
+      int lostFrames = int(std::lround(gap / interval)) - 1;
+      dropped += lostFrames;
+      if (drops.a.size() < 200) {
+        Json g = Json::object();
+        g.set("at", Json::number(r2(d.vsyncMs[i - 1])));
+        g.set("gapMs", Json::number(r2(gap)));
+        g.set("frames", Json::number(lostFrames));
+        drops.push(std::move(g));
+      }
+    }
   }
+  if (!drops.a.empty()) frames.set("drops", std::move(drops));
   frames.set("count", Json::number(double(d.vsyncMs.size())));
   frames.set("dropped", Json::number(dropped));
   frames.set("longestGapMs", Json::number(r2(longest)));

@@ -245,7 +245,12 @@ int startLocked(const std::string &tag, const Json &opts) {
   if (const Json *wt = opts.get("watch"); wt && wt->isObj()) {
     uint32_t props = parseProps(wt->get("props"));
     if (const Json *ids = wt->get("ids"); ids && ids->isArr()) {
-      for (auto &id : ids->a) if (id.isStr() && !id.s.empty()) r.watches.emplace_back(id.s, props);
+      for (auto &id : ids->a) {
+        if (!id.isStr() || id.s.empty()) continue;
+        bool dup = false;
+        for (auto &[p, pr] : r.watches) if (p == id.s) { pr |= props; dup = true; }
+        if (!dup) r.watches.emplace_back(id.s, props);
+      }
     }
   }
   r.gen.fetch_add(1);
@@ -376,6 +381,7 @@ Json summaryJson(Rec &r) {
   j.set("slots", Json::number(double(r.keepLast ? std::min<uint64_t>(W, r.cap) : std::min<uint64_t>(W, r.cap))));
   j.set("capacity", Json::number(r.cap));
   j.set("keep", Json::string(r.keepLast ? "last" : "first"));
+  j.set("maxMs", Json::number(double(r.maxNs) / 1e6));
   uint64_t lost = r.lost.load() + (r.keepLast && W > r.cap ? W - r.cap : 0);
   j.set("lost", Json::number(double(lost)));
   j.set("frames", Json::number(std::min(r.vsyncN.load(), kVsyncCap)));
@@ -526,7 +532,14 @@ void watch(int handle, const std::vector<std::string> &ids, uint32_t props) {
   std::lock_guard<std::mutex> lock(gMu);
   Rec &r = gRecs[handle & 31];
   if (r.state.load() != 1) return;
-  for (auto &id : ids) r.watches.emplace_back(id, props ? props : (PFrame | POpacity | PTransform));
+  uint32_t want = props ? props : (PFrame | POpacity | PTransform);
+  for (auto &id : ids) {
+    bool merged = false;  // the same pattern again (a screen re-rendering its trace.watch call) widens it
+    for (auto &[p, pr] : r.watches) {
+      if (p == id) { pr |= want; merged = true; }
+    }
+    if (!merged) r.watches.emplace_back(id, want);
+  }
   gWatchVersion.fetch_add(1, std::memory_order_release);
   wake();
 }

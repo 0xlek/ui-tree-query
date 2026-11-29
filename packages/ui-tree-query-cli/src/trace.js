@@ -111,7 +111,7 @@ function evaluate(dump, e) {
       const prop = rest.join('.');
       const j = (dump.joins || []).find((x) => x.target === target && x.prop === prop);
       if (!j) return out(false, `no declared-vs-rendered pair for ${e.target} (record the style with trace.style and watch "${target}")`);
-      if (e.kind === 'applied') return out(j.applied === true, `declared ${j.declared}, rendered ${j.rendered}`);
+      if (e.kind === 'applied') return out(j.applied === true, j.applied == null ? `not judged: ${j.why || 'unknown'}` : `declared ${j.declared}, rendered ${j.rendered}`);
       const lags = (j.lag || []).map((l) => (e.unit === 'frames' ? l.lagFrames : l.lagMs)).filter(fin);
       if (!lags.length) return out(false, 'no overlapping animations to compare');
       const worst = Math.max(...lags);
@@ -138,6 +138,11 @@ function summary(dump, paint, { all = false } = {}) {
   lines.push(`${c.bold(`trace "${dump.tag}"`)} · ${dump.status}${dump.stopReason ? ` (${dump.stopReason})` : ''} · ${dump.durationMs} ms · ` +
     `${f.count ?? 0} frames at ${dump.refreshHz ?? '?'} Hz · ${f.dropped ? c.red(`${f.dropped} dropped`) : '0 dropped'} · ` +
     `${dump.entries ?? 0} entries${dump.lost ? c.yellow(` · ${dump.lost} lost`) : ''}`);
+  if (Array.isArray(f.drops) && f.drops.length) {
+    const shown = f.drops.slice(0, 12).map((g) => `${g.at} ms (+${g.gapMs} ms, ${g.frames} lost)`);
+    lines.push(c.dim(`drops at: ${shown.join(', ')}${f.drops.length > 12 ? `, … ${f.drops.length - 12} more` : ''}`));
+  }
+  if (dump.stopReason === 'max-duration' && fin(dump.maxMs)) lines.push(c.yellow(`stopped at its ${dump.maxMs} ms limit (start with --max to record longer)`));
   if (dump.sampler) lines.push(c.dim(`native sampler: ${dump.sampler.avgUs} µs per frame on average, ${dump.sampler.maxUs} µs at most, over ${dump.sampler.ticks} frames`));
 
   const findings = dump.findings || [];
@@ -173,8 +178,9 @@ function summary(dump, paint, { all = false } = {}) {
   if ((dump.joins || []).length) {
     lines.push('', c.bold('Declared vs rendered'));
     for (const j of dump.joins) {
-      const lag = (j.lag || []).map((l) => `${l.lagFrames} frames`).join(', ');
-      lines.push(`  ${c.cyan(`${j.target}.${j.prop}`)}  ${j.applied ? c.green('applied') : c.red(`not applied: declared ${j.declared}, rendered ${j.rendered}`)}${lag ? `  lag ${lag}` : ''}`);
+      const lag = (j.lag || []).map((l) => `${l.lagFrames} frames${fin(l.p90Frames) ? ` (p90 ${l.p90Frames})` : ''}`).join(', ');
+      const state = j.applied === true ? c.green('applied') : j.applied == null ? c.dim(`not judged: ${j.why || 'unknown'}`) : c.red(`not applied: declared ${j.declared}, rendered ${j.rendered}`);
+      lines.push(`  ${c.cyan(`${j.target}.${j.prop}`)}  ${state}${lag ? `  lag ${lag}` : ''}`);
     }
   }
 
@@ -212,7 +218,7 @@ function list(result, paint) {
   const c = paint || new Proxy({}, { get: () => (s) => s });
   const recs = (result && result.recordings) || [];
   if (!recs.length) return 'No trace recordings. Start one with `uitq trace start <tag>` or trace.start() in the app.';
-  return recs.map((r) => `${c.bold(r.tag)}  ${r.status === 'recording' ? c.green('recording') : `stopped (${r.stopReason})`}  ${r.durationMs} ms · ` +
+  return recs.map((r) => `${c.bold(r.tag)}  ${r.status === 'recording' ? c.green(`recording${fin(r.maxMs) ? `, stops after ${r.maxMs / 1000} s` : ''}`) : `stopped (${r.stopReason})`}  ${r.durationMs} ms · ` +
     `${r.slots}/${r.capacity} slots · ${r.frames} frames${r.lost ? c.yellow(` · ${r.lost} lost`) : ''}${r.watch ? ` · watch ${r.watch.join(', ')}` : ''}`).join('\n');
 }
 
