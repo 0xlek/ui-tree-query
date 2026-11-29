@@ -44,6 +44,12 @@ void visit(const Json &n, long parent, double parentAlpha, Model &m, int &counte
   p.contents = (n.get("contents") && n.get("contents")->t == Json::T::Bool && n.get("contents")->b) || n.get("textMetrics") ||
                get(style, "svg") || get(style, "effect");
   if (auto t = n.get("touch"); t && t->t == Json::T::Bool) p.touch = t->b;
+  if (auto t = n.get("passThrough"); t && t->t == Json::T::Bool) p.passThrough = t->b;
+  if (auto t = n.get("nativeHit"); t && t->t == Json::T::Bool) p.nativeHit = t->b;
+  if (auto o = n.get("contentOpacity"); o && o->isStr()) {
+    p.opaqueContent = o->s == "opaque";
+    p.unknownContent = o->s == "unknown";
+  }
   p.z = numOr(n.get("z"), 0);
   if (auto c = n.get("cls"); c && c->isStr()) p.cls = c->s;
   if (auto tag = n.get("tag"); tag && tag->isNum() && tag->n >= 0 && tag->n < 9e15) p.tag = (long long)tag->n;
@@ -61,11 +67,81 @@ void visit(const Json &n, long parent, double parentAlpha, Model &m, int &counte
 
 } // namespace
 
+namespace {
+
+constexpr double kCell = 64;
+constexpr long long kMaxCells = 256;
+
+long long cellKey(long long cx, long long cy) { return (cx << 32) ^ (cy & 0xFFFFFFFFLL); }
+
+bool cellRange(const Box &b, long long &x0, long long &y0, long long &x1, long long &y1) {
+  if (!std::isfinite(b.x) || !std::isfinite(b.y) || !std::isfinite(b.w) || !std::isfinite(b.h)) return false;
+  double lo = -1e9, hi = 1e9;
+  x0 = (long long)std::floor(std::clamp(b.x, lo, hi) / kCell);
+  y0 = (long long)std::floor(std::clamp(b.y, lo, hi) / kCell);
+  x1 = (long long)std::floor(std::clamp(b.x + b.w, lo, hi) / kCell);
+  y1 = (long long)std::floor(std::clamp(b.y + b.h, lo, hi) / kCell);
+  return true;
+}
+
+} // namespace
+
+std::vector<size_t> Model::paintersNear(const Box &b) const {
+  std::vector<size_t> out(large);
+  long long x0, y0, x1, y1;
+  if (!cellRange(b, x0, y0, x1, y1)) return out;
+  if ((x1 - x0 + 1) * (y1 - y0 + 1) > kMaxCells * 4) {
+    // A huge query box: scan everything that paints.
+    out.clear();
+    for (size_t j = 0; j < nodes.size(); j++) if (nodes[j].paints()) out.push_back(j);
+    return out;
+  }
+  for (long long cy = y0; cy <= y1; cy++) {
+    for (long long cx = x0; cx <= x1; cx++) {
+      auto it = cells.find(cellKey(cx, cy));
+      if (it != cells.end()) out.insert(out.end(), it->second.begin(), it->second.end());
+    }
+  }
+  std::sort(out.begin(), out.end());
+  out.erase(std::unique(out.begin(), out.end()), out.end());
+  return out;
+}
+
+std::vector<size_t> Model::viewsNear(double x, double y) const {
+  std::vector<size_t> out(allLarge);
+  if (!std::isfinite(x) || !std::isfinite(y)) return out;
+  long long cx = (long long)std::floor(std::clamp(x, -1e9, 1e9) / kCell), cy = (long long)std::floor(std::clamp(y, -1e9, 1e9) / kCell);
+  auto it = allCells.find(cellKey(cx, cy));
+  if (it != allCells.end()) out.insert(out.end(), it->second.begin(), it->second.end());
+  return out;
+}
+
 Model build(const Json &native) {
   Model m;
   int counter = 0;
   if (auto windows = native.get("windows"); windows && windows->isArr()) {
     for (auto &w : windows->a) visit(w, -1, 1, m, counter);
+  }
+  for (size_t j = 0; j < m.nodes.size(); j++) {
+    const Painted &p = m.nodes[j];
+    if (!p.vis) continue;
+    long long ax0, ay0, ax1, ay1;
+    if (!cellRange(*p.vis, ax0, ay0, ax1, ay1) || (ax1 - ax0 + 1) * (ay1 - ay0 + 1) > kMaxCells) {
+      m.allLarge.push_back(j);
+    } else {
+      for (long long cy = ay0; cy <= ay1; cy++) {
+        for (long long cx = ax0; cx <= ax1; cx++) m.allCells[cellKey(cx, cy)].push_back(j);
+      }
+    }
+    if (!p.paints()) continue;
+    long long x0, y0, x1, y1;
+    if (!cellRange(*p.vis, x0, y0, x1, y1) || (x1 - x0 + 1) * (y1 - y0 + 1) > kMaxCells) {
+      m.large.push_back(j);
+      continue;
+    }
+    for (long long cy = y0; cy <= y1; cy++) {
+      for (long long cx = x0; cx <= x1; cx++) m.cells[cellKey(cx, cy)].push_back(j);
+    }
   }
   if (auto s = native.get("screen"); s && s->isObj()) {
     Box b{0, 0, numOr(s->get("w"), 0), numOr(s->get("h"), 0)};
@@ -80,7 +156,7 @@ Coverage coverage(const Model &m, size_t i, int grid, const std::function<bool(s
   if (!t.vis || grid < 1) return out;
   // Candidates: drawn later, drawing something, overlapping, and not part of the element itself.
   std::vector<size_t> cand;
-  for (size_t j = 0; j < m.nodes.size(); j++) {
+  for (size_t j : m.paintersNear(*t.vis)) {
     const Painted &c = m.nodes[j];
     if (j == i || c.order <= t.order || !c.paints() || !c.vis->intersects(*t.vis) || m.inside(i, j) || m.inside(j, i)) continue;
     if (partOf && partOf(j)) continue;
@@ -88,24 +164,27 @@ Coverage coverage(const Model &m, size_t i, int grid, const std::function<bool(s
   }
   if (cand.empty()) return out;
   std::unordered_map<size_t, int> top;
-  int opaque = 0, translucent = 0, total = grid * grid;
+  int opaque = 0, unknown = 0, translucent = 0, total = grid * grid;
   for (int gy = 0; gy < grid; gy++) {
     for (int gx = 0; gx < grid; gx++) {
       double px = t.vis->x + (gx + 0.5) / grid * t.vis->w, py = t.vis->y + (gy + 0.5) / grid * t.vis->h;
-      bool any = false, hidden = false;
+      bool any = false, hidden = false, maybe = false;
       for (size_t j : cand) {
         const Painted &c = m.nodes[j];
         if (!c.vis->contains(px, py)) continue;
         any = true;
         if (c.opaque()) hidden = true;
+        else if (c.unknown()) maybe = true;
         top[j]++;  // every view drawn over this point, so the one that actually hides it is named too
       }
       if (!any) continue;
       if (hidden) opaque++;
+      else if (maybe) unknown++;
       else translucent++;
     }
   }
   out.opaque = double(opaque) / total;
+  out.unknown = double(unknown) / total;
   out.translucent = double(translucent) / total;
   for (auto &[j, n] : top) out.by.push_back({j, double(n) / total, m.nodes[j].opaque()});
   // Opaque views first (they are what hides the element), then by share, then topmost first.
@@ -118,7 +197,7 @@ Coverage coverage(const Model &m, size_t i, int grid, const std::function<bool(s
 
 std::vector<size_t> stackAt(const Model &m, double x, double y) {
   std::vector<size_t> out;
-  for (size_t j = 0; j < m.nodes.size(); j++) {
+  for (size_t j : m.viewsNear(x, y)) {
     if (m.nodes[j].vis && m.nodes[j].vis->contains(x, y)) out.push_back(j);
   }
   std::sort(out.begin(), out.end(), [&](size_t a, size_t b) { return m.nodes[a].order > m.nodes[b].order; });
@@ -127,7 +206,12 @@ std::vector<size_t> stackAt(const Model &m, double x, double y) {
 
 std::vector<size_t> touchStackAt(const Model &m, double x, double y) {
   std::vector<size_t> out;
-  for (size_t j = 0; j < m.nodes.size(); j++) {
+  std::vector<size_t> near = m.viewsNear(x, y);
+  // Views with a hit rect (hitSlop) reach beyond their cells: few, so checked separately.
+  for (size_t j = 0; j < m.nodes.size(); j++) if (m.nodes[j].hit) near.push_back(j);
+  std::sort(near.begin(), near.end());
+  near.erase(std::unique(near.begin(), near.end()), near.end());
+  for (size_t j : near) {
     const auto &n = m.nodes[j];
     if (!n.vis) continue;
     if (n.hit ? n.hit->contains(x, y) : n.vis->contains(x, y)) out.push_back(j);

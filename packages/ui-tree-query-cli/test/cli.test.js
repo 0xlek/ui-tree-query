@@ -165,3 +165,71 @@ test('fuzz: arbitrary arguments exit cleanly', async () => {
     { numRuns: FUZZ ? 300 : 25 },
   );
 });
+
+test('a failed or partial React walk is never reported as a pass (exit 2)', async (t) => {
+  const port = await freePort();
+  const server = await serve(port, tmpDir());
+  t.after(() => server.child.kill());
+  let answer = { error: 'JS thread did not respond in 3s', nodes: [] };
+  const app = await fakeApp(port, hello(), (m) => ({ type: 'response', id: m.id, ok: true, result: answer }));
+  t.after(() => app.close());
+  await new Promise((r) => setTimeout(r, 100));
+  const positive = /every node fits|Nothing is drawn over|no conflicts|No differences/;
+  for (const reply of [{ error: 'JS thread did not respond in 3s', nodes: [] }, { reactError: 'truncated', nodes: [] }, { reactError: 'no-fiber-roots', nodes: [] }]) {
+    answer = reply;
+    for (const args of [['fits'], ['squeezed'], ['covered'], ['touches'], ['styles', '--diffs'], ['measure']]) {
+      const r = await uitq([...args, '--port', String(port)]);
+      assert.equal(r.code, 2, `${args.join(' ')} with ${JSON.stringify(reply)}: exit ${r.code}\n${r.stdout}${r.stderr}`);
+      assert.doesNotMatch(r.stdout, positive, `${args.join(' ')} printed a pass`);
+      assert.match(r.stderr, /could not give a complete answer/);
+    }
+    const j = await uitq(['fits', '--json', '--port', String(port)]);
+    assert.equal(j.code, 2);
+    assert.ok(JSON.parse(j.stdout).incomplete, j.stdout);
+  }
+});
+
+test('tap refuses an element a user cannot reach, and reports finger warnings in JSON', async (t) => {
+  const port = await freePort();
+  const server = await serve(port, tmpDir());
+  t.after(() => server.child.kill());
+  let status = 'offscreen';
+  const app = await fakeApp(port, hello(), (m) => {
+    const ok = (result) => ({ type: 'response', id: m.id, ok: true, result });
+    if (m.cmd === 'measure') return ok({ joined: [{ testID: 'buy', tag: 7, status, native: status === 'visible' ? { screenVisibleRect: { x: 0, y: 0, w: 100, h: 40 } } : {} }] });
+    if (m.cmd === 'layers') return ok({ touch: { hit: { tag: 9, testID: 'toast', relation: 'unrelated' }, receiver: { tag: 9, testID: 'toast', decidedIn: 'bubble', relation: 'unrelated' } } });
+    if (m.cmd === 'touchmap') return ok({ nodes: [{ tag: 7, testID: 'buy' }] });
+    if (m.cmd === 'tap') return ok({ ok: true, action: 'tap', testID: 'buy' });
+    return ok({});
+  });
+  t.after(() => app.close());
+  await new Promise((r) => setTimeout(r, 100));
+  const refused = await uitq(['tap', 'buy', '--settle', '0', '--port', String(port)]);
+  assert.equal(refused.code, 1, refused.stdout);
+  assert.match(refused.stderr, /buy is offscreen .*cannot tap it now/);
+  const forced = await uitq(['tap', 'buy', '--force', '--settle', '0', '--json', '--port', String(port)]);
+  assert.equal(forced.code, 0, forced.stderr);
+  assert.match(JSON.parse(forced.stdout).warning, /called anyway/);
+  status = 'visible';
+  const warned = await uitq(['tap', 'buy', '--settle', '0', '--json', '--port', String(port)]);
+  assert.equal(warned.code, 0, warned.stderr);
+  assert.match(JSON.parse(warned.stdout).warning, /would reach toast/);
+});
+
+test('covered does not pass an element it could not judge (off screen)', async (t) => {
+  const port = await freePort();
+  const server = await serve(port, tmpDir());
+  t.after(() => server.child.kill());
+  const app = await fakeApp(port, hello(), (m) => {
+    const ok = (result) => ({ type: 'response', id: m.id, ok: true, result });
+    if (m.cmd === 'covered') return ok({ nodes: [], overlays: [], zConflicts: [] });
+    if (m.cmd === 'measure') return ok({ joined: [{ testID: 'price', tag: 3, status: 'offscreen' }] });
+    return ok({});
+  });
+  t.after(() => app.close());
+  await new Promise((r) => setTimeout(r, 100));
+  const r = await uitq(['covered', '--testID', 'price', '--port', String(port)]);
+  assert.equal(r.code, 2, r.stdout + r.stderr);
+  assert.match(r.stdout, /price is offscreen: not on screen, so nothing was judged/);
+  assert.doesNotMatch(r.stdout, /Nothing is drawn over/);
+});

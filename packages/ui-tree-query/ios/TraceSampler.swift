@@ -142,7 +142,16 @@ final class TraceSampler {
     let layer = view.layer.presentation() ?? view.layer
     for i in 0..<values.count { values[i] = .nan }
     if e.props & P.frame.rawValue != 0 {
-      let f = view.superview?.convert(layer.frame, to: nil) ?? layer.frame
+      // Through the presentation tree up to the window: while an ancestor is animated by Core
+      // Animation (a navigation push, a modal slide, the keyboard), the view is drawn where its
+      // ancestors' presentation layers put it, not where their final (model) geometry says.
+      let f: CGRect
+      if let window = view.window {
+        let top = window.layer.presentation() ?? window.layer
+        f = layer.convert(layer.bounds, to: top)
+      } else {
+        f = view.superview?.convert(layer.frame, to: nil) ?? layer.frame
+      }
       values[F.x.rawValue] = Double(f.minX)
       values[F.y.rawValue] = Double(f.minY)
       values[F.w.rawValue] = Double(f.width)

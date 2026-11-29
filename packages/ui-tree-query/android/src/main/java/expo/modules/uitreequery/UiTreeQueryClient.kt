@@ -26,6 +26,8 @@ object UiTreeQueryClient {
   private const val JS_TIMEOUT_MS = 3000L
 
   private val main = Handler(Looper.getMainLooper())
+  // The C++ join (pure: two JSON strings in, one out) runs here, off the main thread.
+  private val joinExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
   private val http by lazy { OkHttpClient.Builder().readTimeout(0, TimeUnit.MILLISECONDS).build() }
   private var app: Application? = null
   private var ws: WebSocket? = null
@@ -160,33 +162,59 @@ object UiTreeQueryClient {
       "screenshot" -> Screenshot.capture(currentActivity(), Screenshot.Options(params)) { shot ->
         socket.send("{\"type\":\"response\",\"id\":$id,\"ok\":true,\"platform\":\"android\",\"result\":{\"screenshot\":$shot}}")
       }
-      "tree", "measure", "fits", "squeezed", "testids", "styles", "covered", "layers", "touchmap" -> {
-        val a = currentActivity()
-        val nativeJson = NativeTree.snapshot(a, params.optBoolean("visibleOnly", true)).toString()
+      "tree", "measure", "fits", "squeezed", "testids", "styles", "covered", "layers", "touchmap", "pressstate" -> {
+        // The React walk first (JS thread), then the native snapshot (and screenshot) on the main
+        // thread when the walk's answer arrives: the two describe the screen within a frame of each
+        // other. The C++ join then runs off the main thread.
+        val tracing = UiTreeQueryCore.traceRunning()
         val shotOptions = params.optJSONObject("screenshot") ?: if (params.optBoolean("screenshot", false)) JSONObject() else null
         params.remove("screenshot")
         val paramsJson = params.toString()
-        // Screenshot and React walk run in parallel; the reply waits for both (main thread only).
-        var body: String? = null
-        var shot: JSONObject? = null
-        var shotPending = shotOptions != null
-        val reply = {
-          val b = body
-          if (b != null && !shotPending) {
-            val result = shot?.let { withField(b, "screenshot", it.toString()) } ?: b
-            socket.send("{\"type\":\"response\",\"id\":$id,\"ok\":true,\"platform\":\"android\",\"result\":$result}")
-          }
-        }
-        if (shotOptions != null) {
-          Screenshot.capture(a, Screenshot.Options(shotOptions)) { s ->
-            shot = s
-            shotPending = false
-            reply()
-          }
-        }
+        val jsStart = android.os.SystemClock.elapsedRealtimeNanos()
         runWalker { react, error ->
-          body = (UiTreeQueryCore.build(cmd, paramsJson, nativeJson, react, error) ?: "{}").trimEnd()
-          reply()
+          val jsMs = (android.os.SystemClock.elapsedRealtimeNanos() - jsStart) / 1e6
+          val a = currentActivity()
+          val uiStart = android.os.SystemClock.elapsedRealtimeNanos()
+          val ctx = appContext.get()?.reactContext as? com.facebook.react.bridge.ReactContext
+          // pressstate reads React state only: no native snapshot, so (almost) no UI-thread time.
+          val nativeJson = if (cmd == "pressstate") {
+            val tag = JsResponder.tag(ctx)
+            if (tag != null) "{\"jsResponderTag\":$tag}" else "{}"
+          } else {
+            val fabric = ctx?.let { com.facebook.react.uimanager.UIManagerHelper.getUIManager(it, com.facebook.react.uimanager.common.UIManagerType.FABRIC) }
+            NativeTree.fabricView = fabric?.let { f -> { tag: Int -> f.resolveView(tag) } }
+            try {
+              NativeTree.snapshot(a, params.optBoolean("visibleOnly", true)).toString()
+            } finally {
+              NativeTree.fabricView = null
+            }
+          }
+          // While a trace records, stamp this read into it: drops it causes are the tool's, not the app's.
+          if (tracing) UiTreeQueryCore.traceToolRead(cmd, (android.os.SystemClock.elapsedRealtimeNanos() - uiStart) / 1e6, jsMs)
+          var body: String? = null
+          var shot: JSONObject? = null
+          var shotPending = shotOptions != null
+          val reply = {
+            val b = body
+            if (b != null && !shotPending) {
+              val result = shot?.let { withField(b, "screenshot", it.toString()) } ?: b
+              socket.send("{\"type\":\"response\",\"id\":$id,\"ok\":true,\"platform\":\"android\",\"result\":$result}")
+            }
+          }
+          if (shotOptions != null) {
+            Screenshot.capture(a, Screenshot.Options(shotOptions)) { s ->
+              shot = s
+              shotPending = false
+              reply()
+            }
+          }
+          joinExecutor.execute {
+            val built = (UiTreeQueryCore.build(cmd, paramsJson, nativeJson, react, error) ?: "{}").trimEnd()
+            main.post {
+              body = built
+              reply()
+            }
+          }
         }
       }
       "focus", "type", "blur" -> {
@@ -195,6 +223,16 @@ object UiTreeQueryClient {
           JSONObject().put("ok", false).put("error", t.message ?: t.toString())
         }
         socket.send("{\"type\":\"response\",\"id\":$id,\"ok\":true,\"platform\":\"android\",\"result\":$result}")
+      }
+      "scrollstate" -> {
+        val result = JSONObject().put("scrollers", NativeTree.scrollState(currentActivity())).toString()
+        socket.send("{\"type\":\"response\",\"id\":$id,\"ok\":true,\"platform\":\"android\",\"result\":$result}")
+      }
+      "gesture" -> {
+        params.remove("cmd")
+        GesturePlayer.play(currentActivity(), params.toString()) { result ->
+          socket.send("{\"type\":\"response\",\"id\":$id,\"ok\":true,\"platform\":\"android\",\"result\":$result}")
+        }
       }
       "touch" -> {
         params.remove("cmd")

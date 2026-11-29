@@ -21,8 +21,9 @@ function who(d) {
 function layers(res, c) {
   const r = (res && res.result) || {};
   const lines = [`${res.device} · stack at ${r1(r.at && r.at.x)},${r1(r.at && r.at.y)}, top first`];
-  for (const [i, v] of (r.stack || []).entries()) {
+  for (let [i, v] of (r.stack || []).entries()) {
     const paint = v.opaque ? c.bold('opaque') : v.paints ? 'translucent' : c.dim('draws nothing');
+    if (v.passThrough) v = { ...v, pointerEvents: 'passes touches through (native)' };
     const bits = [paint, `alpha ${v.alpha}`];
     if (v.background) bits.push(`background ${v.background}`);
     if (v.contents) bits.push('content');
@@ -45,6 +46,11 @@ function touchLines(t, c) {
       : `, handled by ${c.bold(who(t.receiver))} (${t.receiver.decidedIn})`
     : c.yellow(', which has no touch handlers: a tap does nothing');
   out.push(`Touch: lands on ${c.cyan(who(t.hit))}${via}${handled}`);
+  if (t.model && t.model.hit) {
+    out.push(c.dim(`  (UIKit's own hit test; uitq's model would have said ${who(t.model.hit)}, which a native container passes through)`));
+  }
+  if (t.alsoFires) out.push(c.yellow(`  the same tap also fires ${who(t.alsoFires)} (${t.alsoFires.decidedIn}): both handlers run`));
+  if (t.dragTakers && t.dragTakers.length) out.push(c.dim(`  a drag here goes to ${t.dragTakers.map((d) => `${who(d)} (${d.gesture})`).join(', ')}`));
   if (t.mayCapture && t.mayCapture.length) out.push(c.yellow(`  may be captured first by ${t.mayCapture.map(who).join(', ')} (onStartShouldSetResponderCapture); press it to see`));
   if (t.competitors && t.competitors.length) out.push(c.dim(`  also listening on the way: ${t.competitors.map(who).join(', ')}`));
   return out;
@@ -58,9 +64,10 @@ function covered(res, c, { allowed = 0 } = {}) {
   if (!nodes.length) lines.push(c.green('Nothing is drawn over any element.'));
   for (const n of nodes) {
     const cv = n.coverage || {};
-    const hidden = cv.opaque >= 0.99 ? c.red('hidden') : cv.opaque > 0 ? c.yellow(`${pct(cv.opaque)} hidden`) : `${pct(cv.translucent)} tinted`;
-    lines.push(`${c.cyan(n.testID || n.type)} ${c.dim(n.type || '')} ${rect(n.rect)}  ${hidden}${cv.opaque > 0 && cv.translucent > 0 ? `, ${pct(cv.translucent)} tinted` : ''}`);
-    for (const b of cv.by || []) lines.push(`    ${b.opaque ? c.red('opaque') : 'translucent'} ${who(b)} ${c.dim(`${b.view} #${b.order}`)} over ${pct(b.share)} of it`);
+    const hidden = cv.opaque >= 0.99 ? c.red('hidden') : cv.opaque > 0 ? c.yellow(`${pct(cv.opaque)} hidden`) : cv.unknown > 0 ? '' : `${pct(cv.translucent)} tinted`;
+    const maybe = cv.unknown > 0 ? c.yellow(`${pct(cv.unknown)} under content whose transparency is unknown (image, video, Skia, web): may be hidden`) : '';
+    lines.push(`${c.cyan(n.testID || n.type)} ${c.dim(n.type || '')} ${rect(n.rect)}  ${[hidden, maybe].filter(Boolean).join(', ')}${(cv.opaque > 0 || cv.unknown > 0) && cv.translucent > 0 ? `, ${pct(cv.translucent)} tinted` : ''}`);
+    for (const b of cv.by || []) lines.push(`    ${b.opaque ? c.red('opaque') : b.unknown ? c.yellow('unknown opacity') : 'translucent'} ${who(b)} ${c.dim(`${b.view} #${b.order}`)} over ${pct(b.share)} of it`);
   }
   for (const o of r.overlays || []) {
     lines.push('', `${c.bold('Overlay')} ${c.cyan(who(o))} covers ${pct(o.coversScreen)} of the screen and is drawn over content on ${pct(o.drawnOverContent)} of it · ${o.opaque ? 'opaque' : `translucent (background ${o.background || 0})`} · ${o.blocksTouches ? c.yellow('takes the touches') : 'lets touches through'}`);
@@ -128,6 +135,10 @@ function verdict({ target, prediction, held, related, pressing = [], drag = fals
     conflict = `${target} never became the responder while the touch was held (${mine.map((m) => m.pressState).join(', ')}): ${by}`;
   }
   if (mine.some(active)) conflict = null;
+  // One tap runs two handlers: the receiver's and another one's (a Gesture Handler button inside a
+  // Pressable card fires both, measured on iOS and Android).
+  const also = prediction && prediction.alsoFires;
+  if (!conflict && also && !drag && !disabled) conflict = `a tap on ${target} also fires ${who(also)} (${also.decidedIn}): both handlers run`;
   let note = null;
   // Expected refusals, not conflicts: a disabled element, an element under something that takes the
   // touch (a sheet or scrim drawn over it), and a drag that a scroll view takes.

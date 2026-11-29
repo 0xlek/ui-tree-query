@@ -1,0 +1,166 @@
+import QuartzCore
+import UIKit
+
+/// Plays a gesture (fingers as timed strokes, see cpp/Gesture.hpp) as touchscreen input. On every
+/// display frame the core says what the fingers did since the last frame; each change becomes one
+/// UIEvent carrying every finger on the screen (began, moved, stationary, ended, cancelled) with a
+/// multi-finger HID event behind it, the way the digitizer delivers multi-touch. Touch timestamps
+/// come from the plan, so velocity, flings and double-tap timing are what was planned.
+final class GesturePlayer: NSObject {
+  private static var current: GesturePlayer?
+
+  private let handle: UnsafeMutableRawPointer
+  private let reply: ([String: Any]) -> Void
+  private var link: CADisplayLink?
+  private var timed: DispatchWorkItem?
+  private var start: CFTimeInterval = -1
+  private var touches: [Int: UITouch] = [:]
+  private var lastPoint: [Int: CGPoint] = [:]
+  private var window: UIWindow?
+  private var frames = 0
+  private var events = 0
+
+  /// Main thread. `reply` gets the result when the gesture ends.
+  static func play(_ params: [String: Any], reply: @escaping ([String: Any]) -> Void) {
+    if current != nil { return reply(["ok": false, "error": "a gesture is already playing"]) }
+    var spec = params
+    spec.removeValue(forKey: "cmd")
+    guard let data = try? JSONSerialization.data(withJSONObject: spec), let json = String(data: data, encoding: .utf8) else {
+      return reply(["ok": false, "error": "gesture is not valid JSON"])
+    }
+    var error: UnsafeMutablePointer<CChar>?
+    guard let h = UiTreeQueryGestureCreate(json, &error) else {
+      let message = error.map { String(cString: $0) } ?? "invalid gesture"
+      if let e = error { UiTreeQueryFree(e) }
+      return reply(["ok": false, "error": message])
+    }
+    let p = GesturePlayer(handle: h, reply: reply)
+    current = p
+    let link = CADisplayLink(target: p, selector: #selector(tick(_:)))
+    p.link = link
+    link.add(to: .main, forMode: .common)
+  }
+
+  private init(handle: UnsafeMutableRawPointer, reply: @escaping ([String: Any]) -> Void) {
+    self.handle = handle
+    self.reply = reply
+  }
+
+  @objc private func tick(_ l: CADisplayLink) {
+    frames += 1
+    step(at: CACurrentMediaTime())
+  }
+
+  /// One step of the core at `now`: sends what happened, then schedules the next finger down or
+  /// lift at its exact time (a digitizer does not wait for frames; moves follow the display link).
+  private func step(at now: CFTimeInterval) {
+    guard link != nil else { return }
+    if start < 0 { start = now }
+    guard let raw = UiTreeQueryGestureStep(handle, (now - start) * 1000) else { return finish(error: "gesture step failed") }
+    let text = String(cString: raw)
+    UiTreeQueryFree(raw)
+    guard let step = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any] else { return finish(error: "gesture step failed") }
+    for a in step["actions"] as? [[String: Any]] ?? [] {
+      if let problem = apply(a) { return finish(error: problem) }
+    }
+    if step["done"] as? Bool == true { return finish(error: nil) }
+    timed?.cancel()
+    if let next = (step["next"] as? NSNumber)?.doubleValue, next >= 0 {
+      let item = DispatchWorkItem { [weak self] in self?.step(at: CACurrentMediaTime()) }
+      timed = item
+      let delay = max(0, start + next / 1000 - CACurrentMediaTime())
+      DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+    }
+  }
+
+  private func finish(error: String?) {
+    timed?.cancel()
+    timed = nil
+    link?.invalidate()
+    link = nil
+    // Never leave fingers on the screen.
+    if !touches.isEmpty, let w = window {
+      for (_, t) in touches { _ = TouchInjector.callInt(t, "setPhase:", UITouch.Phase.cancelled.rawValue) }
+      send(Array(touches.values), in: w, hid: nil)
+      touches.removeAll()
+    }
+    UiTreeQueryGestureFree(handle)
+    Self.current = nil
+    if let error {
+      reply(["ok": false, "error": error])
+    } else {
+      reply(["ok": true, "action": "gesture", "durationMs": Int(((CACurrentMediaTime() - start) * 1000).rounded()), "events": events, "frames": frames,
+              "window": window.map { String(describing: type(of: $0)) } ?? NSNull()])
+    }
+  }
+
+  /// One finger change as one UIEvent. Returns an error message when touches cannot be created.
+  private func apply(_ a: [String: Any]) -> String? {
+    guard let type = a["type"] as? String, let fingers = a["fingers"] as? [[String: Any]] else { return nil }
+    let pointer = (a["pointer"] as? NSNumber)?.intValue ?? 0
+    let timestamp = start + ((a["t"] as? NSNumber)?.doubleValue ?? 0) / 1000
+    if type == "down" && touches.isEmpty {
+      guard let f = fingers.first(where: { ($0["id"] as? NSNumber)?.intValue == pointer }) ?? fingers.first,
+            let x = (f["x"] as? NSNumber)?.doubleValue, let y = (f["y"] as? NSNumber)?.doubleValue,
+            let w = TouchInjector.windowAt(CGPoint(x: x, y: y)) else { return "no window under the finger" }
+      window = w
+    }
+    guard let w = window else { return nil }
+    var hidFingers: [(id: Int, location: CGPoint, touching: Bool, moved: Bool, changed: Bool)] = []
+    var involved: [UITouch] = []
+    for f in fingers {
+      guard let id = (f["id"] as? NSNumber)?.intValue, let x = (f["x"] as? NSNumber)?.doubleValue, let y = (f["y"] as? NSNumber)?.doubleValue else { continue }
+      let p = w.convert(CGPoint(x: x, y: y), from: w.screen.coordinateSpace)
+      var phase: UITouch.Phase
+      let t: UITouch
+      if id == pointer && type == "down" {
+        t = UITouch()
+        guard TouchInjector.set(t, "setWindow:", w), TouchInjector.set(t, "setView:", w.hitTest(p, with: nil) ?? w) else {
+          return "touch injection is unavailable on this iOS version (UITouch setWindow:/setView:)"
+        }
+        _ = TouchInjector.callInt(t, "setTapCount:", (a["tapCount"] as? NSNumber)?.intValue ?? 1)
+        if !TouchInjector.callBool(t, "_setIsFirstTouchForView:", true) { _ = TouchInjector.callBool(t, "setIsTap:", true) }
+        guard TouchInjector.callPointBool(t, "_setLocationInWindow:resetPrevious:", p, true) else {
+          return "touch injection is unavailable on this iOS version (UITouch _setLocationInWindow:resetPrevious:)"
+        }
+        touches[id] = t
+        phase = .began
+      } else {
+        guard let existing = touches[id] else { continue }
+        t = existing
+        let moved = lastPoint[id].map { hypot($0.x - p.x, $0.y - p.y) > 0.001 } ?? true
+        _ = TouchInjector.callPointBool(t, "_setLocationInWindow:resetPrevious:", p, false)
+        // A finger held still keeps reporting (as the digitizer does), so velocity reaches zero.
+        phase = moved || type == "move" ? .moved : .stationary
+        if id == pointer && type == "up" { phase = .ended }
+        if id == pointer && type == "cancel" { phase = .cancelled }
+      }
+      lastPoint[id] = p
+      _ = TouchInjector.callInt(t, "setPhase:", phase.rawValue)
+      _ = TouchInjector.callDouble(t, "setTimestamp:", timestamp)
+      involved.append(t)
+      let ending = phase == .ended || phase == .cancelled
+      hidFingers.append((id: id, location: p, touching: !ending, moved: phase == .moved, changed: phase == .began || ending))
+    }
+    send(involved, in: w, hid: TouchInjector.hidHandEvent(hidFingers))
+    events += 1
+    if type == "up" || type == "cancel" {
+      touches.removeValue(forKey: pointer)
+      lastPoint.removeValue(forKey: pointer)
+    }
+    return nil
+  }
+
+  private func send(_ list: [UITouch], in w: UIWindow, hid: UnsafeMutableRawPointer?) {
+    let app = UIApplication.shared
+    let sel = NSSelectorFromString("_touchesEvent")
+    guard app.responds(to: sel), let event = app.perform(sel)?.takeUnretainedValue() as? UIEvent else { return }
+    guard TouchInjector.call(event, "_clearTouches") else { return }
+    for t in list { _ = TouchInjector.callObjectBool(event, "_addTouch:forDelayedDelivery:", t, false) }
+    if let hid {
+      _ = TouchInjector.callPointer(event, "_setHIDEvent:", hid)
+      for t in list { _ = TouchInjector.callPointer(t, "_setHidEvent:", hid) }
+    }
+    app.sendEvent(event)
+  }
+}

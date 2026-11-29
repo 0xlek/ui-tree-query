@@ -115,10 +115,22 @@ bool isHidden(const Json &n) { return truthy(n.get("hidden")) || num(n.get("alph
 
 struct NativeIndex {
   std::unordered_map<long long, const Json *> byTag;
+  // Every native view that claims a tag: an app's own native view can carry an id or tag that
+  // equals a React tag (Android generateViewId, iOS view.tag), so a tag may have several.
+  std::unordered_map<long long, std::vector<const Json *>> candidates;
   std::vector<const Json *> withTestID;  // native views carrying a test id, in tree order
+  // The window each native view is in (screen coordinates): what "off screen" is judged against
+  // (an iPad split-view app's window is narrower than the screen).
+  std::unordered_map<const Json *, Rect> windowOf;
+  std::optional<Rect> currentWindow;
 
   void index(const Json &node) {
-    if (auto t = asInt(node.get("tag"))) byTag[*t] = &node;
+    if (currentWindow) windowOf.emplace(&node, *currentWindow);
+    if (auto t = asInt(node.get("tag"))) {
+      auto &c = candidates[*t];
+      c.push_back(&node);
+      if (c.size() == 1) byTag[*t] = &node;
+    }
     if (auto id = str(node.get("testID")); id && !id->empty()) withTestID.push_back(&node);
     if (auto kids = node.get("children"); kids && kids->isArr()) {
       for (auto &c : kids->a) index(c);
@@ -239,7 +251,7 @@ constexpr int kScrollX = 1, kScrollY = 2;
 
 Json analyzeFit(const Json *nv, const Json &style, const Json &props, const std::optional<Rect> &reactBox, const std::optional<Rect> &frame,
                 bool clips, bool scroll, const std::optional<Rect> &painted, const std::optional<Rect> &screen, int scrollAxes,
-                const Json *input = nullptr, const std::optional<Rect> &keyboard = std::nullopt) {
+                const Json *input = nullptr, const std::optional<Rect> &keyboard = std::nullopt, bool moved = false) {
   Json issues = Json::array();
   Json fit = Json::object();
   std::optional<Rect> assigned = reactBox ? reactBox : frame;
@@ -307,7 +319,9 @@ Json analyzeFit(const Json *nv, const Json &style, const Json &props, const std:
     }
 
     auto sf = Rect::from(nv->get("screenFrame"));
-    if (sf && screen && !isHidden(*nv) && sf->area() > 0) {
+    // Content moved by a transform or an animation (a sheet at a snap point, a drawer peek, a
+    // carousel neighbour) is placed off screen on purpose: not a layout problem.
+    if (sf && screen && !moved && !isHidden(*nv) && sf->area() > 0) {
       bool outsideX = sf->x < screen->x - kEps || sf->right() > screen->right() + kEps;
       bool outsideY = sf->y < screen->y - kEps || sf->bottom() > screen->bottom() + kEps;
       bool outside = (outsideX && !(scrollAxes & kScrollX)) || (outsideY && !(scrollAxes & kScrollY));
@@ -436,12 +450,38 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
 
   NativeIndex idx;
   if (auto windows = native.get("windows"); windows && windows->isArr()) {
-    for (auto &w : windows->a) idx.index(w);
+    for (auto &w : windows->a) {
+      auto wr = Rect::from(w.get("screenFrame"));
+      idx.currentWindow = wr && wr->w > 0 && wr->h > 0 ? wr : std::nullopt;
+      idx.index(w);
+    }
+    idx.currentWindow.reset();
   }
   std::optional<Rect> screen;
   if (auto s = native.get("screen"); s && s->isObj()) screen = Rect{0, 0, num(s->get("w")), num(s->get("h"))};
   std::optional<Rect> keyboard;
   if (auto k = Rect::from(native.get("keyboard")); k && k->w > 0 && k->h > 0 && std::isfinite(k->area())) keyboard = k;
+
+  // A tag claimed by several native views: the one whose size matches React's layout of that host
+  // is React's view. Every command (join, coverage, touches) uses this same choice.
+  Json duplicateTags = Json::array();
+  for (auto &[tag, list] : idx.candidates) {
+    if (list.size() < 2) continue;
+    duplicateTags.push(Json::number(double(tag)));
+    const Json *rect = nullptr;
+    for (auto &f : fibers) {
+      if (auto ft = asInt(f.get("tag")); ft && *ft == tag) { rect = f.get("rect"); break; }
+    }
+    auto r = Rect::from(rect);
+    if (!r) continue;
+    double best = INFINITY;
+    for (const Json *c : list) {
+      auto fr = Rect::from(c->get("frame"));
+      double d = fr ? std::fabs(fr->w - r->w) + std::fabs(fr->h - r->h) : INFINITY;
+      if (d < best) { best = d; idx.byTag[tag] = c; }
+    }
+  }
+  if (!duplicateTags.a.empty()) out.set("duplicateTags", std::move(duplicateTags));
 
   auto nativeOf = [&](const Json *tag) -> const Json * {
     auto t = asInt(tag);
@@ -688,6 +728,13 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
 
   // ---- z-order ---------------------------------------------------------------------------------
   layers::Model lm = layers::build(native);
+  // The layer model indexes the same views: point its tags at the views chosen above.
+  for (auto &[tag, chosen] : idx.byTag) {
+    if (idx.candidates[tag].size() < 2) continue;
+    for (size_t v = 0; v < lm.nodes.size(); v++) {
+      if (lm.nodes[v].node == chosen) { lm.byTag[tag] = v; break; }
+    }
+  }
   std::unordered_map<long long, size_t> hostByTag;
   for (size_t i : hosts) {
     if (auto t = asInt(fibers[i].get("tag"))) hostByTag.emplace(*t, i);
@@ -738,12 +785,14 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
     if (p.background > 0) d.set("background", Json::number(std::round(p.background * 100) / 100));
     if (p.contents) d.set("contents", Json::boolean(true));
     d.set("opaque", Json::boolean(p.opaque()));
+    if (p.unknown()) d.set("unknown", Json::boolean(true));
     return d;
   };
   auto coverageJson = [&](const layers::Coverage &c) {
     Json j = Json::object();
     j.set("opaque", Json::number(std::round(c.opaque * 1000) / 1000));
     j.set("translucent", Json::number(std::round(c.translucent * 1000) / 1000));
+    if (c.unknown > 0) j.set("unknown", Json::number(std::round(c.unknown * 1000) / 1000));
     Json by = Json::array();
     for (size_t k = 0; k < c.by.size() && k < 6; k++) {
       Json d = describeView(c.by[k].index);
@@ -772,7 +821,7 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
   // Whether a touch can land on native view v, given the platform flag and React's pointerEvents
   // (none: not it nor its children; box-none: its children only; box-only: it, not its children).
   auto hittable = [&](size_t v) {
-    if (!lm.nodes[v].touch) return false;
+    if (!lm.nodes[v].touch || lm.nodes[v].passThrough) return false;
     long h = hostOfView(v);
     if (h < 0) return true;
     std::string own = pointerEvents((size_t)h);
@@ -790,10 +839,11 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
     if (auto st = at(rn, "props", "accessibilityState"); st && st->isObj()) d = d || truthy(st->get("disabled"));
     return d;
   };
-  auto touchAt = [&](double x, double y) -> Json {
+  auto touchAt = [&](double x, double y, long forced = -1) -> Json {
     Json t = Json::object();
-    for (size_t v : layers::touchStackAt(lm, x, y)) {
-      if (!hittable(v)) continue;
+    std::vector<size_t> candidates = forced >= 0 ? std::vector<size_t>{(size_t)forced} : layers::touchStackAt(lm, x, y);
+    for (size_t v : candidates) {
+      if (forced < 0 && !hittable(v)) continue;
       t.set("hit", describeView(v));
       // Taken through hitSlop: the view is not under the point, but its touch area reaches it.
       if (lm.nodes[v].vis && !lm.nodes[v].vis->contains(x, y)) t.set("viaHitSlop", Json::boolean(true));
@@ -805,11 +855,22 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
       for (long h = hostOfView(v); h >= 0; h = hostParent[(size_t)h]) {
         if (kindOf((size_t)h) == kHost) chain.push_back((size_t)h);
       }
+      // Gesture Handler's own host views (detectors, buttons) carry responder props that never claim
+      // the JS responder (they return false); their touches are native, read from the snapshot below.
+      auto isRngh = [&](size_t h) {
+        auto ty = str(reactNodes[h].get("type"));
+        return ty && ty->rfind("RNGestureHandler", 0) == 0;
+      };
       auto has = [&](size_t h, const char *name) {
+        if (isRngh(h)) return false;
         auto hs = fibers[h].get("handlers");
         if (!hs || !hs->isArr()) return false;
         for (auto &x : hs->a) if (x.isStr() && x.s == name) return true;
         return false;
+      };
+      auto jsHandlers = [&](size_t h) {
+        auto hs = fibers[h].get("handlers");
+        return !isRngh(h) && hs && hs->isArr() && !hs->a.empty();
       };
       auto who = [&](size_t h) {
         Json r = Json::object();
@@ -842,21 +903,70 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
           if ((pass == 1 || !isScroll(chain[k])) && has(chain[k], "onStartShouldSetResponder")) { responder = (long)chain[k]; decided = "bubble"; }
         }
         for (size_t k = 0; k < chain.size() && responder < 0; k++) {
-          auto hs = fibers[chain[k]].get("handlers");
-          if ((pass == 1 || !isScroll(chain[k])) && hs && hs->isArr() && !hs->a.empty()) { responder = (long)chain[k]; decided = "handlers"; }
+          if ((pass == 1 || !isScroll(chain[k])) && jsHandlers(chain[k])) { responder = (long)chain[k]; decided = "handlers"; }
         }
       }
-      if (responder >= 0) {
-        Json r = who((size_t)responder);
+      // Native touch takers on the way from the hit view up (Gesture Handler, native controls). A tap
+      // taker (an RNGH button or single tap, a native control) receives the tap natively; measured on
+      // both platforms, the JS responder above or below it fires too. Continuous gestures (pan,
+      // pinch, long press, ...) never take a quick tap: they are listed as drag takers.
+      long nativeTap = -1;
+      std::string nativeKind;
+      Json dragTakers = Json::array();
+      for (long k = (long)v; k >= 0; k = lm.nodes[(size_t)k].parent) {
+        const Json *gs = lm.nodes[(size_t)k].node ? lm.nodes[(size_t)k].node->get("gestures") : nullptr;
+        if (!gs || !gs->isArr()) continue;
+        long h = hostOfView((size_t)k);
+        for (auto &g : gs->a) {
+          if (!truthy(g.get("enabled")) && g.get("enabled")) continue;
+          auto ks = str(g.get("kind"));
+          std::string kind = ks ? *ks : "other";
+          bool continuous = truthy(g.get("continuous"));
+          double taps = num(g.get("taps"), 1), pointers = num(g.get("pointers"), 1);
+          bool tapTaker = kind == "button" || (kind == "tap" && taps <= 1 && pointers <= 1) || (kind == "control" && !continuous);
+          if (tapTaker && nativeTap < 0 && h >= 0) {
+            nativeTap = h;
+            nativeKind = kind;
+          } else if (!tapTaker && h >= 0 && kind != "native") {
+            Json d = who((size_t)h);
+            d.set("gesture", Json::string(kind));
+            dragTakers.push(std::move(d));
+          }
+        }
+      }
+      auto depth = [&](long h) {
+        for (size_t k = 0; k < chain.size(); k++) if ((long)chain[k] == h) return (long)k;
+        return (long)chain.size();
+      };
+      long receiver = responder;
+      long also = -1;
+      std::string jsDecided = decided;
+      if (nativeTap >= 0) {
+        if (responder < 0 || depth(nativeTap) <= depth(responder)) {
+          receiver = nativeTap;
+          // A scroll view is only the fallback responder: on a tap it fires nothing.
+          also = responder == nativeTap || (responder >= 0 && isScroll((size_t)responder)) ? -1 : responder;
+          decided = nativeKind == "button" ? "rngh-button" : nativeKind == "tap" ? "rngh-tap" : "native-control";
+        } else {
+          also = nativeTap;
+        }
+      }
+      if (receiver >= 0) {
+        Json r = who((size_t)receiver);
         r.set("decidedIn", Json::string(decided));
         t.set("receiver", std::move(r));
+        if (also >= 0) {
+          Json a = who((size_t)also);
+          a.set("decidedIn", Json::string(also == nativeTap ? (nativeKind == "button" ? "rngh-button" : nativeKind == "tap" ? "rngh-tap" : "native-control") : jsDecided));
+          t.set("alsoFires", std::move(a));
+        }
         Json comp = Json::array();
         for (size_t h : chain) {
-          auto hs = fibers[h].get("handlers");
-          if ((long)h != responder && hs && hs->isArr() && !hs->a.empty()) comp.push(who(h));
+          if ((long)h != receiver && (long)h != also && jsHandlers(h)) comp.push(who(h));
         }
         if (!comp.a.empty()) t.set("competitors", std::move(comp));
       }
+      if (!dragTakers.a.empty()) t.set("dragTakers", std::move(dragTakers));
       break;
     }
     return t;
@@ -874,6 +984,7 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
       Json d = describeView(v);
       d.set("paints", Json::boolean(lm.nodes[v].paints()));
       d.set("takesTouch", Json::boolean(hittable(v)));
+      if (lm.nodes[v].passThrough) d.set("passThrough", Json::boolean(true));
       if (long h = hostOfView(v); h >= 0) {
         std::string pe = pointerEvents((size_t)h);
         if (pe != "auto") d.set("pointerEvents", Json::string(pe));
@@ -885,9 +996,104 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
     p.set("y", Json::number(y));
     out.set("at", std::move(p));
     out.set("stack", std::move(stack));
-    out.set("touch", touchAt(x, y));
+    Json touch = touchAt(x, y);
+    // iOS reports where UIKit's own hitTest put a finger at this point: that is what a finger hits.
+    // When the model disagrees (a native container that passes touches in a way the snapshot cannot
+    // show), the platform's answer wins and the model's is kept for comparison.
+    long nativeHit = -1;
+    for (size_t v = 0; v < lm.nodes.size(); v++) if (lm.nodes[v].nativeHit) nativeHit = (long)v;
+    if (nativeHit >= 0) {
+      Json platform = touchAt(x, y, nativeHit);
+      auto viewOf = [](const Json &t) { auto h = t.get("hit"); return h ? h->get("order") ? h->get("order")->n : -1 : -1; };
+      if (viewOf(platform) != viewOf(touch)) {
+        Json model = touch;
+        touch = std::move(platform);
+        touch.set("source", Json::string("platform hit test"));
+        touch.set("model", std::move(model));
+      } else {
+        touch.set("source", Json::string("platform hit test (the model agrees)"));
+      }
+    }
+    // With a target (a test id): how the hit view and the receiver relate to it, so a caller can tell
+    // a press on the element (or inside it) from one that lands on something drawn over it.
+    if (auto tid = str(params.get("target")); tid && !tid->empty()) {
+      // Several elements can share a test id (list rows): `targetIndex` picks one, in tree order.
+      long target = -1;
+      long want = std::max(0LL, asInt(params.get("targetIndex")).value_or(0));
+      auto wantTag = asInt(params.get("targetTag"));  // an exact element (touches knows each row's tag)
+      long count = 0;
+      for (size_t i : hosts) {
+        if (auto id = str(reactNodes[i].get("testID")); id && *id == *tid) {
+          if (wantTag ? asInt(reactNodes[i].get("tag")) == wantTag : count == want) target = (long)i;
+          count++;
+        }
+      }
+      Json tj = Json::object();
+      tj.set("testID", Json::string(*tid));
+      tj.set("count", Json::number(double(count)));
+      tj.set("found", Json::boolean(target >= 0));
+      if (target >= 0) {
+        if (auto tg = reactNodes[(size_t)target].get("tag")) tj.set("tag", *tg);
+        if (isDisabled((size_t)target)) tj.set("disabled", Json::boolean(true));
+        auto relation = [&](const Json *who) -> const char * {
+          auto tg = who ? asInt(who->get("tag")) : std::nullopt;
+          auto it = tg ? hostByTag.find(*tg) : hostByTag.end();
+          if (it == hostByTag.end()) return "unrelated";
+          long h = (long)it->second;
+          if (h == target) return "self";
+          for (long a = hostParent[(size_t)h]; a >= 0; a = hostParent[(size_t)a]) if (a == target) return "inside";
+          for (long a = hostParent[(size_t)target]; a >= 0; a = hostParent[(size_t)a]) if (a == h) return "ancestor";
+          return "unrelated";
+        };
+        for (const char *k : {"hit", "receiver"}) {
+          if (auto w = touch.get(k)) {
+            Json copy = *w;
+            copy.set("relation", Json::string(relation(w)));
+            touch.set(k, std::move(copy));
+          }
+        }
+      }
+      out.set("target", std::move(tj));
+    }
+    out.set("touch", std::move(touch));
     if (screen) out.set("screen", size(screen->w, screen->h));
     out.set("keyboard", keyboard ? keyboard->json() : Json());
+    return out;
+  }
+
+  // Who holds a touch: the Pressability state of Pressable / Touchable* hosts, from the React tree
+  // alone. The platform sends no native snapshot for this command, so reading it while a finger is
+  // down (and a trace records) costs no UI-thread time.
+  if (cmd == "pressstate") {
+    auto match = params.get("match");
+    Json list = Json::array();
+    for (size_t i : hosts) {
+      const Json &rn = reactNodes[i];
+      auto ps = rn.get("pressState");
+      if (!ps || !matches(rn, match)) continue;
+      Json e = Json::object();
+      for (const char *k : {"testID", "type", "tag", "pressState"}) {
+        if (auto x = rn.get(k)) e.set(k, *x);
+      }
+      list.push(std::move(e));
+    }
+    out.set("nodes", std::move(list));
+    // The JS responder (any element, Pressable or a plain View with onStartShouldSetResponder), from
+    // the native side: iOS isJSResponder, Android's JSResponderHandler.
+    if (auto rt = asInt(native.get("jsResponderTag"))) out.set("responderReadable", Json::boolean(true));
+    if (auto rt = asInt(native.get("jsResponderTag")); rt && *rt > 0) {
+      if (auto it = hostByTag.find(*rt); it != hostByTag.end()) {
+        Json r = Json::object();
+        for (const char *k : {"testID", "type", "tag"}) {
+          if (auto x = reactNodes[it->second].get(k)) r.set(k, *x);
+        }
+        out.set("responder", std::move(r));
+      } else {
+        Json r = Json::object();
+        r.set("tag", Json::number(double(*rt)));
+        out.set("responder", std::move(r));
+      }
+    }
     return out;
   }
 
@@ -895,11 +1101,33 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
   // of its visible part) and the view that point hits after paint order and pointerEvents.
   if (cmd == "touchmap") {
     auto match = params.get("match");
+    // Hosts that take a tap natively (an RNGH button or single tap, a native control).
+    std::unordered_map<size_t, std::string> nativeTapHosts;
+    for (size_t k = 0; k < lm.nodes.size(); k++) {
+      const Json *gs = lm.nodes[k].node ? lm.nodes[k].node->get("gestures") : nullptr;
+      if (!gs || !gs->isArr()) continue;
+      long h = hostOfView(k);
+      if (h < 0) continue;
+      for (auto &g : gs->a) {
+        auto ks = str(g.get("kind"));
+        std::string kind = ks ? *ks : "";
+        bool tapTaker = kind == "button" || (kind == "tap" && num(g.get("taps"), 1) <= 1 && num(g.get("pointers"), 1) <= 1) ||
+                        (kind == "control" && !truthy(g.get("continuous")));
+        if (tapTaker && (!g.get("enabled") || truthy(g.get("enabled")))) nativeTapHosts.emplace((size_t)h, kind);
+      }
+    }
     Json list = Json::array();
     for (size_t i : hosts) {
       const Json &rn = reactNodes[i];
-      auto handlers = fibers[i].get("handlers");
-      if (!handlers || !handlers->isArr() || handlers->a.empty() || !matches(rn, match)) continue;
+      auto handlersJ = fibers[i].get("handlers");
+      auto ty = str(rn.get("type"));
+      bool rngh = ty && ty->rfind("RNGestureHandler", 0) == 0;  // its React handler props never take the touch
+      bool js = !rngh && handlersJ && handlersJ->isArr() && !handlersJ->a.empty();
+      auto nt = nativeTapHosts.find(i);
+      if ((!js && nt == nativeTapHosts.end()) || !matches(rn, match)) continue;
+      Json nativeHandlers = Json::array();
+      if (nt != nativeTapHosts.end()) nativeHandlers.push(Json::string((nt->second == "control" ? "native:" : "rngh:") + nt->second));
+      const Json *handlers = js ? handlersJ : &nativeHandlers;
       // Scroll containers handle gestures over their content; their middle is just content.
       if (auto ty = str(rn.get("type")); ty && ty->find("ScrollView") != std::string::npos) continue;
       auto t = asInt(rn.get("tag"));
@@ -1011,7 +1239,7 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
       if (it == lm.byTag.end() || !lm.nodes[it->second].vis) continue;
       if (!rn.get("testID") && !truthy(params.get("all"))) continue;
       layers::Coverage c = coverageOf(i, it->second, 10);
-      if (c.opaque + c.translucent < minShare) continue;
+      if (c.opaque + c.unknown + c.translucent < minShare) continue;
       Json e = Json::object();
       for (const char *k : {"testID", "type", "tag", "text"}) {
         if (auto v = rn.get(k)) e.set(k, *v);
@@ -1134,8 +1362,24 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
     auto layout = Rect::from(rn.get("layout"));
     auto box = Rect::from(rn.get("box"));
     const HostGeom &g = geom[i];
+    // Moved: this element or an ancestor is transformed (natively, or by a declared transform) or
+    // driven by Animated / Reanimated.
+    bool moved = false;
+    for (long h = (long)i; h >= 0 && !moved; h = hostParent[(size_t)h]) {
+      if (kindOf((size_t)h) != kHost) continue;
+      const Json &hn = reactNodes[(size_t)h];
+      if (auto tr = at(hn, "style", "transform"); tr && ((tr->isArr() && !tr->a.empty()) || tr->isStr())) moved = true;
+      if (auto o = hn.get("owners"); o && o->isArr()) {
+        for (auto &ow : o->a) moved = moved || (ow.isStr() && (ow.s.rfind("AnimatedComponent(", 0) == 0 || ow.s.rfind("Animated(", 0) == 0));
+      }
+      if (auto hv = nativeOf(fibers[(size_t)h].get("tag")); hv && truthy(hv->get("transformed"))) moved = true;
+    }
+    std::optional<Rect> bounds = screen;
+    if (nv) {
+      if (auto w = idx.windowOf.find(nv); w != idx.windowOf.end()) bounds = w->second;
+    }
     Json fit = analyzeFit(nv, *rn.get("style"), *rn.get("props"), box ? box : layout, g.frame, g.clips, g.scroll,
-                          g.inSvg ? std::nullopt : g.painted, screen, g.inSvg ? kScrollX | kScrollY : g.scrollAxes, input, keyboard);
+                          g.inSvg ? std::nullopt : g.painted, bounds, g.inSvg ? kScrollX | kScrollY : g.scrollAxes, input, keyboard, moved);
     std::string verdict = *str(fit.get("verdict"));
     if (cmd == "squeezed" && (verdict == "fits" || (verdict == "wraps" && !wraps))) continue;
 
@@ -1240,7 +1484,7 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
 
     if (nv) {
       Json nat = Json::object();
-      for (const char *k : {"cls", "frame", "screenFrame", "visibleRect", "screenVisibleRect", "clips", "scroll", "contentSize", "contentOffset"}) {
+      for (const char *k : {"cls", "frame", "screenFrame", "visibleRect", "screenVisibleRect", "clips", "scroll", "contentSize", "contentOffset", "zoomScale"}) {
         if (auto v = nv->get(k)) nat.set(k, *v);
       }
       // iOS tags a wrapper component view; the UIScrollView with the offset is its direct child.
@@ -1249,7 +1493,7 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
           for (auto &c : kids->a) {
             if (!truthy(c.get("scroll"))) continue;
             nat.set("scroll", Json::boolean(true));
-            for (const char *k : {"contentSize", "contentOffset"}) {
+            for (const char *k : {"contentSize", "contentOffset", "zoomScale"}) {
               if (auto v = c.get(k)) nat.set(k, *v);
             }
             break;

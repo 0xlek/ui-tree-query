@@ -62,7 +62,7 @@ object TouchInjector {
       .toString()
   }
 
-  private fun windowAt(activity: Activity, sx: Float, sy: Float): View? {
+  fun windowAt(activity: Activity, sx: Float, sy: Float): View? {
     val roots = NativeTree.rootViews(activity)
     for (root in roots.asReversed()) {
       if (!root.isShown) continue

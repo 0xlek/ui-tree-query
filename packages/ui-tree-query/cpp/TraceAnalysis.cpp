@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <tuple>
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
@@ -966,6 +967,37 @@ Json analyze(const Decoded &d) {
   }
 
   // Frame pacing over the whole recording.
+  // Legacy View animations (Android) the sampler cannot see: spans per view.
+  {
+    std::map<std::string, double> started;
+    for (const Event &e : d.events) {
+      if (e.kind != KNative) continue;
+      const Value *ev = e.get("event"), *running = e.get("running");
+      if (!ev || ev->type != FStr || ev->str != "viewAnimation" || !running) continue;
+      if (running->num != 0) started[e.name] = e.t;
+      else if (auto it = started.find(e.name); it != started.end()) {
+        findings.push_back({"warning", "view-animation", e.name,
+                            "a View animation (such as a screen transition) moved it from " + fmt(r2(it->second)) + " to " + fmt(r2(e.t)) +
+                                " ms; the sampler cannot see those transforms, so its values in that span are not where it was drawn",
+                            it->second});
+        started.erase(it);
+      }
+    }
+    for (auto &[name, t0] : started) {
+      findings.push_back({"warning", "view-animation", name,
+                          "a View animation (such as a screen transition) moved it from " + fmt(r2(t0)) +
+                              " ms to the end of the recording; the sampler cannot see those transforms", t0});
+    }
+  }
+  // uitq's own reads during the recording: [start, end] on the main thread.
+  std::vector<std::tuple<double, double, std::string>> toolReads;
+  for (const Event &e : d.events) {
+    if (e.kind != KNative || e.name != "uitq") continue;
+    const Value *ui = e.get("uiMs"), *rd = e.get("read");
+    double ms = ui && ui->type == FNum ? ui->num : 0;
+    toolReads.emplace_back(e.t - ms, e.t, rd && rd->type == FStr ? rd->str : std::string("read"));
+  }
+  int droppedByTool = 0;
   Json frames = Json::object();
   int dropped = 0;
   double longest = 0;
@@ -981,11 +1013,27 @@ Json analyze(const Decoded &d) {
         g.set("at", Json::number(r2(d.vsyncMs[i - 1])));
         g.set("gapMs", Json::number(r2(gap)));
         g.set("frames", Json::number(lostFrames));
+        // A drop during uitq's own read of the screen: the tool caused it, not the app.
+        for (auto &[a0, a1, what] : toolReads) {
+          if (a0 < d.vsyncMs[i] && a1 > d.vsyncMs[i - 1] && a1 - a0 > 0.5 * interval) {
+            g.set("uitqRead", Json::string(what));
+            droppedByTool += lostFrames;
+            break;
+          }
+        }
         drops.push(std::move(g));
       }
     }
   }
   if (!drops.a.empty()) frames.set("drops", std::move(drops));
+  if (!toolReads.empty()) {
+    frames.set("uitqReads", Json::number(double(toolReads.size())));
+    frames.set("droppedDuringUitqReads", Json::number(droppedByTool));
+    if (droppedByTool > 0) {
+      findings.push_back({"info", "dropped-by-uitq", "", std::to_string(droppedByTool) + " of the " + std::to_string(dropped) +
+                          " dropped frames happened while uitq itself was reading the screen; they are the tool's, not the app's", -1});
+    }
+  }
   frames.set("count", Json::number(double(d.vsyncMs.size())));
   frames.set("dropped", Json::number(dropped));
   frames.set("longestGapMs", Json::number(r2(longest)));

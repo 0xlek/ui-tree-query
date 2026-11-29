@@ -143,3 +143,10 @@ test('summary shows drop times, the max-duration stop, not-judged joins and lag 
   assert.match(out, /1\.1 frames \(p90 1\.4\)/);
   assert.match(t.list({ recordings: [{ tag: 'a', status: 'recording', maxMs: 10000, durationMs: 1, slots: 0, capacity: 1, frames: 0 }] }), /stops after 10 s/);
 });
+
+test('summary marks drops that fall in uitq reads', () => {
+  const t = require('../src/trace');
+  const out = t.summary({ tag: 'x', status: 'stopped', durationMs: 600, refreshHz: 60, frames: { count: 30, dropped: 4, drops: [{ at: 100, gapMs: 50, frames: 2, uitqRead: 'layers' }, { at: 400, gapMs: 50, frames: 2 }], uitqReads: 1, droppedDuringUitqReads: 2 } });
+  assert.match(out, /during uitq's layers read/);
+  assert.match(out, /2 of the dropped frames fall in those reads/);
+});

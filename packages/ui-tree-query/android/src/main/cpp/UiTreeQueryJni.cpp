@@ -170,3 +170,42 @@ extern "C" JNIEXPORT void JNICALL Java_expo_modules_uitreequery_UiTreeQueryCore_
 extern "C" JNIEXPORT void JNICALL Java_expo_modules_uitreequery_UiTreeQueryCore_traceUnmounted(JNIEnv *, jobject, jint index) {
   UiTreeQueryTraceUnmounted(index);
 }
+
+extern "C" JNIEXPORT jlong JNICALL Java_expo_modules_uitreequery_UiTreeQueryCore_gestureCreate(JNIEnv *env, jobject, jstring json) {
+  const char *c = env->GetStringUTFChars(json, nullptr);
+  char *error = nullptr;
+  void *g = UiTreeQueryGestureCreate(c, &error);
+  env->ReleaseStringUTFChars(json, c);
+  if (!g) {
+    jclass ex = env->FindClass("java/lang/IllegalArgumentException");
+    env->ThrowNew(ex, error ? error : "invalid gesture");
+    if (error) UiTreeQueryFree(error);
+    return 0;
+  }
+  return reinterpret_cast<jlong>(g);
+}
+
+extern "C" JNIEXPORT jstring JNICALL Java_expo_modules_uitreequery_UiTreeQueryCore_gestureStep(JNIEnv *env, jobject, jlong handle, jdouble elapsedMs) {
+  char *r = UiTreeQueryGestureStep(reinterpret_cast<void *>(handle), elapsedMs);
+  jstring out = env->NewStringUTF(r ? r : "{\"actions\":[],\"done\":true}");
+  UiTreeQueryFree(r);
+  return out;
+}
+
+extern "C" JNIEXPORT void JNICALL Java_expo_modules_uitreequery_UiTreeQueryCore_gestureFree(JNIEnv *, jobject, jlong handle) {
+  UiTreeQueryGestureFree(reinterpret_cast<void *>(handle));
+}
+
+extern "C" JNIEXPORT void JNICALL Java_expo_modules_uitreequery_UiTreeQueryCore_traceToolRead(JNIEnv *env, jobject, jstring what, jdouble uiMs, jdouble jsMs) {
+  const char *c = env->GetStringUTFChars(what, nullptr);
+  UiTreeQueryTraceToolRead(c, uiMs, jsMs);
+  env->ReleaseStringUTFChars(what, c);
+}
+
+extern "C" JNIEXPORT void JNICALL Java_expo_modules_uitreequery_UiTreeQueryCore_traceNativeEvent(JNIEnv *env, jobject, jint index, jstring name, jstring json) {
+  const char *n = env->GetStringUTFChars(name, nullptr);
+  const char *j = env->GetStringUTFChars(json, nullptr);
+  UiTreeQueryTraceNativeEvent(index, n, j);
+  env->ReleaseStringUTFChars(json, j);
+  env->ReleaseStringUTFChars(name, n);
+}

@@ -14,6 +14,7 @@ const inkShare = (png) => ink(decodePng(png));
 const { query, api, NoServer } = require(path.join(__dirname, '../packages/ui-tree-query-cli/src/client'));
 const { createServer } = require(path.join(__dirname, '../packages/ui-tree-query-cli/src/server'));
 const traceCheck = require(path.join(__dirname, '../packages/ui-tree-query-cli/src/trace'));
+const gestures = require(path.join(__dirname, '../packages/ui-tree-query-cli/src/gestures'));
 
 const PORT = Number(process.env.PORT || 8347);
 // Other apps with the module may be connected too; select by app name and platform together.
@@ -408,6 +409,9 @@ async function main() {
       };
       check(`${platform}: trace records the worklet style, the rendered view and frame pacing`, () => {
         assert.equal(started.result.ok, true, JSON.stringify(started.result));
+        // Timing is only judged on a device that renders: an emulator under load drops to 30 Hz.
+        const health = `device rendering ${dump.frames.avgFps} fps of ${dump.frames.refreshHz} Hz, ${dump.frames.dropped} frames dropped`;
+        assert.ok(dump.frames.refreshHz >= 50 && dump.frames.avgFps >= 0.8 * dump.frames.refreshHz, `the device is too slow to judge animation timing (${health}); restart it`);
         assert.ok(dump.frames.count > 60, `${dump.frames.count} frames`);
         assert.ok(dump.lost === 0);
         expect('style:anim-box.translateX: 0 -> 120', 'anim-box.translateX: 0 -> 120', 'curve style:anim-box.translateX spring',
@@ -506,6 +510,7 @@ async function main() {
       await run(platform, 'touch', { phase: 'down', ...stealAt });
       await sleep(150);
       const stealHeld = (await run(platform, 'touchmap', { match: { testID: 'steal-card-button' } })).result.nodes[0];
+      const stealResponder = (await run(platform, 'pressstate', {})).result;
       await run(platform, 'touch', { phase: 'up', ...stealAt });
       await sleep(500);
       const c2 = await counts();
@@ -518,6 +523,8 @@ async function main() {
       check(`${platform}: native touches reach the right element, show pressed styles, and cancel fires nothing`, () => {
         assert.equal(down.result.ok, true, JSON.stringify(down.result));
         assert.equal(stealHeld.pressState, 'NOT_RESPONDER', 'the captured button never became the responder');
+        assert.equal(stealResponder.responderReadable, true, JSON.stringify(stealResponder));
+        assert.equal(stealResponder.responder && stealResponder.responder.testID, 'steal-card', `the plain View that captured is named natively: ${JSON.stringify(stealResponder.responder)}`);
         const btn = pressedBtn.find((n) => n.testID === 'press-card-button');
         const card = pressedBtn.find((n) => n.testID === 'press-card');
         assert.equal(btn.native.backgroundColor, '#2A44D0FF', 'the button shows its pressed style while held');
@@ -527,6 +534,58 @@ async function main() {
         assert.equal(d(c0, c1), '0,1,0,0', `the button got its press: ${c0} -> ${c1}`);
         assert.equal(d(c1, c2), '0,0,1,0', `the capturing card took its button's press: ${c1} -> ${c2}`);
         assert.equal(c3, c2, 'a cancelled touch fires no press');
+      });
+
+      const photoCover = (await run(platform, 'covered', { match: { testID: 'under-photo' }, all: true })).result;
+      check(`${platform}: a label under an opaque photo is reported hidden (or, where the platform cannot tell, maybe hidden)`, () => {
+        const n = (photoCover.nodes || []).find((x) => x.testID === 'under-photo');
+        assert.ok(n, JSON.stringify(photoCover));
+        const cv = n.coverage;
+        if (platform === 'ios') assert.ok(cv.opaque >= 0.99, JSON.stringify(cv));
+        else assert.ok(cv.opaque + (cv.unknown || 0) >= 0.99, JSON.stringify(cv));
+      });
+      const titles = (await run(platform, 'fits', { visibleOnly: false, match: { testID: 'title-*' } })).result.nodes;
+      check(`${platform}: text truncation follows the platform's own layout (one line in a tall box; shrink to fit)`, () => {
+        const stretched = titles.find((n) => n.testID === 'title-stretched');
+        const shrunk = titles.find((n) => n.testID === 'title-shrunk');
+        assert.equal(stretched && stretched.verdict, 'truncated', JSON.stringify(stretched));
+        const issue = stretched.issues.find((i) => i.kind === 'truncated');
+        assert.equal(issue.ellipsized, true, JSON.stringify(issue));
+        assert.equal(issue.ellipsisSource, 'native-layout', JSON.stringify(issue));
+        assert.notEqual(shrunk && shrunk.verdict, 'truncated', JSON.stringify(shrunk));
+      });
+
+      // The CLI's press, run as a user would: --at without a test id, and a test id whose middle is a child.
+      const { execFileSync } = require('child_process');
+      const cli = (...args) => {
+        try {
+          return { code: 0, out: execFileSync(process.execPath, [path.join(__dirname, '../packages/ui-tree-query-cli/bin/uitq.js'), ...args, '--port', String(PORT), '-d', `${APP},${platform}`], { encoding: 'utf8', env: process.env }) };
+        } catch (e) {
+          return { code: e.status, out: `${e.stdout || ''}${e.stderr || ''}` };
+        }
+      };
+      const atPress = cli('press', '--at', `${btnAt.x},${btnAt.y}`, '--cancel');
+      const idPress = cli('press', 'press-card', '--at', `${btnAt.x},${btnAt.y}`, '--cancel');
+      // While a trace records, uitq's own reads are stamped into it (to tell its drops from the app's).
+      await run(platform, 'trace', { action: 'start', tag: 'reads', max: 5000 });
+      await run(platform, 'layers', { at: btnAt });
+      await run(platform, 'trace', { action: 'stop', tag: 'reads' });
+      const readsDump = (await run(platform, 'trace', { action: 'dump', tag: 'reads' })).result;
+      const offscreen = cli('styles', '--testID', 'gesture-*', '--all', '--json');
+      const btnLayers = (await run(platform, 'layers', { at: btnAt })).result;
+      check(`${platform}: uitq's reads are stamped into running traces, styles --all includes off-screen elements`, () => {
+        assert.ok(readsDump.frames.uitqReads >= 1, JSON.stringify(readsDump.frames));
+        assert.ok((readsDump.nativeEvents || []).some((e) => e.name === 'uitq' && e.data && e.data.read === 'layers'), JSON.stringify(readsDump.nativeEvents));
+        assert.match(offscreen.out, /gesture-pad/, 'an element scrolled away is included');
+        if (platform === 'ios') assert.match(String(btnLayers.touch.source), /platform hit test/, JSON.stringify(btnLayers.touch.source));
+      });
+      check(`${platform}: press --at without a test id reports the touch, with no target verdict`, () => {
+        assert.equal(atPress.code, 0, atPress.out);
+        assert.doesNotMatch(atPress.out, /undefined|drawn over it|CONFLICT/, atPress.out);
+        assert.match(atPress.out, /handled by press-card-button/);
+      });
+      check(`${platform}: press on an element at a point inside it (its child) is not refused as covered`, () => {
+        assert.doesNotMatch(idPress.out, /is under|would press/, idPress.out);
       });
 
       // hitSlop: 10 pt right of the dot is outside its view but inside its slop.
@@ -577,6 +636,201 @@ async function main() {
         assert.ok(mounted, JSON.stringify(lateDump.nativeEvents));
         assert.ok(mounted.t - tapAt < 250, `mounted at ${mounted.t} ms, tapped at ~${tapAt} ms`);
         assert.ok((lateDump.series || []).some((x) => x.name === 'view:late-box.width'), 'its frame was sampled');
+      });
+
+      // Scrolls the main list so an element sits near the top of the screen (fixtures move as the
+      // example grows; "the end" is not a fixed place).
+      const scrollIntoView = async (id, top = 140) => {
+        const main = (await run(platform, 'measure', { visibleOnly: false, match: { testID: 'main' } })).result.joined.find((j) => j.native && j.native.scroll);
+        const el = (await run(platform, 'measure', { visibleOnly: false, match: { testID: id } })).result.joined.find((j) => j.native);
+        const offset = (main.native.contentOffset || { y: 0 }).y;
+        await run(platform, 'scroll', { testID: 'main', y: Math.max(0, offset + el.native.screenFrame.y - top) });
+        await sleep(600);
+      };
+      // Gestures, played natively, against what JS receives on the gesture pad.
+      await scrollIntoView('gesture-pad');
+      const padRect = async () => (await run(platform, 'measure', { visibleOnly: false, match: { testID: 'gesture-pad' } })).result.joined[0].native.screenVisibleRect;
+      const padLog = async () => JSON.parse((await run(platform, 'measure', { visibleOnly: false, match: { testID: 'gesture-log' } })).result.joined[0].text);
+      const reset = async () => {
+        await run(platform, 'tap', { testID: 'gesture-reset' });
+        await sleep(200);
+      };
+      const pad = await padRect();
+      const cy = pad.y + pad.h / 2, cx = pad.x + pad.w / 2;
+      await reset();
+      // Horizontal: on Android the vertical ScrollView around the pad takes any vertical movement
+      // past touch slop (onInterceptTouchEvent), as it would from a finger.
+      const from = { x: pad.x + 40, y: cy }, to = { x: pad.x + pad.w - 40, y: cy };
+      const swipeRes = (await run(platform, 'gesture', gestures.path([from, to], { duration: 300 }))).result;
+      await sleep(300);
+      const swipeLog = await padLog();
+      await reset();
+      const pinchRes = (await run(platform, 'gesture', gestures.pinch({ x: cx, y: cy }, { scale: 2, span: 80, duration: 400 }))).result;
+      await sleep(300);
+      const pinchLog = await padLog();
+      await reset();
+      const tapRes = (await run(platform, 'gesture', gestures.taps({ x: cx, y: cy }, { count: 2, interval: 120, hold: 60 }))).result;
+      await sleep(300);
+      const tapLog = await padLog();
+      check(`${platform}: a native swipe arrives as planned: path, speed and timing`, () => {
+        assert.equal(swipeRes.ok, true, JSON.stringify(swipeRes));
+        assert.equal(swipeLog.starts, 1);
+        assert.equal(swipeLog.ends, 1);
+        assert.ok(swipeLog.moves >= 10, `${swipeLog.moves} moves in 300 ms`);
+        assert.ok(Math.abs((swipeLog.lastX - swipeLog.firstX) - (to.x - from.x)) < 1.5, JSON.stringify(swipeLog));
+        assert.ok(Math.abs((swipeLog.lastY - swipeLog.firstY) - (to.y - from.y)) < 1.5, JSON.stringify(swipeLog));
+        assert.ok(Math.abs((swipeLog.lastT - swipeLog.firstT) - 300) < 20, `took ${swipeLog.lastT - swipeLog.firstT} ms`);
+      });
+      check(`${platform}: a native pinch is two fingers spreading to twice their distance`, () => {
+        assert.equal(pinchRes.ok, true, JSON.stringify(pinchRes));
+        assert.equal(pinchLog.maxFingers, 2);
+        assert.equal(pinchLog.starts, 2);
+        assert.equal(pinchLog.ends, 2);
+        assert.ok(Math.abs(pinchLog.firstSpread - 80) < 1.5, JSON.stringify(pinchLog));
+        assert.ok(Math.abs(pinchLog.lastSpread / pinchLog.firstSpread - 2) < 0.03, JSON.stringify(pinchLog));
+      });
+      check(`${platform}: a native double tap is two taps 120 ms apart`, () => {
+        assert.equal(tapRes.ok, true, JSON.stringify(tapRes));
+        assert.equal(tapLog.starts, 2);
+        assert.equal(tapLog.ends, 2);
+        assert.ok(tapLog.lastX === tapLog.firstX && tapLog.lastY === tapLog.firstY, `the finger moved: ${JSON.stringify(tapLog)}`);
+        assert.ok(tapLog.tapGaps.length === 1 && Math.abs(tapLog.tapGaps[0] - 120) <= 12, JSON.stringify(tapLog));
+      });
+
+      // Native recognizers: a double tap selects a word in a text field (both platforms), a pinch
+      // zooms a UIScrollView (iOS).
+      await scrollIntoView('gesture-words', 200);
+      const wordsRect = (await run(platform, 'measure', { visibleOnly: false, match: { testID: 'gesture-words' } })).result.joined[0].native.screenVisibleRect;
+      // The upper part: the fixture field pinned to the screen's bottom can cover its lower half.
+      const wordAt = { x: wordsRect.x + 34, y: wordsRect.y + 12 };
+      const wordLayers = (await run(platform, 'layers', { at: wordAt })).result;
+      const dblRes = (await run(platform, 'gesture', gestures.taps(wordAt, { count: 2, interval: 100, hold: 40 }))).result;
+      await sleep(700);
+      const words = (await run(platform, 'fits', { visibleOnly: false, match: { testID: 'gesture-words' } })).result.nodes.find((n) => n.testID === 'gesture-words');
+      await run(platform, 'blur', {});
+      await sleep(600);
+      check(`${platform}: a native double tap selects a word in a text field (the platform's own recognizer)`, () => {
+        assert.equal(dblRes.ok, true, JSON.stringify(dblRes));
+        assert.equal(wordLayers.touch.hit.testID, 'gesture-words', `the touch lands on ${JSON.stringify(wordLayers.touch.hit)}`);
+        const sel = words && words.input && words.input.selection;
+        assert.ok(sel && sel.start === 0 && sel.end >= 5, `selection ${JSON.stringify(sel)}`);
+      });
+      if (platform === 'ios') {
+        const zoomOf = async () => (await run(platform, 'measure', { visibleOnly: false, match: { testID: 'gesture-zoom' } })).result.joined.find((j) => j.native && j.native.scroll);
+        // Reset remounts the zoom view at 1x (pinching back cannot land exactly on 1x: UIScrollView
+        // follows a pinch only past a small threshold). Reset before and after.
+        await reset();
+        await scrollIntoView('gesture-zoom', 200);
+        const z = await zoomOf();
+        const zr = z.native.screenVisibleRect;
+        const zc = { x: zr.x + zr.w / 2, y: zr.y + zr.h / 2 };
+        const zoomFrom = z.native.zoomScale || 1;
+        const zoomRes = (await run(platform, 'gesture', gestures.pinch(zc, { scale: 2, span: 120, duration: 400 }))).result;
+        await sleep(500);
+        const z2 = await zoomOf();
+        await reset();
+        check(`${platform}: a native pinch zooms a UIScrollView about as far as the fingers spread`, () => {
+          assert.equal(zoomRes.ok, true, JSON.stringify(zoomRes));
+          assert.ok(Math.abs(zoomFrom - 1) < 0.05, `started at zoom ${zoomFrom}`);
+          assert.ok(z2.native.zoomScale > 1.7 && z2.native.zoomScale < 2.3, `zoomScale ${z2.native.zoomScale}`);
+        });
+      }
+
+      // A watched view inside a sliding Modal: sampled on both platforms (Android: its own window),
+      // and on iOS seen moving with the slide (the presentation tree), not jumping to its end.
+      await run(platform, 'trace', { action: 'start', tag: 'modal', max: 5000, watch: { ids: ['modal-box'], props: ['frame'] } });
+      await sleep(200);
+      await run(platform, 'tap', { testID: 'modal-open' });
+      await sleep(1200);
+      await run(platform, 'trace', { action: 'stop', tag: 'modal' });
+      const modalDump = (await run(platform, 'trace', { action: 'dump', tag: 'modal' })).result;
+      await run(platform, 'tap', { testID: 'modal-close' });
+      await sleep(900);
+      check(`${platform}: a trace samples a view inside a sliding Modal${platform === 'ios' ? ', frame by frame' : ''}`, () => {
+        const ys = (modalDump.series || []).find((x) => x.name === 'view:modal-box.y');
+        assert.ok(ys, `no series for modal-box: ${(modalDump.series || []).map((x) => x.name).join(', ')}`);
+        if (platform === 'ios') assert.ok(ys.samples >= 6 && ys.first - ys.last > 200, JSON.stringify(ys));
+      });
+
+      // Gesture Handler and native controls: the predicted receivers must be what a real tap fires.
+      await scrollIntoView('g-tap');
+      const rnghCounts = async () => JSON.parse((await run(platform, 'measure', { visibleOnly: false, match: { testID: 'rngh-counts' } })).result.joined[0].text);
+      const expectations = {
+        'g-tap': { receiver: 'rngh-tap', also: null, fires: { tap: 1 } },
+        'g-pan': { receiver: null, also: null, fires: {}, drag: 'pan' },
+        rb: { receiver: 'rb', also: 'rb-card', fires: { rb: 1, card: 1 } },
+        inner: { receiver: 'inner', also: 'rngh-tap', fires: { inner: 1, outerTap: 1 } },
+        pinpan: { receiver: 'pinpan', also: null, fires: { pinpan: 1 } },
+        sw: { receiver: 'sw', also: null, fires: { sw: 'toggled' } },
+      };
+      const rnghResults = {};
+      for (const id of Object.keys(expectations)) {
+        const j = (await run(platform, 'measure', { visibleOnly: false, match: { testID: id } })).result.joined.find((x) => x.native && x.native.screenVisibleRect);
+        const r = j.native.screenVisibleRect;
+        const at = { x: r.x + r.w / 2, y: r.y + r.h / 2 };
+        const before = await rnghCounts();
+        const touch = (await run(platform, 'layers', { at })).result.touch;
+        await run(platform, 'touch', { phase: 'down', ...at });
+        await sleep(70);
+        await run(platform, 'touch', { phase: 'up', ...at });
+        await sleep(600);
+        const after = await rnghCounts();
+        const fired = Object.fromEntries(Object.keys(after).filter((k) => after[k] !== before[k]).map((k) => [k, typeof after[k] === 'number' ? after[k] - before[k] : 'toggled']));
+        rnghResults[id] = { touch, fired };
+      }
+      const rnghMap = (await run(platform, 'touchmap', {})).result.nodes;
+      check(`${platform}: Gesture Handler and native controls: predicted receivers are what a real tap fires`, () => {
+        for (const [id, e] of Object.entries(expectations)) {
+          const { touch, fired } = rnghResults[id];
+          assert.deepEqual(fired, e.fires, `${id}: a real tap fired ${JSON.stringify(fired)}`);
+          const rec = touch.receiver;
+          // A scroll view "receives" a tap that nothing else takes, and fires nothing: the same outcome.
+          if (e.receiver === null) assert.ok(!rec || /ScrollView/.test(String(rec.type)), `${id}: predicted ${JSON.stringify(rec)}, but a tap fires nothing`);
+          else assert.ok(rec && (rec.testID === e.receiver || rec.decidedIn === e.receiver), `${id}: predicted ${JSON.stringify(rec)}`);
+          const also = touch.alsoFires;
+          if (e.also === null) assert.ok(!also, `${id}: predicted a second handler ${JSON.stringify(also)}`);
+          else assert.ok(also && (also.testID === e.also || also.decidedIn === e.also), `${id}: predicted second handler ${JSON.stringify(also)}`);
+          if (e.drag) assert.ok((touch.dragTakers || []).some((d) => d.gesture === e.drag), `${id}: drag takers ${JSON.stringify(touch.dragTakers)}`);
+        }
+        assert.ok(rnghMap.some((n) => n.testID === 'rb' && (n.handlers || []).includes('rngh:button')), 'the RectButton is listed by touches');
+      });
+      await run(platform, 'scroll', { testID: 'main', to: 'start' });
+
+      // Continuous scrolling over content, like a person: up and down without lifting, then a fling.
+      const mainOffset = async () => ((await run(platform, 'measure', { visibleOnly: false, match: { testID: 'main' } })).result.joined.find((j) => j.native && j.native.scroll).native.contentOffset || { y: 0 }).y;
+      const mainRect = (await run(platform, 'measure', { visibleOnly: false, match: { testID: 'main' } })).result.joined.find((j) => j.native && j.native.scroll).native.screenVisibleRect;
+      await run(platform, 'scroll', { testID: 'main', y: 1200 });
+      await sleep(500);
+      // A spot on content without touch handlers: the left gutter, away from the pad.
+      const spot = { x: mainRect.x + 8, y: mainRect.y + mainRect.h * 0.5 };
+      const o0 = await mainOffset();
+      const back = (await run(platform, 'gesture', gestures.moves(spot, 'up 25%, down 25%', mainRect, { repeat: 3, duration: 250 }))).result;
+      const o1 = await mainOffset();
+      await sleep(800);
+      const o2 = await mainOffset();
+      const flingPlan = gestures.path([{ x: spot.x, y: mainRect.y + mainRect.h * 0.7 }, { x: spot.x, y: mainRect.y + mainRect.h * 0.4 }], { duration: 120, release: 'fling' });
+      const f0 = await mainOffset();
+      await run(platform, 'gesture', flingPlan);
+      const f1 = await mainOffset();
+      await sleep(1500);
+      const f2 = await mainOffset();
+      await run(platform, 'scroll', { testID: 'main', to: 'start' });
+      check(`${platform}: continuous up and down scrolling ends near where it started, and a held release does not fling`, () => {
+        assert.equal(back.ok, true, JSON.stringify(back));
+        assert.ok(Math.abs(o1 - o0) < 40, `offset ${o0} -> ${o1}`);
+        // A fling coasts hundreds of points; Android's scroll view may settle a couple after a held release.
+        assert.ok(Math.abs(o2 - o1) < 8, `kept moving after a held release: ${o1} -> ${o2}`);
+      });
+      const ss = (await run(platform, 'scrollstate', {})).result;
+      const mainSS = (ss.scrollers || []).find((x) => x.testID === 'main');
+      const mainNow = await mainOffset();
+      check(`${platform}: scrollstate reports scroll views natively, with the offset measure reports`, () => {
+        assert.ok(mainSS, JSON.stringify(ss));
+        assert.ok(Math.abs(mainSS.offset.y - mainNow) < 1, `scrollstate ${mainSS.offset.y} vs measure ${mainNow}`);
+      });
+      check(`${platform}: a fast swipe released while moving flings the scroll view`, () => {
+        assert.ok(f1 - f0 > 100, `the swipe itself moved ${f1 - f0}`);
+        assert.ok(f2 - f1 > 30, `after release it moved ${f2 - f1}`);
       });
     }
     if (results.ios && results.android) {

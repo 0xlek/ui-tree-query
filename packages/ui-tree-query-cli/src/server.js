@@ -7,7 +7,7 @@ const { EventEmitter } = require('events');
 const { WebSocketServer } = require('ws');
 const { Registry, httpError } = require('./registry');
 
-const COMMANDS = new Set(['ping', 'tree', 'measure', 'fits', 'squeezed', 'testids', 'styles', 'screenshot', 'fps', 'trace', 'covered', 'layers', 'touchmap', 'touch', 'tap', 'scroll', 'focus', 'type', 'blur']);
+const COMMANDS = new Set(['ping', 'tree', 'measure', 'fits', 'squeezed', 'testids', 'styles', 'screenshot', 'fps', 'trace', 'covered', 'layers', 'touchmap', 'pressstate', 'scrollstate', 'touch', 'gesture', 'tap', 'scroll', 'focus', 'type', 'blur']);
 const WEB_ROOT = path.join(__dirname, '..', 'web');
 const STATIC = { '/': 'index.html', '/app.js': 'app.js', '/geometry.js': 'geometry.js', '/style.css': 'style.css' };
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8' };
@@ -192,6 +192,37 @@ function validateTouch(params) {
   return out;
 }
 
+/**
+ * {strokes: [{points: [{t, x, y, ease?}], cancel?}]}: shape and limits here, the rest (time order,
+ * easing names) in the app's core, which answers with the exact problem.
+ */
+function validateGesture(params) {
+  const strokes = params.strokes;
+  if (!Array.isArray(strokes) || !strokes.length) throw httpError(400, 'gesture needs strokes: [{points: [{t, x, y}]}]');
+  if (strokes.length > 10) throw httpError(400, 'at most 10 strokes');
+  for (const k of Object.keys(params)) if (k !== 'strokes') throw httpError(400, `Unknown gesture field "${k}"`);
+  const out = [];
+  for (const [i, s] of strokes.entries()) {
+    if (!s || typeof s !== 'object' || !Array.isArray(s.points) || !s.points.length) throw httpError(400, `strokes[${i}] needs points`);
+    if (s.points.length > 4000) throw httpError(400, `strokes[${i}] has more than 4000 points`);
+    const points = s.points.map((p, k) => {
+      const ok = p && ['t', 'x', 'y'].every((f) => typeof p[f] === 'number' && Number.isFinite(p[f]));
+      if (!ok) throw httpError(400, `strokes[${i}].points[${k}] needs numbers t, x, y`);
+      if (p.t < 0 || p.t > 120000) throw httpError(400, `strokes[${i}].points[${k}].t must be between 0 and 120000 ms`);
+      return p.ease === undefined ? { t: p.t, x: p.x, y: p.y } : { t: p.t, x: p.x, y: p.y, ease: String(p.ease) };
+    });
+    out.push(s.cancel ? { points, cancel: true } : { points });
+  }
+  return { strokes: out };
+}
+
+/** How long a gesture plays: the server waits that long plus the usual timeout for the answer. */
+function gestureMs(params) {
+  let end = 0;
+  for (const s of (params && params.strokes) || []) for (const p of s.points || []) end = Math.max(end, p.t);
+  return end;
+}
+
 function validateParams(params, cmd) {
   if (params == null) params = {};
   if (typeof params !== 'object' || Array.isArray(params)) throw httpError(400, 'params must be a JSON object');
@@ -200,6 +231,7 @@ function validateParams(params, cmd) {
   if (cmd === 'trace') return validateTrace(params);
   if (cmd === 'tap' || cmd === 'scroll') return validateAction(params, cmd);
   if (cmd === 'touch') return validateTouch(params);
+  if (cmd === 'gesture') return validateGesture(params);
   if (cmd === 'focus' || cmd === 'type' || cmd === 'blur') return validateTextInput(params, cmd);
   const out = {};
   if (params.diffsOnly !== undefined) {
@@ -221,6 +253,18 @@ function validateParams(params, cmd) {
     out.at = { x: at.x, y: at.y };
   }
   if (cmd === 'layers' && !out.at) throw httpError(400, 'layers needs at: {x, y}');
+  if (params.target !== undefined) {
+    if (typeof params.target !== 'string' || !params.target) throw httpError(400, 'target must be a test id');
+    out.target = params.target;
+  }
+  if (params.targetTag !== undefined) {
+    if (!Number.isInteger(params.targetTag) || params.targetTag < 0) throw httpError(400, 'targetTag must be a whole number');
+    out.targetTag = params.targetTag;
+  }
+  if (params.targetIndex !== undefined) {
+    if (!Number.isInteger(params.targetIndex) || params.targetIndex < 0) throw httpError(400, 'targetIndex must be a whole number');
+    out.targetIndex = params.targetIndex;
+  }
   if (params.min !== undefined) {
     if (typeof params.min !== 'number' || !(params.min >= 0 && params.min <= 1)) throw httpError(400, 'min must be a share from 0 to 1');
     out.min = params.min;
@@ -270,10 +314,11 @@ function createServer({ port = 8347, host = '127.0.0.1', timeoutMs = 10000, log 
     return new Promise((resolve, reject) => {
       const id = nextId++;
       const started = Date.now();
+      const limit = timeoutMs + (cmd === 'gesture' ? gestureMs(clean) : 0);
       const timer = setTimeout(() => {
         pending.delete(id);
-        reject(httpError(504, `${device.id} did not answer "${cmd}" within ${timeoutMs / 1000}s`));
-      }, timeoutMs);
+        reject(httpError(504, `${device.id} did not answer "${cmd}" within ${limit / 1000}s`));
+      }, limit);
       pending.set(id, {
         socket,
         done: (msg) => {

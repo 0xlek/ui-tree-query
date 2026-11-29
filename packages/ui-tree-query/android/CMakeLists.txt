@@ -17,6 +17,7 @@ find_package(ReactAndroid REQUIRED CONFIG)
 add_library(uitreequery SHARED
   ../cpp/Json.cpp
   ../cpp/Layers.cpp
+  ../cpp/Gesture.cpp
   ../cpp/Query.cpp
   ../cpp/Styles.cpp
   ../cpp/Fps.cpp
@@ -28,3 +29,5 @@ add_library(uitreequery SHARED
 target_include_directories(uitreequery PRIVATE ../cpp)
 target_link_libraries(uitreequery ReactAndroid::jsi)
 target_link_options(uitreequery PRIVATE "-Wl,-z,max-page-size=16384")
+# Debug app builds compile at -O0; the core runs while the app does and is about ten times faster optimised.
+target_compile_options(uitreequery PRIVATE -O2)

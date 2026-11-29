@@ -3,7 +3,7 @@
 // Everything here touches objects owned by the app, so every read is guarded and output is bounded:
 // the walker must never throw, hang, or change what the app renders.
 (function () {
-  var MAX_NODES = 20000;
+  var MAX_NODES = 50000;  // past this the walk reports "truncated", which the CLI treats as no answer
   var MAX_KEYS = 100;
   var MAX_ITEMS = 100;
   var MAX_STRING = 2000;
@@ -101,6 +101,10 @@
         for (var j = 0; j < keys.length && count < MAX_KEYS; j++) {
           var k = keys[j];
           if (k === 'children' || k.charAt(0) === '_') continue;
+          // Accessors are app code (a Reanimated shared value's .value reads the UI runtime from
+          // here): never call them.
+          var desc = Object.getOwnPropertyDescriptor(v, k);
+          if (desc && (desc.get || desc.set)) continue;
           var value = json(read(v, k), depth + 1, seen);
           if (value !== undefined) {
             out[k] = value;
@@ -207,7 +211,9 @@
         kind: kind,
         type: name(read(f, 'type'), 0),
         tag: typeof nativeTag === 'number' && isFinite(nativeTag) ? nativeTag : null,
-        props: kind === 6 ? null : json(props, 0, []),
+        // Only host views' props are used (layout, style, test ids, handlers). Composite components
+        // can hold app data (lists, stores, navigation state): copying it costs JS-thread time.
+        props: kind === 5 ? json(props, 0, []) : null,
         text: kind === 6 ? text(props) : null,
         rect: kind === 5 ? rect(sn, true) : null,
         box: kind === 5 ? rect(sn, false) : null,

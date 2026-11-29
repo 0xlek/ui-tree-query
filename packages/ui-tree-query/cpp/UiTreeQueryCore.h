@@ -53,6 +53,17 @@ void UiTreeQueryTraceSetPixel(double pt);
 /// A watched view started (mounted, or a recycled view now carries the id) or stopped being on screen.
 void UiTreeQueryTraceMounted(int index);
 void UiTreeQueryTraceUnmounted(int index);
+/// uitq's own read of the screen (a snapshot, a React walk) during a recording, ending now: uiMs on
+/// the main thread, jsMs on the JS thread (negative = not measured). Lets drops be put down to it.
+void UiTreeQueryTraceToolRead(const char *what, double uiMs, double jsMs);
+// Gestures (Gesture.cpp): fingers as timed strokes, played by the platform on its display clock.
+/// Parses {strokes: [{points: [{t, x, y, ease?}], cancel?}]}; NULL with a malloc'd *errorOut when invalid.
+void *UiTreeQueryGestureCreate(const char *json, char **errorOut);
+/// What happened up to elapsedMs: malloc'd {"actions": [{type, t, pointer, tapCount, fingers}], "done"}.
+char *UiTreeQueryGestureStep(void *player, double elapsedMs);
+double UiTreeQueryGestureDuration(void *player);
+void UiTreeQueryGestureFree(void *player);
+
 /// 1 while any trace recording runs (the platform samples watched views on each vsync).
 int UiTreeQueryTraceRunning(void);
 /// Reports how long one sampler tick took on the main thread (shown as "sampler" in trace dumps).

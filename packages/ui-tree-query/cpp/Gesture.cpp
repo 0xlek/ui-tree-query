@@ -1,0 +1,260 @@
+#include "Gesture.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+
+namespace uitq::gesture {
+
+namespace {
+
+constexpr size_t kMaxStrokes = 10;
+constexpr size_t kMaxPoints = 4000;
+constexpr double kMaxDuration = 120000;
+// Double tap: like UIKit and Android's GestureDetector, a tap that starts soon after the previous
+// tap ended, near where it was, counts as its next tap.
+constexpr double kTapMaxMs = 500, kTapSlop = 20, kDoubleTapGapMs = 350, kDoubleTapSlop = 40;
+
+double ease(Ease e, double u) {
+  switch (e) {
+    case Ease::In: return u * u;
+    case Ease::Out: return 1 - (1 - u) * (1 - u);
+    case Ease::InOut: return u * u * (3 - 2 * u);
+    default: return u;
+  }
+}
+
+bool tapLike(const Stroke &s) {
+  if (s.cancel || s.end() - s.start() > kTapMaxMs) return false;
+  const Point &a = s.points.front();
+  for (auto &p : s.points) if (std::hypot(p.x - a.x, p.y - a.y) > kTapSlop) return false;
+  return true;
+}
+
+}  // namespace
+
+bool parse(const Json &spec, Plan &out, std::string &error) {
+  out = Plan{};
+  const Json *strokes = spec.get("strokes");
+  if (!strokes || !strokes->isArr() || strokes->a.empty()) { error = "gesture needs strokes: [{points: [{t, x, y}]}]"; return false; }
+  if (strokes->a.size() > kMaxStrokes) { error = "at most 10 strokes"; return false; }
+  for (size_t i = 0; i < strokes->a.size(); i++) {
+    const Json &sj = strokes->a[i];
+    const Json *pts = sj.get("points");
+    std::string where = "strokes[" + std::to_string(i) + "]";
+    if (!pts || !pts->isArr() || pts->a.empty()) { error = where + " needs points"; return false; }
+    if (pts->a.size() > kMaxPoints) { error = where + " has more than 4000 points"; return false; }
+    Stroke s;
+    for (size_t k = 0; k < pts->a.size(); k++) {
+      const Json &pj = pts->a[k];
+      auto num = [&](const char *key, double &v) {
+        const Json *n = pj.get(key);
+        if (!n || !n->isNum() || !std::isfinite(n->n)) return false;
+        v = n->n;
+        return true;
+      };
+      Point p;
+      if (!num("t", p.t) || !num("x", p.x) || !num("y", p.y)) { error = where + ".points[" + std::to_string(k) + "] needs numbers t, x, y"; return false; }
+      if (p.t < 0 || p.t > kMaxDuration) { error = where + ": t must be between 0 and 120000 ms"; return false; }
+      if (!s.points.empty() && p.t < s.points.back().t) { error = where + ": points must be in time order"; return false; }
+      if (const Json *e = pj.get("ease")) {
+        if (!e->isStr()) { error = where + ": ease must be a string"; return false; }
+        if (e->s == "linear") p.ease = Ease::Linear;
+        else if (e->s == "ease-in") p.ease = Ease::In;
+        else if (e->s == "ease-out") p.ease = Ease::Out;
+        else if (e->s == "ease-in-out") p.ease = Ease::InOut;
+        else { error = where + ": ease must be linear, ease-in, ease-out or ease-in-out"; return false; }
+      }
+      s.points.push_back(p);
+    }
+    if (const Json *c = sj.get("cancel")) s.cancel = c->t == Json::T::Bool && c->b;
+    out.strokes.push_back(std::move(s));
+    out.duration = std::max(out.duration, out.strokes.back().end());
+  }
+  // Tap counts, in start order.
+  std::vector<size_t> order(out.strokes.size());
+  for (size_t i = 0; i < order.size(); i++) order[i] = i;
+  std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return out.strokes[a].start() < out.strokes[b].start(); });
+  for (size_t oi = 0; oi < order.size(); oi++) {
+    Stroke &s = out.strokes[order[oi]];
+    if (!tapLike(s)) continue;
+    const Stroke *prev = nullptr;
+    for (size_t oj = 0; oj < oi; oj++) {
+      const Stroke &c = out.strokes[order[oj]];
+      if (c.end() <= s.start() && (!prev || c.end() > prev->end())) prev = &c;
+    }
+    if (prev && tapLike(*prev) && s.start() - prev->end() <= kDoubleTapGapMs &&
+        std::hypot(s.points.front().x - prev->points.front().x, s.points.front().y - prev->points.front().y) <= kDoubleTapSlop) {
+      s.tapCount = prev->tapCount + 1;
+    }
+  }
+  return true;
+}
+
+void positionAt(const Stroke &s, double t, double &x, double &y) {
+  const auto &p = s.points;
+  if (t <= p.front().t) { x = p.front().x; y = p.front().y; return; }
+  if (t >= p.back().t) { x = p.back().x; y = p.back().y; return; }
+  size_t k = 1;
+  while (k < p.size() && p[k].t < t) k++;
+  const Point &a = p[k - 1], &b = p[k];
+  double span = b.t - a.t;
+  double u = span > 0 ? ease(b.ease, (t - a.t) / span) : 1;
+  x = a.x + (b.x - a.x) * u;
+  y = a.y + (b.y - a.y) * u;
+}
+
+Player::Player(Plan p) : plan_(std::move(p)), state_(plan_.strokes.size(), 0) {}
+
+double Player::nextEventTime() const {
+  double next = -1;
+  for (size_t i = 0; i < plan_.strokes.size(); i++) {
+    const Stroke &s = plan_.strokes[i];
+    double t = state_[i] == 0 ? s.start() : state_[i] == 1 ? s.end() : -1;
+    if (t >= 0 && (next < 0 || t < next)) next = t;
+  }
+  return next;
+}
+
+std::vector<Finger> Player::fingersAt(double t, int includeEnding) const {
+  std::vector<Finger> out;
+  for (size_t i = 0; i < plan_.strokes.size(); i++) {
+    if (state_[i] != 1 && int(i) != includeEnding) continue;
+    Finger f;
+    f.id = int(i) + 1;
+    positionAt(plan_.strokes[i], t, f.x, f.y);
+    out.push_back(f);
+  }
+  return out;
+}
+
+std::vector<Action> Player::step(double elapsed) {
+  std::vector<Action> out;
+  // Downs and ends due by now, in time order (an end before a down at the same time: a finger
+  // lifts before the next tap lands).
+  struct Due { double t; int type; size_t stroke; };  // type 0 end, 1 down
+  std::vector<Due> due;
+  for (size_t i = 0; i < plan_.strokes.size(); i++) {
+    const Stroke &s = plan_.strokes[i];
+    if (state_[i] == 0 && s.start() <= elapsed) due.push_back({s.start(), 1, i});
+    if (state_[i] != 2 && s.end() <= elapsed) due.push_back({s.end(), 0, i});
+  }
+  std::stable_sort(due.begin(), due.end(), [](const Due &a, const Due &b) { return a.t != b.t ? a.t < b.t : a.type < b.type; });
+  // An end and a down for the same stroke at the same time: the down comes first.
+  for (size_t k = 0; k + 1 < due.size(); k++) {
+    if (due[k].stroke == due[k + 1].stroke && due[k].type == 0 && due[k + 1].type == 1) std::swap(due[k], due[k + 1]);
+  }
+  for (auto &d : due) {
+    const Stroke &s = plan_.strokes[d.stroke];
+    Action a;
+    a.t = d.t;
+    a.pointer = int(d.stroke) + 1;
+    a.tapCount = s.tapCount;
+    if (d.type == 1) {
+      state_[d.stroke] = 1;
+      a.type = Action::Down;
+      a.fingers = fingersAt(d.t, -1);
+    } else {
+      // The fingers reach the end of the stroke while still down (a move there), then this one lifts:
+      // detectors that ignore the lift's position (Android's ScaleGestureDetector) see the full path.
+      if (d.t > lastStep_) {
+        Action m;
+        m.type = Action::Move;
+        m.t = d.t;
+        m.fingers = fingersAt(d.t, -1);
+        if (!m.fingers.empty()) out.push_back(std::move(m));
+        lastStep_ = d.t;
+      }
+      a.type = s.cancel ? Action::Cancel : Action::Up;
+      a.fingers = fingersAt(d.t, int(d.stroke));
+      state_[d.stroke] = 2;
+      emittedEnds_++;
+    }
+    out.push_back(std::move(a));
+  }
+  // Where the fingers still down are now: reported on every frame while any finger is down, moved
+  // or not, as a digitizer does. A finger held still keeps producing samples, so velocity trackers
+  // see it stop (a release after a hold does not fling) instead of remembering the last motion.
+  std::vector<Finger> now = fingersAt(elapsed, -1);
+  bool sameInstantAsLast = !out.empty() && out.back().t == elapsed;
+  if (!now.empty() && elapsed > lastStep_ && !sameInstantAsLast) {
+    Action a;
+    a.type = Action::Move;
+    a.t = elapsed;
+    a.fingers = now;
+    out.push_back(std::move(a));
+  }
+  lastStep_ = elapsed;
+  return out;
+}
+
+Json actionJson(const Action &a) {
+  static const char *names[] = {"down", "move", "up", "cancel"};
+  Json j = Json::object();
+  j.set("type", Json::string(names[a.type]));
+  j.set("t", Json::number(std::round(a.t * 100) / 100));
+  if (a.type != Action::Move) {
+    j.set("pointer", Json::number(a.pointer));
+    j.set("tapCount", Json::number(a.tapCount));
+  }
+  Json fs = Json::array();
+  for (auto &f : a.fingers) {
+    Json o = Json::object();
+    o.set("id", Json::number(f.id));
+    o.set("x", Json::number(f.x));
+    o.set("y", Json::number(f.y));
+    fs.push(std::move(o));
+  }
+  j.set("fingers", std::move(fs));
+  return j;
+}
+
+} // namespace uitq::gesture
+
+// ---- C ABI ------------------------------------------------------------------------------------------
+
+namespace {
+char *copyOut(const std::string &s) {
+  char *buf = static_cast<char *>(std::malloc(s.size() + 1));
+  if (buf) std::memcpy(buf, s.c_str(), s.size() + 1);
+  return buf;
+}
+}  // namespace
+
+extern "C" void *UiTreeQueryGestureCreate(const char *json, char **errorOut) {
+  if (errorOut) *errorOut = nullptr;
+  std::string error;
+  uitq::Json spec;
+  try {
+    spec = uitq::Json::parse(json ? json : "");
+  } catch (...) {
+    if (errorOut) *errorOut = copyOut("gesture is not valid JSON");
+    return nullptr;
+  }
+  uitq::gesture::Plan plan;
+  if (!uitq::gesture::parse(spec, plan, error)) {
+    if (errorOut) *errorOut = copyOut(error);
+    return nullptr;
+  }
+  return new uitq::gesture::Player(std::move(plan));
+}
+
+extern "C" char *UiTreeQueryGestureStep(void *player, double elapsedMs) {
+  auto *p = static_cast<uitq::gesture::Player *>(player);
+  if (!p) return copyOut("{\"actions\":[],\"done\":true}");
+  uitq::Json out = uitq::Json::object();
+  uitq::Json actions = uitq::Json::array();
+  for (auto &a : p->step(elapsedMs)) actions.push(uitq::gesture::actionJson(a));
+  out.set("actions", std::move(actions));
+  out.set("done", uitq::Json::boolean(p->done()));
+  out.set("next", uitq::Json::number(p->nextEventTime()));
+  return copyOut(out.dump());
+}
+
+extern "C" double UiTreeQueryGestureDuration(void *player) {
+  auto *p = static_cast<uitq::gesture::Player *>(player);
+  return p ? p->plan().duration : 0;
+}
+
+extern "C" void UiTreeQueryGestureFree(void *player) { delete static_cast<uitq::gesture::Player *>(player); }

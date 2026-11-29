@@ -35,6 +35,12 @@ object UiTreeQueryCore {
   external fun traceSetScreen(width: Double, height: Double)
   external fun traceSamplerCost(nanoseconds: Double)
   external fun traceSetPixel(pt: Double)
+  external fun traceToolRead(what: String, uiMs: Double, jsMs: Double)
+  external fun traceNativeEvent(index: Int, name: String, json: String)
+  /** Throws IllegalArgumentException with the reason when the gesture is invalid. */
+  external fun gestureCreate(json: String): Long
+  external fun gestureStep(handle: Long, elapsedMs: Double): String
+  external fun gestureFree(handle: Long)
   external fun traceMounted(index: Int)
   external fun traceUnmounted(index: Int)
 

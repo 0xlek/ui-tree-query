@@ -4,9 +4,27 @@
 const fs = require('fs');
 const path = require('path');
 const { parseArgs } = require('util');
+const gestures = require('../src/gestures');
 const { spawn } = require('child_process');
 const { createServer } = require('../src/server');
-const { query, api } = require('../src/client');
+const { query: rawQuery, api } = require('../src/client');
+const { incomplete } = require('../src/complete');
+
+// Commands answered from the React walk: an answer built from a failed or partial walk must never
+// read as a pass. Such a reply stops the command (exit 2: "could not judge") before any verdict is
+// printed; with --json it is printed, marked "incomplete", and also exits 2.
+class Incomplete extends Error {}
+let jsonOutput = false;
+async function query(args) {
+  const res = await rawQuery(args);
+  const why = incomplete(args.cmd, res);
+  if (why) {
+    if (!jsonOutput || args.internal) throw new Incomplete(`${res.device || 'the app'} could not give a complete answer to "${args.cmd}": ${why}`);
+    res.incomplete = why;
+    process.exitCode = 2;
+  }
+  return res;
+}
 const format = require('../src/format');
 const { parseReference, referenceScreen, referenceParents, appFrames, compare, allowNodes, glob } = require('../src/compare');
 const { compareStyles, deltaE, flatten: flattenStyle } = require('../src/styles');
@@ -35,13 +53,15 @@ Commands
   squeezed    Only nodes that do not fit (--wraps also lists text that wraps). --allow 'glob[=verdict]'
               (repeatable, matches testID or text) counts intended issues instead of listing them;
               with --allow, anything left makes the command exit 1
-  styles      Declared (React) vs rendered (native) styles per element: colors, borders, radii,
+  styles      Declared (React) vs rendered (native) styles per element (--all: also off-screen ones): colors, borders, radii,
               shadows, opacity, blend modes, blur / Liquid Glass effects, SVG fills and strokes, text
               font and color. --diffs shows only properties where the two disagree
   pixel       The color on screen: uitq pixel <x> <y>, or uitq pixel --testID <id> (inside its corner)
   testids     Every test id on screen (React and native), top to bottom; --plain prints one id per line
-  tap         Press an element like a user would: uitq tap <testID> [--index n]
-              (calls the onPress of the element or its nearest pressable ancestor)
+  tap         Call an element's onPress: uitq tap <testID> [--index n] [--force]
+              (the element's or its nearest pressable ancestor's). Refused when a user could not reach
+              it now (off screen, hidden, under the keyboard or another view) unless --force; warns when
+              a finger at its middle would reach something else. \`uitq press\` touches it like a finger.
   scroll      Scroll a ScrollView: uitq scroll <testID> [--to end|start] [--x n] [--y n] [--dx n] [--dy n] [--animated]
               (--x/--y are offsets from the top; --dx/--dy scroll by an amount from where it is, negative = back)
               (onScroll fires on both platforms; Android fires no momentum-end events for it)
@@ -73,6 +93,20 @@ Commands
               --cancel ends with a cancelled touch (no onPress). Exits 1 when another element took the touch.
               An element under a sheet or scrim is not pressed (the cover would fire) unless --cancel or --force.
               While a trace records, styles are not read (the reads would take the UI thread).
+              --taps 2 [--interval 120] taps twice like a finger (a double tap), played natively.
+  swipe       A finger moving like a person's, played natively at display rate:
+                uitq swipe --from x,y --to x,y | --path "x,y x,y x,y" [--duration 300] [--ease linear|ease-in|ease-out|ease-in-out]
+                uitq swipe <testID> --moves "up 50%, down 50%" [--repeat 3] [--duration 300 (each move)]
+              --release fling (default for paths) lifts while moving, so a scroll view keeps going; hold
+              (default for --moves) stops --hold-end ms (150) first. --hold-start ms presses before moving.
+              Moves are percent of the element's visible size (or of the screen) or pt/dp. Prints how each
+              scroll view under the finger moved, and how far it kept going after release.
+  pinch       Two fingers: uitq pinch [<testID>] [--at x,y] [--scale 2] [--span pt] [--rotate deg] [--duration 400]
+              scale > 1 spreads (zoom in), < 1 pinches. --span (start distance) defaults to at least 180, since
+              Android ignores fingers closer than about 27 mm. Prints the element's frame before and after.
+  gesture     Any fingers as timed strokes (JSON): uitq gesture '{"strokes":[{"points":[{"t":0,"x":200,"y":600},
+              {"t":300,"x":200,"y":200,"ease":"ease-out"}]}]}' | --file path. Up to 10 fingers; overlapping
+              strokes are fingers down together; a stroke that ends with "cancel": true is cancelled.
   touches     Every element with touch handlers and who a touch reaches, pressed where the element itself
               takes it (not a nested button): conflicts such as a card that takes its button's press;
               disabled elements and elements under a sheet are listed, not conflicts; missing a11y role or
@@ -199,6 +233,22 @@ async function main() {
       cancel: { type: 'boolean', default: false },
       force: { type: 'boolean', default: false },
       dx: { type: 'string' },
+      taps: { type: 'string' },
+      interval: { type: 'string' },
+      from: { type: 'string' },
+      to: { type: 'string' },
+      path: { type: 'string' },
+      moves: { type: 'string' },
+      repeat: { type: 'string' },
+      duration: { type: 'string' },
+      ease: { type: 'string' },
+      release: { type: 'string' },
+      'hold-start': { type: 'string' },
+      'hold-end': { type: 'string' },
+      scale: { type: 'string' },
+      span: { type: 'string' },
+      rotate: { type: 'string' },
+      file: { type: 'string' },
       dy: { type: 'string' },
       verify: { type: 'boolean', default: false },
       min: { type: 'string' },
@@ -215,6 +265,7 @@ async function main() {
     },
   });
   const cmd = positionals[0];
+  jsonOutput = !!o.json;
   const device = o.device && o.device.length ? o.device.join(',') : undefined;
   if (!/^\d+$/.test(o.port) || Number(o.port) < 1 || Number(o.port) > 65535) throw new Error('--port must be a number from 1 to 65535');
   const port = Number(o.port);
@@ -335,7 +386,7 @@ async function main() {
     return console.log(traceFmt.list(result, format.c));
   }
 
-  if (cmd === 'layers' || cmd === 'covered' || cmd === 'press' || cmd === 'touches') {
+  if (cmd === 'layers' || cmd === 'covered' || cmd === 'press' || cmd === 'touches' || cmd === 'swipe' || cmd === 'pinch' || cmd === 'gesture') {
     const waitMs = Number(o.wait) * 1000;
     const ask = (c, params, dev = device) => query({ port, device: dev, cmd: c, params, waitMs });
     const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -345,9 +396,16 @@ async function main() {
       return { x: Number(m[1]), y: Number(m[2]) };
     };
     // The middle of the visible part of the element with this exact test id.
+    // Several elements with one test id (list rows): refuse to guess; --index picks one.
+    const pick = (list, id) => {
+      if (list.length > 1 && o.index === undefined) {
+        throw new Error(`${list.length} elements have testID "${id}"; add --index 0..${list.length - 1} to choose one`);
+      }
+      return list[o.index !== undefined ? wholeNumber(o.index, '--index') : 0];
+    };
     const centerOf = async (id) => {
       const m = await ask('measure', { visibleOnly: false, match: { testID: id } });
-      const j = ((m.result && m.result.joined) || []).find((x) => x.native && (x.native.screenVisibleRect || x.native.screenFrame));
+      const j = pick(((m.result && m.result.joined) || []).filter((x) => x.native && (x.native.screenVisibleRect || x.native.screenFrame)), id);
       if (!j) throw new Error(`No element with testID "${id}" and a native view`);
       // Only the visible part can be touched: a finger cannot reach an element below the fold.
       const r = j.native.screenVisibleRect;
@@ -357,6 +415,155 @@ async function main() {
       }
       return { at: { x: r.x + r.w / 2, y: r.y + r.h / 2 }, node: j, device: m.device };
     };
+
+    // Scroll views under a point, with their offsets: what a swipe there moves.
+    const scrollersAt = async (pt, dev) => {
+      const m = await ask('measure', { visibleOnly: false }, dev);
+      const nodes = (m.result && m.result.joined) || [];
+      const seen = new Set();
+      return nodes.filter((n) => n.native && n.native.scroll && /ScrollView|FlatList|SectionList|RecyclerView/i.test(String(n.type || '')) && n.native.screenVisibleRect && (() => {
+        const r = n.native.screenVisibleRect;
+        return pt.x >= r.x && pt.y >= r.y && pt.x < r.x + r.w && pt.y < r.y + r.h;
+      })()).filter((n) => {
+        // One native scroll view can be listed under several React hosts: keep it once.
+        const key = JSON.stringify(n.native.screenFrame);
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      }).map((n) => ({ id: n.testID || n.type, tag: n.tag, offset: n.native.contentOffset || { x: 0, y: 0 } }));
+    };
+    const r1 = (v) => Math.round(v * 10) / 10;
+    // Plays a gesture natively and reports what moved: scroll offsets before, right after the
+    // fingers lift, and once any fling has settled; the target's frame before and after.
+    const play = async (spec, { start, target, dev = device } = {}) => {
+      const waitMs = Number(o.wait) * 1000;
+      const first = await ask('ping', {}, dev);
+      const d = first.device || dev;
+      const before = start ? await scrollersAt(start, d) : [];
+      const frameOf = async () => {
+        if (!target) return null;
+        const m = await ask('measure', { visibleOnly: false, match: { testID: target } }, d);
+        const j = pick(((m.result && m.result.joined) || []).filter((x) => x.native), target);
+        return j ? j.native.screenFrame : null;
+      };
+      const frameBefore = await frameOf();
+      const res = await query({ port, device: d, cmd: 'gesture', params: spec, waitMs });
+      const r = res.result || {};
+      if (r.ok !== true) throw new Error(r.error || res.error || 'gesture failed');
+      // Polled while content flings: the native-only scroll state, not a full tree read.
+      const offsets = async () => {
+        if (!start) return [];
+        const sc = ((await ask('scrollstate', {}, d)).result || {}).scrollers || [];
+        return before.map((b) => {
+          const m = sc.find((x) => x.tag === b.tag) || sc.find((x) => b.id && x.testID === b.id);
+          return m ? { ...b, offset: m.offset } : b;
+        });
+      };
+      const atRelease = await offsets();
+      let settled = atRelease;
+      for (let waited = 0; before.length && waited < 3000; waited += 120) {
+        await sleepMs(120);
+        const next = await offsets();
+        const same = next.length === settled.length && next.every((n, i) => Math.abs(n.offset.y - settled[i].offset.y) < 0.5 && Math.abs(n.offset.x - settled[i].offset.x) < 0.5);
+        settled = next;
+        if (same) break;
+      }
+      const frameAfter = await frameOf();
+      return { device: res.device, gesture: r, scroll: before.map((b) => {
+        const rel = atRelease.find((x) => x.tag === b.tag);
+        const end = settled.find((x) => x.tag === b.tag);
+        return { id: b.id, before: b.offset, atRelease: rel && rel.offset, after: end && end.offset };
+      }), frame: target ? { before: frameBefore, after: frameAfter } : undefined };
+    };
+    const playLines = (r, what) => {
+      const { c } = format;
+      const lines = [`${r.device} · ${what} · ${r.gesture.durationMs} ms, ${r.gesture.events} touch events over ${r.gesture.frames} frames`];
+      for (const s of r.scroll) {
+        if (!s.after) continue;
+        const dy = s.after.y - s.before.y, dx = s.after.x - s.before.x;
+        const fling = s.atRelease ? Math.hypot(s.after.x - s.atRelease.x, s.after.y - s.atRelease.y) : 0;
+        lines.push(`  ${c.cyan(s.id)} scrolled ${dx ? `x ${r1(s.before.x)} → ${r1(s.after.x)} ` : ''}y ${r1(s.before.y)} → ${r1(s.after.y)}${dy || dx ? '' : c.dim(' (did not move)')}${fling >= 1 ? c.dim(` · kept moving ${r1(fling)} after release`) : ''}`);
+      }
+      if (r.frame && r.frame.before && r.frame.after) {
+        const b = r.frame.before, a = r.frame.after;
+        lines.push(`  frame ${r1(b.x)},${r1(b.y)} ${r1(b.w)}×${r1(b.h)} → ${r1(a.x)},${r1(a.y)} ${r1(a.w)}×${r1(a.h)}${b.w ? ` (scale ${r1((a.w / b.w) * 100) / 100})` : ''}`);
+      }
+      return lines.join('\n');
+    };
+    const num = (v, flag, dflt) => {
+      if (v === undefined) return dflt;
+      if (!/^-?\d*\.?\d+$/.test(v)) throw new Error(`${flag} must be a number`);
+      return Number(v);
+    };
+    // The element (its visible part) or the screen: where a gesture starts and what "50%" means.
+    const areaOf = async (id) => {
+      if (id) {
+        const c = await centerOf(id);
+        const r = c.node.native.screenVisibleRect;
+        return { at: c.at, rect: r, device: c.device };
+      }
+      const l = await ask('layers', { at: { x: 1, y: 1 } });
+      const sc = l.result && l.result.screen;
+      if (!(sc && sc.w > 0 && sc.h > 0)) throw new Error('the app did not report its screen size; pass a test id or --at x,y');
+      return { at: { x: sc.w / 2, y: sc.h / 2 }, rect: { x: 0, y: 0, w: sc.w, h: sc.h }, device: l.device };
+    };
+
+    if (cmd === 'gesture') {
+      const text = o.file ? require('fs').readFileSync(o.file, 'utf8') : positionals[1];
+      if (!text) throw new Error("Usage: uitq gesture '{\"strokes\":[{\"points\":[{\"t\":0,\"x\":200,\"y\":600},{\"t\":300,\"x\":200,\"y\":200}]}]}' | --file path");
+      let spec;
+      try { spec = JSON.parse(text); } catch { throw new Error('the gesture is not valid JSON'); }
+      const start = spec.strokes && spec.strokes[0] && spec.strokes[0].points && spec.strokes[0].points[0];
+      const r = await play(spec, { start: start && { x: start.x, y: start.y } });
+      if (o.json) return console.log(JSON.stringify(r, null, 2));
+      return console.log(playLines(r, `gesture, ${spec.strokes.length} finger stroke${spec.strokes.length === 1 ? '' : 's'}`));
+    }
+
+    if (cmd === 'swipe') {
+      const id = positionals[1] || o.testID;
+      const opts = {
+        duration: num(o.duration, '--duration', 300),
+        ease: o.ease,
+        release: o.release || (o.moves ? 'hold' : 'fling'),
+        holdStart: num(o['hold-start'], '--hold-start', 0),
+        holdEnd: num(o['hold-end'], '--hold-end', 150),
+      };
+      let spec, start, what;
+      if (o.moves) {
+        const area = await areaOf(id);
+        start = o.at ? gestures.point(o.at, '--at') : area.at;
+        spec = gestures.moves(start, o.moves, area.rect, { ...opts, repeat: num(o.repeat, '--repeat', 1), ease: o.ease || 'ease-in-out' });
+        what = `moves "${o.moves}"${o.repeat ? ` × ${o.repeat}` : ''} from ${r1(start.x)},${r1(start.y)}, release ${opts.release}`;
+      } else {
+        const pts = o.path ? o.path.trim().split(/\s+/).map((t) => gestures.point(t, '--path')) : [];
+        if (!pts.length) {
+          if (!o.from && !id) throw new Error('Usage: uitq swipe --from x,y --to x,y | --path "x,y x,y ..." | <testID> --moves "up 50%, down 50%" [--repeat n]');
+          const from = o.from ? gestures.point(o.from, '--from') : (await areaOf(id)).at;
+          if (!o.to) throw new Error('--to x,y is required with --from or a test id');
+          pts.push(from, gestures.point(o.to, '--to'));
+        }
+        start = pts[0];
+        spec = gestures.path(pts, opts);
+        what = `swipe ${pts.map((p) => `${r1(p.x)},${r1(p.y)}`).join(' → ')} in ${opts.duration} ms (${opts.ease || 'linear'}), release ${opts.release}`;
+      }
+      const r = await play(spec, { start });
+      if (o.json) return console.log(JSON.stringify({ ...r, spec }, null, 2));
+      return console.log(playLines(r, what));
+    }
+
+    if (cmd === 'pinch') {
+      const id = positionals[1] || o.testID;
+      const area = await areaOf(id);
+      const center = o.at ? gestures.point(o.at, '--at') : area.at;
+      // Android's ScaleGestureDetector ignores fingers closer than about 27 mm (~170 dp): start and
+      // end at least 180 apart unless --span says otherwise.
+      const scaleArg = num(o.scale, '--scale', 2);
+      const span = num(o.span, '--span', Math.max(180 / Math.min(1, scaleArg), Math.min(area.rect.w, area.rect.h) * 0.45));
+      const spec = gestures.pinch(center, { scale: num(o.scale, '--scale', 2), span, rotate: num(o.rotate, '--rotate', 0), duration: num(o.duration, '--duration', 400), ease: o.ease || 'ease-in-out' });
+      const r = await play(spec, { target: id });
+      if (o.json) return console.log(JSON.stringify({ ...r, spec }, null, 2));
+      return console.log(playLines(r, `pinch at ${r1(center.x)},${r1(center.y)}: fingers ${r1(span)} → ${r1(span * num(o.scale, '--scale', 2))} apart${o.rotate ? `, turning ${o.rotate}°` : ''}`));
+    }
 
     if (cmd === 'layers') {
       const target = positionals[1] || o.testID;
@@ -376,18 +583,36 @@ async function main() {
       const res = await ask('covered', params);
       let allowed = 0;
       if (o.allow && res.result && Array.isArray(res.result.nodes)) ({ kept: res.result.nodes, allowed } = allowNodes(res.result.nodes, o.allow));
+      // A test id that matched nothing on screen was not judged: say so instead of "nothing is drawn over".
+      if (o.testID && !((res.result && res.result.nodes) || []).length) {
+        const m = await ask('measure', { visibleOnly: false, match: { testID: o.testID } });
+        const found = (m.result && m.result.joined) || [];
+        const off = found.filter((j) => j.status !== 'visible' && j.status !== 'clipped');
+        if (!found.length || off.length === found.length) {
+          const why = found.length ? `${o.testID} is ${off.map((j) => j.status).join(', ')}: not on screen, so nothing was judged` : `no element has testID "${o.testID}"`;
+          if (o.json) return console.log(JSON.stringify({ ...res, notJudged: why }, null, 2));
+          console.log(`${res.device} · covered\n${format.c.yellow(why)}`);
+          process.exitCode = 2;
+          return;
+        }
+      }
       if (o.json) return console.log(JSON.stringify(allowed ? { ...res, allowed } : res, null, 2));
       console.log(layersFmt.covered(res, format.c, { allowed }));
       const r = res.result || {};
-      if ((r.nodes || []).some((n) => n.coverage && n.coverage.opaque > 0) || (r.zConflicts || []).length) process.exitCode = 1;
+      if ((r.nodes || []).some((n) => n.coverage && (n.coverage.opaque > 0 || n.coverage.unknown > 0)) || (r.zConflicts || []).length) process.exitCode = 1;
       return;
     }
 
     // A native touch, like a finger: down, hold, optional drag, then up (or cancel, which fires no
     // onPress). Styles are read before, while held, and after, and compared.
-    const pressOnce = async (id, { at, hold, drag, steps, cancel, quiet }) => {
+    const pressOnce = async (id, { at, hold, drag, steps, cancel, quiet, tag }) => {
       const dev = device;
-      const layer = await ask('layers', { at }, dev);
+      // With a test id, the core says how the hit view and the receiver relate to it (self, inside,
+      // ancestor, unrelated): no full-tree read is needed to tell a press on it from a cover.
+      const which = tag != null ? { targetTag: tag } : o.index !== undefined ? { targetIndex: wholeNumber(o.index, '--index') } : {};
+      const layer = await ask('layers', id ? { at, target: id, ...which } : { at }, dev);
+      const tc = layer.result && layer.result.target && layer.result.target.count;
+      if (id && tc > 1 && o.index === undefined && tag == null) throw new Error(`${tc} elements have testID "${id}"; add --index 0..${tc - 1} to choose one`);
       if (layer.result && layer.result.screen) {
         const sc = layer.result.screen;
         if (at.x < 0 || at.y < 0 || at.x >= sc.w || at.y >= sc.h) throw new Error(`${at.x},${at.y} is outside the ${sc.w}×${sc.h} screen`);
@@ -399,19 +624,30 @@ async function main() {
       const light = recording.length > 0;
       const stylesNow = (d) => (light ? Promise.resolve(null) : ask('styles', { visibleOnly: false }, d));
       const prediction = layer.result && layer.result.touch;
-      const all = await ask('measure', { visibleOnly: false }, layer.device);
-      const nodes = (all.result && all.result.joined) || [];
-      const targetNode = id ? nodes.find((n) => n.testID === id) : null;
-      const targetTag = targetNode && targetNode.tag;
-      const related = { self: new Set(targetTag !== undefined ? [targetTag] : []), ancestors: new Set((targetNode && targetNode.ancestors) || []), inside: new Set() };
-      for (const n of nodes) if (targetTag !== undefined && (n.ancestors || []).includes(targetTag)) related.inside.add(n.tag);
+      const target = (layer.result && layer.result.target) || null;
+      const targetTag = target && target.found ? target.tag : null;
+      // Which elements count as the target, inside it, or around it (for style changes). The full
+      // tree is read only when styles are read too; while a trace records, the relation from the
+      // core is enough.
+      let nodes = [];
+      if (targetTag != null && !light) nodes = ((await ask('measure', { visibleOnly: false }, layer.device)).result || {}).joined || [];
+      const targetNode = targetTag != null ? nodes.find((n) => n.tag === targetTag) || { tag: targetTag } : null;
+      const related = { self: new Set(targetTag != null ? [targetTag] : []), ancestors: new Set((targetNode && targetNode.ancestors) || []), inside: new Set() };
+      for (const n of nodes) if (targetTag != null && (n.ancestors || []).includes(targetTag)) related.inside.add(n.tag);
+      for (const k of ['hit', 'receiver']) {
+        const w = prediction && prediction[k];
+        if (w && w.tag != null && w.relation === 'inside') related.inside.add(w.tag);
+        if (w && w.tag != null && w.relation === 'ancestor') related.ancestors.add(w.tag);
+      }
       // A press on an element under a sheet or scrim lands on that cover and, released, fires it.
-      const coverHit = prediction && prediction.hit && prediction.hit.tag !== undefined && targetTag !== undefined &&
-        prediction.hit.tag !== targetTag && !related.inside.has(prediction.hit.tag) && !related.ancestors.has(prediction.hit.tag);
+      const coverHit = targetTag != null && prediction && prediction.hit && prediction.hit.relation === 'unrelated';
       if (coverHit && !cancel && !o.force) {
         throw new Error(`${id} is under ${layersFmt.who(prediction.hit)}: a press here would ${prediction.receiver ? `press ${layersFmt.who(prediction.receiver)}` : 'land on it'} instead. Add --cancel to probe without firing it, or --force to press anyway.`);
       }
       const before = await stylesNow(layer.device);
+      // While held: who holds the touch (Pressability state). Scoped to the target and the predicted
+      // receiver while a trace records, so the press reads as little as possible.
+      const holdIds = [...new Set([id, prediction && prediction.receiver && prediction.receiver.testID].filter(Boolean))];
       const down = await ask('touch', { phase: 'down', x: at.x, y: at.y }, layer.device);
       if (!down.result || down.result.ok !== true) throw new Error((down.result && down.result.error) || 'touch down failed');
       // Whatever fails from here on, the finger is lifted (cancel), never left down.
@@ -421,8 +657,31 @@ async function main() {
       const settle = Math.min(hold, 180);
       await sleepMs(settle);
       const during = await stylesNow(layer.device);
-      const duringTouch = await ask('touchmap', {}, layer.device);
-      const pressing = ((duringTouch.result && duringTouch.result.nodes) || []).filter((n) => n.pressState).map((n) => ({ tag: n.tag, testID: n.testID, type: n.type, pressState: n.pressState }));
+      const touchNodes = [];
+      let jsResponder = null;
+      let responderReadable = false;
+      if (light) {
+        for (const tid of holdIds) {
+          const r = (await ask('pressstate', { match: { testID: tid } }, layer.device)).result || {};
+          touchNodes.push(...(r.nodes || []));
+          jsResponder = jsResponder || r.responder || null;
+          responderReadable = responderReadable || !!r.responderReadable;
+        }
+      } else {
+        touchNodes.push(...((((await ask('touchmap', {}, layer.device)).result || {}).nodes) || []));
+      }
+      // The JS responder from the native side: names a plain View responder too, not only Pressables.
+      if (!jsResponder && !responderReadable) {
+        const r = (await ask('pressstate', { match: { testID: '__none__' } }, layer.device)).result || {};
+        jsResponder = r.responder || null;
+        responderReadable = !!r.responderReadable;
+      }
+      const pressing = touchNodes.filter((n) => n.pressState).map((n) => ({ tag: n.tag, testID: n.testID, type: n.type, pressState: n.pressState }));
+      if (jsResponder && jsResponder.tag != null) {
+        const known = pressing.find((p) => p.tag === jsResponder.tag);
+        if (known) known.pressState = known.pressState.startsWith('RESPONDER_ACTIVE') ? known.pressState : 'RESPONDER_ACTIVE (JS responder)';
+        else pressing.push({ tag: jsResponder.tag, testID: jsResponder.testID, type: jsResponder.type, pressState: 'RESPONDER_ACTIVE (JS responder)' });
+      }
       if (drag) {
         for (let i = 1; i <= steps; i++) {
           const x = at.x + ((drag.x - at.x) * i) / steps, y = at.y + ((drag.y - at.y) * i) / steps;
@@ -446,9 +705,11 @@ async function main() {
       }
       const held = layersFmt.styleChanges(before, during);
       const released = layersFmt.styleChanges(before, after);
-      const targetEntry = ((duringTouch.result && duringTouch.result.nodes) || []).find((n) => n.tag === targetTag);
-      const v = layersFmt.verdict({ target: id || `${at.x},${at.y}`, prediction, held, related, pressing, drag: !!drag, disabled: !!(targetEntry && targetEntry.disabled) || !!(targetNode && targetNode.disabled) });
-      return { device: layer.device, at, prediction, down: down.result, up: up.result, held, released, verdict: v, quiet, stylesSkipped: light ? recording : null };
+      const targetEntry = touchNodes.find((n) => n.tag === targetTag);
+      const v = layersFmt.verdict({ target: id || `${at.x},${at.y}`, prediction, held, related, pressing, drag: !!drag, disabled: !!(targetEntry && targetEntry.disabled) || !!(target && target.disabled) });
+      // Only Pressable / Touchable* expose who holds the touch; a plain View responder does not.
+      const observable = targetTag == null || responderReadable || pressing.some((p) => p.tag === targetTag);
+      return { device: layer.device, at, prediction, down: down.result, up: up.result, held, released, verdict: v, quiet, stylesSkipped: light ? recording : null, responderObservable: observable };
       } finally {
         await lift();
       }
@@ -462,12 +723,21 @@ async function main() {
       const hold = o.hold !== undefined ? wholeNumber(o.hold, '--hold') : 80;
       const drag = o.drag ? point(o.drag, '--drag') : null;
       const steps = o.steps !== undefined ? Math.max(1, wholeNumber(o.steps, '--steps')) : 8;
+      const tapCount = num(o.taps, '--taps', 1);
+      if (tapCount > 1) {
+        // Several taps (a double tap): played natively so the timing is a finger's.
+        const spec = gestures.taps(at, { count: tapCount, interval: num(o.interval, '--interval', 120), hold: o.hold !== undefined ? hold : 60 });
+        const r = await play(spec, { target: id });
+        if (o.json) return console.log(JSON.stringify(r, null, 2));
+        return console.log(playLines(r, `${tapCount} taps at ${r1(at.x)},${r1(at.y)}${id ? ` on ${id}` : ''}`));
+      }
       const r = await pressOnce(id, { at, hold: Math.min(hold, 30000), drag, steps, cancel: o.cancel });
       if (o.json) return console.log(JSON.stringify(r, null, 2));
       const { c } = format;
       const lines = [`${r.device} · ${o.cancel ? 'pressed and cancelled' : 'pressed'} ${c.cyan(id || '')} at ${Math.round(at.x * 10) / 10},${Math.round(at.y * 10) / 10} for ${r.up && r.up.heldMs} ms${drag ? `, dragged to ${drag.x},${drag.y}` : ''} · native touch on ${r.down.view || r.down.window}`];
       lines.push(...layersFmt.touchLines(r.prediction, c));
       if (r.verdict.responders.length) lines.push(`Responder while held: ${c.bold(r.verdict.responders.join(', '))}`);
+      else if (!r.responderObservable) lines.push(c.dim(`Responder while held: not readable for ${id} (only Pressable / Touchable* expose it; a plain View responder does not). Judge by the style changes below.`));
       if (r.stylesSkipped) lines.push(c.dim(`Styles not read: trace ${r.stylesSkipped.join(', ')} is recording (reads would take the UI thread); read the changes from its dump.`));
       else {
         lines.push(r.held.length ? 'While held (pressed state):' : c.dim('While held: no element changed its rendered style.'));
@@ -484,7 +754,12 @@ async function main() {
     }
 
     // touches: every element with touch handlers, the touch at its middle, and who gets it.
-    const map = await ask('touchmap', o.testID ? { match: { testID: o.testID } } : {});
+    let map = await ask('touchmap', o.testID ? { match: { testID: o.testID } } : {});
+    // Nothing touchable usually means the screen is mid-navigation or not rendered yet: ask again.
+    if (!((map.result && map.result.nodes) || []).length) {
+      await sleepMs(800);
+      map = await ask('touchmap', o.testID ? { match: { testID: o.testID } } : {});
+    }
     const list = (map.result && map.result.nodes) || [];
     const rows = [];
     for (const n of list) {
@@ -493,6 +768,7 @@ async function main() {
       let problem = null, note = null;
       if (n.disabled) note = 'disabled: refuses touches';
       else if (n.coveredBy) note = `under ${layersFmt.who(n.coveredBy)}, which takes the touch (a sheet, scrim or overlay drawn over it)`;
+      else if (t.alsoFires && receiver && receiver.tag === n.tag) problem = `a tap also fires ${layersFmt.who(t.alsoFires)} (${t.alsoFires.decidedIn}): both handlers run`;
       else if (!t.hit) problem = 'nothing takes a touch at its middle';
       else if (!receiver) problem = `the touch lands on ${layersFmt.who(t.hit)}, which has no handlers`;
       else if (receiver.tag !== n.tag && !(t.mayCapture || []).some((m) => m.tag === n.tag)) problem = `${layersFmt.who(receiver)} takes it (${receiver.decidedIn})`;
@@ -502,10 +778,10 @@ async function main() {
       if (!n.role) a11y.push('no accessibilityRole');
       const spoken = n.label || (typeof n.text === 'string' && n.text.trim()) || n.contentText;
       if (!spoken) a11y.push('no accessibilityLabel and no text inside');
-      const row = { testID: n.testID, type: n.type, owner: n.owner, at: n.at, hit: t.hit, receiver, role: n.role, label: n.label || null, spoken: spoken || null, disabled: !!n.disabled, coveredBy: n.coveredBy, problem, note, a11y };
+      const row = { testID: n.testID, type: n.type, owner: n.owner, at: n.at, atReason: n.atReason, hit: t.hit, receiver, role: n.role, label: n.label || null, spoken: spoken || null, disabled: !!n.disabled, coveredBy: n.coveredBy, problem, note, a11y };
       if (o.verify && n.testID && !note) {
-        const r = await pressOnce(n.testID, { at: n.at, hold: 150, cancel: true });
-        row.verified = { reacted: r.verdict.reacted, responders: r.verdict.responders, conflict: r.verdict.conflict };
+        const r = await pressOnce(n.testID, { at: n.at, hold: 150, cancel: true, tag: n.tag });
+        row.verified = { reacted: r.verdict.reacted, responders: r.verdict.responders, conflict: r.verdict.conflict, observable: r.responderObservable };
         if (r.verdict.conflict) row.problem = r.verdict.conflict;
       }
       rows.push(row);
@@ -513,11 +789,18 @@ async function main() {
     if (o.json) return console.log(JSON.stringify({ device: map.device, rows }, null, 2));
     const { c } = format;
     const bad = rows.filter((r) => r.problem);
+    if (!rows.length) {
+      console.log(`${map.device} · ${format.c.yellow('no touchable elements on screen')}${o.testID ? ` matching ${o.testID}` : ''}: nothing was checked. The screen may be mid-navigation or not rendered; run it again.`);
+      process.exitCode = 1;
+      return;
+    }
     const unlabeled = rows.filter((r) => r.a11y.length).length;
     console.log(`${map.device} · ${rows.length} touchable element${rows.length === 1 ? '' : 's'} · ${bad.length ? c.red(`${bad.length} conflict${bad.length === 1 ? '' : 's'}`) : c.green('no conflicts')}${unlabeled ? ` · ${c.yellow(`${unlabeled} missing accessibility info`)}` : ''}${o.verify ? ' · each pressed and cancelled natively' : ''}`);
     for (const r of rows) {
       const name = c.cyan(r.testID || r.type);
-      const verified = r.verified ? c.dim(` · responder while held: ${r.verified.responders.join(', ') || 'none seen'}`) : '';
+      const verified = r.verified
+        ? c.dim(` · responder while held: ${r.verified.responders.join(', ') || (r.verified.observable ? 'none seen' : 'not readable (plain View responder)')}`)
+        : '';
       const a11y = r.a11y.length ? c.yellow(` · a11y: ${r.a11y.join(', ')}`) : c.dim(` · ${[r.role, r.spoken && `"${String(r.spoken).slice(0, 40)}"`].filter(Boolean).join(' ')}`);
       const owner = r.owner ? c.dim(` (${r.owner})`) : '';
       if (r.problem) console.log(`  ${c.red('✗')} ${name}${owner}: ${r.problem}${verified}${a11y}`);
@@ -561,27 +844,41 @@ async function main() {
     // starts, taking the UI thread and causing the very stalls a trace is recording.
     let warning = '';
     if (cmd === 'tap') {
-      // tap calls onPress directly; say so when a real finger at the element's middle goes elsewhere.
-      try {
-        const m = await query({ port, device: device, cmd: 'measure', params: { visibleOnly: false, match: { testID } }, waitMs: 5000 });
-        const j = ((m.result && m.result.joined) || []).find((x) => x.native && x.native.screenVisibleRect && x.native.screenVisibleRect.w > 0);
-        if (j) {
-          const r = j.native.screenVisibleRect;
-          const l = await query({ port, device: device, cmd: 'layers', params: { at: { x: r.x + r.w / 2, y: r.y + r.h / 2 } }, waitMs: 5000 });
+      // tap calls onPress directly, which works whether or not a person could reach the element.
+      // An element a user cannot tap now (scrolled away, hidden, under the keyboard or another view)
+      // is refused unless --force; one whose middle a finger would not reach gets a warning.
+      const m = await query({ port, device, cmd: 'measure', params: { visibleOnly: false, match: { testID } }, waitMs: 5000 });
+      const joined = (m.result && m.result.joined) || [];
+      const j = joined[params.index || 0];
+      const unreachable = { offscreen: 'scrolled away or off screen', hidden: 'hidden', keyboard: 'under the keyboard', covered: 'under another view',
+                            'not-mounted': 'not on screen', flattened: 'not drawn as a view of its own' };
+      const reason = !j ? 'not found' : unreachable[j.status] ? `${j.status} (${unreachable[j.status]})` : null;
+      if (reason && !o.force) {
+        throw new Error(`${testID} is ${reason}: a user cannot tap it now, so tap refuses to call its onPress. Scroll it into view (uitq scroll <list> --dy …), close what covers it, or add --force.`);
+      }
+      if (reason) warning = `${testID} is ${reason}; onPress was called anyway (--force)`;
+      const r = j && j.native && j.native.screenVisibleRect;
+      if (!reason && r && r.w > 0) {
+        try {
+          const l = await query({ port, device, cmd: 'layers', params: { at: { x: r.x + r.w / 2, y: r.y + r.h / 2 }, target: testID }, waitMs: 5000 });
           const t = l.result && l.result.touch;
           const rec = t && t.receiver;
           // An element with its own handlers must get the touch itself; one without (a label inside a
           // Pressable) is fine when an ancestor gets it, as tap does too.
-          const tm = await query({ port, device: device, cmd: 'touchmap', params: { match: { testID } }, waitMs: 5000 });
+          const tm = await query({ port, device, cmd: 'touchmap', params: { match: { testID } }, waitMs: 5000 });
           const ownHandlers = ((tm.result && tm.result.nodes) || []).some((n) => n.tag === j.tag);
-          const ok = rec && (rec.tag === j.tag || (!ownHandlers && (j.ancestors || []).includes(rec.tag)));
+          const ok = rec && (rec.relation === 'self' || rec.relation === 'inside' || (!ownHandlers && rec.relation === 'ancestor'));
           if (t && !ok) {
-            warning = format.c.yellow(`\nA real finger at its middle would reach ${rec ? `${layersFmt.who(rec)} (${rec.decidedIn})` : `${layersFmt.who(t.hit)}, which has no handlers`}, not this onPress. Use \`uitq press ${testID}\` to touch it like a user.`);
+            warning = `A real finger at its middle would reach ${rec ? `${layersFmt.who(rec)} (${rec.decidedIn})` : `${layersFmt.who(t.hit)}, which has no handlers`}, not this onPress. Use \`uitq press ${testID}\` to touch it like a user.`;
           }
+        } catch (e) {
+          if (e instanceof Incomplete) throw e;
+          warning = `could not check where a finger would land: ${e.message}`;
         }
-      } catch {}
+      }
     }
     const res = await query({ port, device, cmd, params, waitMs: Number(o.wait) * 1000 });
+    if (warning) res.warning = warning;
     if (o.json) return console.log(JSON.stringify(res, null, 2));
     if (res.ok === false) throw new Error(res.error || 'The app returned an error');
     if (!res.result || res.result.ok !== true) throw new Error((res.result && res.result.error) || `${cmd} failed`);
@@ -602,7 +899,7 @@ async function main() {
         };
       }
     }
-    return console.log(format.action(res, position) + warning);
+    return console.log(format.action(res, position) + (warning ? format.c.yellow(`\n${warning}`) : ''));
   }
 
   if (cmd === 'focus' || cmd === 'type' || cmd === 'blur') {
@@ -795,6 +1092,8 @@ async function main() {
   // Asking for one exact test id means "that element", wherever it is: scrolled away, behind the
   // keyboard or hidden. Its status says which. Globs and unfiltered queries stay visible-only.
   if ((cmd === 'measure' || cmd === 'styles') && typeof match.testID === 'string' && !match.testID.includes('*')) params.visibleOnly = false;
+  // --all: every element, also those scrolled away or off screen (styles, measure, fits, tree).
+  if (o.all && ['styles', 'measure', 'fits', 'tree', 'squeezed'].includes(cmd)) params.visibleOnly = false;
 
   const res = await query({ port, device, cmd, params, waitMs: Number(o.wait) * 1000 });
   let allowed = 0;
@@ -867,5 +1166,5 @@ process.stdout.on('error', (e) => {
 
 main().catch((e) => {
   console.error(format.c.red(e.message));
-  process.exit(1);
+  process.exit(e instanceof Incomplete ? 2 : 1);
 });

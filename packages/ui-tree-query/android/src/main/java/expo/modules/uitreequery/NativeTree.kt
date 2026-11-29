@@ -19,6 +19,79 @@ import kotlin.math.ceil
 import kotlin.math.max
 
 object NativeTree {
+  /**
+   * Fabric's view for a React tag, when the client has a React context: a view whose id is in the
+   * React tag range but is not Fabric's view for that tag (an app's own native view with a
+   * generateViewId() id) is not given a tag. Without Fabric (tests, old architecture) ids are trusted.
+   */
+  @Volatile var fabricView: ((Int) -> View?)? = null
+
+  /** Every scroll view on screen with its offset (dp), cheap enough to poll while content flings. */
+  fun scrollState(activity: Activity?): org.json.JSONArray {
+    val out = org.json.JSONArray()
+    activity ?: return out
+    val d = activity.resources.displayMetrics.density.takeIf { it > 0f } ?: 1f
+    fun find(v: View) {
+      val scroller = v is android.widget.ScrollView || v is android.widget.HorizontalScrollView || v is androidx.core.widget.NestedScrollView ||
+        v.javaClass.name.contains("RecyclerView")
+      if (scroller && v.isShown) {
+        val loc = IntArray(2).also { v.getLocationOnScreen(it) }
+        val e = JSONObject()
+          .put("offset", JSONObject().put("x", v.scrollX / d.toDouble()).put("y", v.scrollY / d.toDouble()))
+          .put("rect", JSONObject().put("x", loc[0] / d.toDouble()).put("y", loc[1] / d.toDouble()).put("w", v.width / d.toDouble()).put("h", v.height / d.toDouble()))
+        if (v.id in 1..0xFFFFFF) e.put("tag", v.id)
+        (v.getTag(com.facebook.react.R.id.react_test_id) as? String)?.let { e.put("testID", it) }
+        out.put(e)
+      }
+      if (v is ViewGroup) for (i in 0 until v.childCount) find(v.getChildAt(i))
+    }
+    for (root in rootViews(activity)) find(root)
+    return out
+  }
+
+  /**
+   * Whether what a view draws (beyond its background colour) hides what is under it: "opaque" (the
+   * view says so, or an opaque image that fills it), "unknown" (a leaf view that draws itself:
+   * Skia, video, maps, web content, gradients, images with alpha), or null (nothing special drawn).
+   */
+  fun contentOpacity(v: View): String? {
+    if (v.visibility != View.VISIBLE) return null
+    if (v is android.widget.ImageView) {
+      val dr = v.drawable ?: return null
+      val fills = v.scaleType == android.widget.ImageView.ScaleType.CENTER_CROP || v.scaleType == android.widget.ImageView.ScaleType.FIT_XY
+      @Suppress("DEPRECATION")
+      return if (fills && dr.opacity == android.graphics.PixelFormat.OPAQUE) "opaque" else "unknown"
+    }
+    if (v.isOpaque && v !is ViewGroup) return "opaque"
+    if (v is android.view.TextureView || v is android.view.SurfaceView || v is android.webkit.WebView) return "unknown"
+    // A leaf view whose class draws itself (overrides onDraw) and is not text, an image or React's own.
+    if (v !is ViewGroup && v !is android.widget.TextView && !v.javaClass.name.startsWith("com.facebook.react.") && drawsItself(v.javaClass)) return "unknown"
+    return null
+  }
+
+  private val drawsCache = HashMap<Class<*>, Boolean>()
+  private fun drawsItself(cls: Class<*>): Boolean = drawsCache.getOrPut(cls) {
+    try {
+      cls.getDeclaredMethodOrNull("onDraw", android.graphics.Canvas::class.java) != null ||
+        generateSequence(cls.superclass) { it.superclass }.takeWhile { it != View::class.java }
+          .any { it.getDeclaredMethodOrNull("onDraw", android.graphics.Canvas::class.java) != null && !it.name.startsWith("android.") }
+    } catch (_: Throwable) {
+      false
+    }
+  }
+
+  private fun Class<*>.getDeclaredMethodOrNull(name: String, vararg p: Class<*>) =
+    try { getDeclaredMethod(name, *p) } catch (_: NoSuchMethodException) { null }
+
+  private fun isReactView(v: View): Boolean {
+    val resolve = fabricView ?: return true
+    return try {
+      resolve(v.id) === v
+    } catch (_: Throwable) {
+      true
+    }
+  }
+
   /** Native nesting beyond this is cut off so the JSON stays inside the core's parse depth. */
   const val MAX_DEPTH = 240
 
@@ -140,7 +213,7 @@ object NativeTree {
       .put("alpha", r1(v.alpha))
       .put("clips", clipsChildren(v))
       .put("children", children)
-    if (v.id in 1..0xFFFFFF) node.put("tag", v.id)
+    if (v.id in 1..0xFFFFFF && isReactView(v)) node.put("tag", v.id)
     if (depth >= MAX_DEPTH && v is ViewGroup && v.childCount > 0) node.put("childrenOmitted", v.childCount)
     if (hasVisible) {
       node.put("visibleRect", rect(vis, d))
@@ -164,6 +237,11 @@ object NativeTree {
     // Drawn content of its own beyond a background color: text, images, vector drawables.
     if ((v is TextView && !v.text.isNullOrEmpty()) || (v is android.widget.ImageView && v.drawable != null) ||
       v.javaClass.name.startsWith("com.horcrux.svg.") || textLayout(v) != null) node.put("contents", true)
+    Rngh.gestures(v)?.let { node.put("gestures", it) }
+    contentOpacity(v)?.let {
+      node.put("contents", true)
+      node.put("contentOpacity", it)
+    }
     TextInputs.info(v)?.let { node.put("input", it) }
     (try { Styles.rendered(v, effectiveOpacity, d) } catch (_: Throwable) { null })?.takeIf { it.length() > 0 }?.let { node.put("style", it) }
     // Text fields scroll their text instead of wrapping or truncating it: no text metrics for them.

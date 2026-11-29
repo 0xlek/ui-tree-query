@@ -84,3 +84,13 @@ test('verdict: disabled, covered and scrolled presses are expected, not conflict
   const real = verdict({ target: 'button', prediction: { hit: { tag: 10 }, receiver: { tag: 1, testID: 'card', decidedIn: 'capture' } }, held: [], related, pressing: [{ tag: 10, pressState: 'NOT_RESPONDER' }, { tag: 1, testID: 'card', pressState: 'RESPONDER_ACTIVE_PRESS_IN' }] });
   assert.match(real.conflict, /never became the responder/);
 });
+
+test('verdict: a tap that fires two handlers is a conflict', () => {
+  const { verdict, touchLines } = require('../src/layers');
+  const related = { self: new Set([11]), ancestors: new Set([10]), inside: new Set() };
+  const prediction = { hit: { tag: 11, relation: 'self' }, receiver: { tag: 11, testID: 'rb', decidedIn: 'rngh-button' }, alsoFires: { tag: 10, testID: 'card', decidedIn: 'bubble' } };
+  const v = verdict({ target: 'rb', prediction, held: [], related, pressing: [] });
+  assert.match(v.conflict, /also fires card/);
+  const c = new Proxy({}, { get: () => (s) => s });
+  assert.match(touchLines({ ...prediction, hit: { testID: 'rb' }, dragTakers: [{ testID: 'row', gesture: 'pan' }] }, c).join('\n'), /also fires card[\s\S]*drag here goes to row \(pan\)/);
+});

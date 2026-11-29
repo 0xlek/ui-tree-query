@@ -29,6 +29,9 @@ Pod::Spec.new do |s|
   s.pod_target_xcconfig = {
     'DEFINES_MODULE' => 'YES',
     'CLANG_CXX_LANGUAGE_STANDARD' => 'c++20',
+    # The module only ships in Debug builds, where Xcode compiles at -O0: the C++ core (tree join,
+    # coverage, trace analysis) is about ten times faster optimised, and it runs while the app does.
+    'GCC_OPTIMIZATION_LEVEL' => '2',
   }
   # React-jsi and its header paths for the trace recorder's JSI binding (prebuilt React included).
   # Called after pod_target_xcconfig is set, because it merges into it.

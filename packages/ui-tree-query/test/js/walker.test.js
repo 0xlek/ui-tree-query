@@ -148,15 +148,15 @@ test('survives a broken hook', () => {
 test('caps output for huge trees', () => {
   let head = fiber(3, null, null);
   const root = { current: head };
-  for (let i = 0; i < 30000; i++) {
+  for (let i = 0; i < 60000; i++) {
     const next = host('RCTView', i + 1, {}, [0, 0, 1, 1]);
     head.child = next;
     head = next;
   }
   const started = Date.now();
   const { result } = walk({ __REACT_DEVTOOLS_GLOBAL_HOOK__: hookWith(root), nativeFabricUIManager: fum });
-  assert.equal(result.nodes.length, 20000);
-  assert.equal(result.error, 'truncated');
+  assert.equal(result.nodes.length, 50000);
+  assert.equal(result.error, 'truncated');  // the CLI treats this as no answer (exit 2)
   assert.ok(Date.now() - started < 5000);
 });
 
@@ -242,4 +242,26 @@ test('fuzz: arbitrary fiber graphs always yield well-formed output', () => {
     }),
     { numRuns: FUZZ ? 20000 : 400 },
   );
+});
+
+test('props are read only from host views, and app getters are never called', () => {
+  let getterCalls = 0;
+  const bigData = Array.from({ length: 10000 }, (_, i) => ({ id: i, title: `row ${i}` }));
+  const shared = {};
+  Object.defineProperty(shared, 'value', { enumerable: true, get() { getterCalls++; return 1; } });
+  // A composite (a FlatList-like component) receiving big data and a shared value; a host with a getter prop.
+  const hostProps = { testID: 'row', style: { opacity: 1 } };
+  Object.defineProperty(hostProps, 'expensive', { enumerable: true, get() { getterCalls++; return 2; } });
+  const list = fiber(0, function List() {}, { data: bigData, progress: shared });
+  const row = host('RCTView', 10, hostProps, [0, 0, 100, 40]);
+  link(list, row);
+  const root = link(fiber(3, null, null, { stateNode: { containerInfo: 1 } }), list);
+  const { result } = walk({ __REACT_DEVTOOLS_GLOBAL_HOOK__: hookWith({ current: root }), nativeFabricUIManager: fum });
+  assert.equal(getterCalls, 0, 'no getter was called');
+  const composite = result.nodes.find((n) => n.type === 'List');
+  assert.equal(composite.props, null, 'composite props are not serialised');
+  const h = result.nodes.find((n) => n.kind === 5);
+  assert.equal(h.props.testID, 'row');
+  assert.equal(h.props.expensive, undefined);
+  assert.ok(JSON.stringify(result).length < 5000, `output stays small: ${JSON.stringify(result).length}`);
 });

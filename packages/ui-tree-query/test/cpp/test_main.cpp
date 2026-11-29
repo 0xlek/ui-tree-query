@@ -1,5 +1,6 @@
 // Unit tests for the shared C++ core: JSON codec and the query/join/fit logic.
 #include "Glob.hpp"
+#include "Gesture.hpp"
 #include "Json.hpp"
 #include "Styles.hpp"
 #include "Trace.hpp"
@@ -507,6 +508,23 @@ TEST(touchmap_disabled_pointer_events_hit_slop_and_sheets) {
   Json l = query("layers", R"({"at":{"x":330,"y":130}})", native, r);
   CHECK_EQ(str(at(&l, {"touch", "receiver", "testID"})), "chevron");
   CHECK(truthyJ(at(&l, {"touch", "viaHitSlop"})));
+  // Relations to a target: the chevron is inside the row; the sheet is unrelated to the list row.
+  Json lr = query("layers", R"({"at":{"x":330,"y":130},"target":"row"})", native, r);
+  CHECK_EQ(str(at(&lr, {"touch", "hit", "relation"})), "inside");
+  CHECK_EQ(str(at(&lr, {"touch", "receiver", "relation"})), "inside");
+  Json lc = query("layers", R"({"at":{"x":330,"y":130},"target":"chevron"})", native, r);
+  CHECK_EQ(str(at(&lc, {"touch", "hit", "relation"})), "self");
+  Json ls = query("layers", R"({"at":{"x":200,"y":530},"target":"list-row"})", native, r);
+  CHECK_EQ(str(at(&ls, {"touch", "hit", "relation"})), "unrelated");
+  Json lp = query("layers", R"({"at":{"x":100,"y":130},"target":"chevron"})", native, r);
+  CHECK_EQ(str(at(&lp, {"touch", "hit", "relation"})), "ancestor");
+  CHECK_EQ(num(at(&lr, {"target", "count"})), 1);
+  Json lt = query("layers", R"({"at":{"x":330,"y":130},"target":"row","targetTag":10})", native, r);
+  CHECK_EQ(str(at(&lt, {"touch", "hit", "relation"})), "inside");
+  Json lx = query("layers", R"({"at":{"x":330,"y":130},"target":"row","targetTag":999})", native, r);
+  CHECK(!truthyJ(at(&lx, {"target", "found"})));
+  Json ln = query("layers", R"({"at":{"x":100,"y":130},"target":"nope"})", native, r);
+  CHECK(!truthyJ(at(&ln, {"target", "found"})));
   Json ld = query("layers", R"({"at":{"x":100,"y":220}})", native, r);
   CHECK(truthyJ(at(&ld, {"touch", "receiver", "disabled"})));
   Json l2 = query("layers", R"({"at":{"x":300,"y":130}})", native, r);
@@ -518,6 +536,187 @@ TEST(touchmap_disabled_pointer_events_hit_slop_and_sheets) {
   CHECK(find(*nodes, "list-row") && str(at(find(*nodes, "list-row"), {"coveredBy", "testID"})) == "sheet");
   CHECK(find(*nodes, "row") && !find(*nodes, "row")->get("coveredBy"));
   CHECK(find(*nodes, "chevron") && !find(*nodes, "chevron")->get("coveredBy"));
+}
+
+TEST(touch_passes_through_native_containers) {
+  // A full-screen native container (no React tag) over the screen that passes touches through, like
+  // react-native-screens' floating tab-bar container: the button under it gets the touch.
+  const char *press = R"(,"handlers":["onStartShouldSetResponder","onResponderGrant","onResponderRelease"])";
+  std::string native = window(nv(50, 100, 100, 44, 44, R"(,"order":2,"backgroundColor":"#FFFFFFFF")") + "," +
+                              "{\"cls\":\"_UIFloatingBarContainerView\",\"frame\":" + rect(0, 0, 400, 800) + ",\"screenFrame\":" + rect(0, 0, 400, 800) +
+                              ",\"visibleRect\":" + rect(0, 0, 400, 800) + ",\"screenVisibleRect\":" + rect(0, 0, 400, 800) +
+                              ",\"hidden\":false,\"alpha\":1,\"order\":9,\"passThrough\":true,\"children\":[]}");
+  std::string r = react({fiber(-1, 3, nullptr, 0, "null"), fiber(0, 5, "RCTView", 50, R"({"testID":"bell"})", arr4(100, 100, 44, 44), press)});
+  Json l = query("layers", R"({"at":{"x":120,"y":120}})", native, r);
+  CHECK_EQ(str(at(&l, {"touch", "receiver", "testID"})), "bell");
+  Json m = query("touchmap", "{}", native, r);
+  auto bell = find(*m.get("nodes"), "bell");
+  CHECK(bell && !bell->get("coveredBy"));
+  // Without the pass-through flag, the platform's own hit test (nativeHit) still puts the touch on the bell.
+  std::string native2 = window(nv(50, 100, 100, 44, 44, R"(,"order":2,"backgroundColor":"#FFFFFFFF","nativeHit":true)") + "," +
+                               "{\"cls\":\"FloatingBarHostingView\",\"frame\":" + rect(0, 0, 400, 800) + ",\"screenFrame\":" + rect(0, 0, 400, 800) +
+                               ",\"visibleRect\":" + rect(0, 0, 400, 800) + ",\"screenVisibleRect\":" + rect(0, 0, 400, 800) +
+                               ",\"hidden\":false,\"alpha\":1,\"order\":9,\"children\":[]}");
+  Json l2 = query("layers", R"({"at":{"x":120,"y":120}})", native2, r);
+  CHECK_EQ(str(at(&l2, {"touch", "receiver", "testID"})), "bell");
+  CHECK_EQ(str(at(&l2, {"touch", "source"})), "platform hit test");
+  CHECK(at(&l2, {"touch", "model"}) != nullptr);
+}
+
+TEST(native_views_sharing_a_react_tag_resolve_to_reacts_view) {
+  // An app's own native view (an ad SDK view with id 10) comes first in the tree; React's view with
+  // tag 10 is 200x40. Join, coverage and touches all use React's view.
+  const char *press = R"(,"handlers":["onStartShouldSetResponder","onResponderGrant","onResponderRelease"])";
+  std::string r = react({fiber(-1, 3, nullptr, 0, "null"), fiber(0, 5, "RCTView", 10, R"({"testID":"buy"})", arr4(20, 100, 200, 40), press)});
+  for (int reversed = 0; reversed < 2; reversed++) {
+  std::string ad = nv(10, 0, 500, 320, 250, R"(,"order":1,"cls":"NativeAdView")");
+  std::string rn = nv(10, 20, 100, 200, 40, R"(,"order":2,"backgroundColor":"#3B5BFDFF")");
+  std::string native = window(reversed ? rn + "," + ad : ad + "," + rn);
+  Json m = query("measure", R"({"visibleOnly":false})", native, r);
+  auto j = find(*m.get("joined"), "buy");
+  CHECK(j && num(at(j, {"native", "frame", "y"})) == 100);
+  CHECK(j && !truthyJ(j->get("mismatch")));
+  CHECK(m.get("duplicateTags") && m.get("duplicateTags")->a.size() == 1);
+  Json l = query("layers", R"({"at":{"x":100,"y":120}})", native, r);
+  CHECK_EQ(str(at(&l, {"touch", "receiver", "testID"})), "buy");
+  Json t = query("touchmap", "{}", native, r);
+  auto b = find(*t.get("nodes"), "buy");
+  CHECK(b && num(at(b, {"at", "y"})) == 120);
+  }
+}
+
+TEST(exceeds_screen_ignores_moved_content_and_uses_the_window) {
+  auto verdictOf = [](const std::string &native, const std::string &r, const char *id) {
+    Json j = query("fits", R"({"visibleOnly":false})", native, r);
+    auto n = find(*j.get("nodes"), id);
+    return n ? str(n->get("verdict")) : std::string("missing");
+  };
+  // A sheet at a snap point: a full-height view pushed half off the bottom.
+  std::string sheetNative = window(nv(20, 0, 400, 400, 800, R"(,"transformed":true)"));
+  std::string plainNative = window(nv(20, 0, 400, 400, 800));
+  std::string sheet = react({fiber(-1, 3, nullptr, 0, "null"), fiber(0, 5, "RCTView", 20, R"({"testID":"sheet"})", arr4(0, 400, 400, 800))});
+  CHECK_EQ(verdictOf(sheetNative, sheet, "sheet"), "fits");             // moved natively
+  CHECK_EQ(verdictOf(plainNative, sheet, "sheet"), "exceeds-screen");   // a real overflow
+  std::string declared = react({fiber(-1, 3, nullptr, 0, "null"),
+                                fiber(0, 5, "RCTView", 20, R"({"testID":"sheet","style":{"transform":[{"translateY":400}]}})", arr4(0, 400, 400, 800))});
+  CHECK_EQ(verdictOf(plainNative, declared, "sheet"), "fits");          // moved by a declared transform
+  std::string animated = react({fiber(-1, 3, nullptr, 0, "null"), fiber(0, 1, "AnimatedComponent(View)", 0, "{}"),
+                                fiber(1, 5, "RCTView", 20, R"({"testID":"sheet"})", arr4(0, 400, 400, 800))});
+  CHECK_EQ(verdictOf(plainNative, animated, "sheet"), "fits");          // driven by Reanimated
+  // iPad split view: the app's window is 300 wide on a 1024 screen; a 320-wide banner overflows it.
+  std::string split = "{\"screen\":{\"w\":1024,\"h\":768},\"windows\":[" + nv(1, 0, 0, 300, 768, "", nv(30, 0, 0, 320, 60)) + "]}";
+  std::string banner = react({fiber(-1, 3, nullptr, 0, "null"), fiber(0, 5, "RCTView", 30, R"({"testID":"banner"})", arr4(0, 0, 320, 60))});
+  CHECK_EQ(verdictOf(split, banner, "banner"), "exceeds-screen");
+}
+
+TEST(coverage_counts_opaque_images_and_unknown_content) {
+  // A price label under: an opaque photo (hidden), a Skia canvas (may be hidden), a translucent tint.
+  auto cover = [](const std::string &over) {
+    std::string native = window(nv(10, 0, 100, 400, 200, R"(,"order":1,"contents":true)") + "," + over);
+    std::string r = react({fiber(-1, 3, nullptr, 0, "null"), fiber(0, 5, "RCTText", 10, R"({"testID":"price"})", arr4(0, 100, 400, 200))});
+    Json j = query("covered", "{}", native, r);
+    auto n = find(*j.get("nodes"), "price");
+    return n ? *n->get("coverage") : Json();
+  };
+  Json photo = cover(nv(11, 0, 0, 400, 800, R"(,"order":2,"cls":"RCTImageComponentView","contents":true,"contentOpacity":"opaque")"));
+  CHECK(photo.get("opaque") && photo.get("opaque")->n >= 0.99);
+  Json skia = cover(nv(11, 0, 0, 400, 800, R"(,"order":2,"cls":"SkiaView","contents":true,"contentOpacity":"unknown")"));
+  CHECK(skia.get("opaque") && skia.get("opaque")->n == 0);
+  CHECK(skia.get("unknown") && skia.get("unknown")->n >= 0.99);
+  Json tint = cover(nv(11, 0, 0, 400, 800, R"(,"order":2,"backgroundColor":"#00000033")"));
+  CHECK(tint.get("translucent") && tint.get("translucent")->n >= 0.99);
+  CHECK(!tint.get("unknown"));
+  // The fits status of a label fully under an opaque photo is "covered".
+  std::string native = window(nv(10, 0, 100, 400, 200, R"(,"order":1,"contents":true)") + "," +
+                              nv(11, 0, 0, 400, 800, R"(,"order":2,"contents":true,"contentOpacity":"opaque")"));
+  std::string r = react({fiber(-1, 3, nullptr, 0, "null"), fiber(0, 5, "RCTText", 10, R"({"testID":"price"})", arr4(0, 100, 400, 200))});
+  Json f = query("fits", R"({"visibleOnly":false})", native, r);
+  CHECK_EQ(str(at(find(*f.get("nodes"), "price"), {"status"})), "covered");
+}
+
+TEST(gesture_handler_and_native_taps_are_predicted_as_measured) {
+  // Measured on iOS and Android (example RNGHFixtures): a RectButton inside a Pressable card fires
+  // both; an RNGH tap detector fires; a pan detector takes no tap; a Pressable inside a tap detector
+  // fires both; a Pressable inside a pan detector fires alone.
+  const char *press = R"(,"handlers":["onStartShouldSetResponder","onResponderGrant","onResponderRelease"])";
+  const char *rnghProps = R"(,"handlers":["onStartShouldSetResponder","onResponderTerminationRequest"])";
+  auto gest = [](const char *kind, bool continuous) {
+    return std::string(R"(,"gestures":[{"kind":")") + kind + R"(","tag":5,"enabled":true,"continuous":)" + (continuous ? "true" : "false") + "}]";
+  };
+  std::string native = window(
+      // card 10 > button component 11 > button content view (untagged) with the RNGH button
+      nv(10, 0, 0, 400, 100, R"(,"order":1)", nv(11, 20, 40, 160, 40, R"(,"order":2)",
+         "{\"cls\":\"RNGestureHandlerButton\",\"frame\":" + rect(20, 40, 160, 40) + ",\"screenFrame\":" + rect(20, 40, 160, 40) +
+         ",\"visibleRect\":" + rect(20, 40, 160, 40) + ",\"screenVisibleRect\":" + rect(20, 40, 160, 40) +
+         ",\"hidden\":false,\"alpha\":1,\"order\":3" + gest("button", false) + ",\"children\":[]}")) + "," +
+      nv(20, 0, 120, 400, 60, std::string(R"(,"order":4)") + gest("tap", false), nv(21, 0, 120, 400, 60, R"(,"order":5)")) + "," +
+      nv(30, 0, 200, 400, 60, std::string(R"(,"order":6)") + gest("pan", true), nv(31, 0, 200, 400, 60, R"(,"order":7)")) + "," +
+      nv(40, 0, 280, 400, 60, std::string(R"(,"order":8)") + gest("tap", false), nv(41, 20, 290, 100, 40, R"(,"order":9)")) + "," +
+      nv(50, 0, 360, 400, 60, std::string(R"(,"order":10)") + gest("pan", true), nv(51, 20, 370, 100, 40, R"(,"order":11)")));
+  std::string r = react({fiber(-1, 3, nullptr, 0, "null"),
+                         fiber(0, 5, "RCTView", 10, R"({"testID":"card"})", arr4(0, 0, 400, 100), press),
+                         fiber(1, 5, "RNGestureHandlerButton", 11, R"({"testID":"rb"})", arr4(20, 40, 160, 40), rnghProps),
+                         fiber(0, 5, "RNGestureHandlerDetector", 20, "{}", arr4(0, 120, 400, 60), rnghProps),
+                         fiber(3, 5, "RCTView", 21, R"({"testID":"g-tap"})", arr4(0, 120, 400, 60)),
+                         fiber(0, 5, "RNGestureHandlerDetector", 30, "{}", arr4(0, 200, 400, 60), rnghProps),
+                         fiber(5, 5, "RCTView", 31, R"({"testID":"g-pan"})", arr4(0, 200, 400, 60)),
+                         fiber(0, 5, "RNGestureHandlerDetector", 40, "{}", arr4(0, 280, 400, 60), rnghProps),
+                         fiber(7, 5, "RCTView", 41, R"({"testID":"inner"})", arr4(20, 290, 100, 40), press),
+                         fiber(0, 5, "RNGestureHandlerDetector", 50, "{}", arr4(0, 360, 400, 60), rnghProps),
+                         fiber(9, 5, "RCTView", 51, R"({"testID":"pinpan"})", arr4(20, 370, 100, 40), press)});
+  auto touch = [&](double x, double y) { Json l = query("layers", "{\"at\":{\"x\":" + std::to_string(x) + ",\"y\":" + std::to_string(y) + "}}", native, r); return *l.get("touch"); };
+  Json rb = touch(100, 60);
+  CHECK_EQ(str(at(&rb, {"receiver", "testID"})), "rb");
+  CHECK_EQ(str(at(&rb, {"receiver", "decidedIn"})), "rngh-button");
+  CHECK_EQ(str(at(&rb, {"alsoFires", "testID"})), "card");
+  Json gt = touch(200, 150);
+  CHECK_EQ(str(at(&gt, {"receiver", "type"})), "RNGestureHandlerDetector");
+  CHECK_EQ(str(at(&gt, {"receiver", "decidedIn"})), "rngh-tap");
+  CHECK(gt.get("alsoFires") == nullptr);
+  Json gp = touch(200, 230);
+  CHECK(gp.get("receiver") == nullptr);  // a pan takes no tap
+  CHECK(gp.get("dragTakers") && gp.get("dragTakers")->a.size() == 1);
+  Json in = touch(60, 310);
+  CHECK_EQ(str(at(&in, {"receiver", "testID"})), "inner");
+  CHECK_EQ(str(at(&in, {"alsoFires", "decidedIn"})), "rngh-tap");
+  Json pp = touch(60, 390);
+  CHECK_EQ(str(at(&pp, {"receiver", "testID"})), "pinpan");
+  CHECK(pp.get("alsoFires") == nullptr);
+  // touchmap lists the RNGH button and tap detector, not the pan detector.
+  Json m = query("touchmap", "{}", native, r);
+  CHECK(find(*m.get("nodes"), "rb") != nullptr);
+  bool tapDetector = false, panDetector = false;
+  for (auto &n : m.get("nodes")->a) {
+    if (num(n.get("tag")) == 20) tapDetector = true;
+    if (num(n.get("tag")) == 30) panDetector = true;
+  }
+  CHECK(tapDetector);
+  CHECK(!panDetector);
+}
+
+TEST(a_tap_detector_inside_a_scroll_view_fires_alone) {
+  const char *scrollProps = R"(,"handlers":["onStartShouldSetResponder","onStartShouldSetResponderCapture","onResponderGrant","onResponderRelease"])";
+  std::string native = window(nv(2, 0, 0, 400, 800, R"(,"order":1,"scroll":true)",
+                                 nv(20, 0, 100, 400, 60, R"(,"order":2,"gestures":[{"kind":"tap","tag":5,"enabled":true,"continuous":false}])", nv(21, 0, 100, 400, 60, R"(,"order":3)"))));
+  std::string r = react({fiber(-1, 3, nullptr, 0, "null"),
+                         fiber(0, 5, "RCTScrollView", 2, R"({"testID":"main"})", arr4(0, 0, 400, 800), scrollProps),
+                         fiber(1, 5, "RNGestureHandlerDetector", 20, "{}", arr4(0, 100, 400, 60)),
+                         fiber(2, 5, "RCTView", 21, R"({"testID":"g-tap"})", arr4(0, 100, 400, 60))});
+  Json l = query("layers", R"({"at":{"x":200,"y":130}})", native, r);
+  CHECK_EQ(str(at(&l, {"touch", "receiver", "decidedIn"})), "rngh-tap");
+  CHECK(at(&l, {"touch", "alsoFires"}) == nullptr);
+}
+
+TEST(pressstate_reads_react_state_without_a_native_snapshot) {
+  std::string r = react({fiber(-1, 3, nullptr, 0, "null"),
+                         fiber(0, 1, "Pressable", 0, "{}", "null", R"(,"pressState":"RESPONDER_ACTIVE_PRESS_IN")"),
+                         fiber(1, 5, "RCTView", 40, R"({"testID":"btn"})", arr4(0, 0, 100, 40)),
+                         fiber(0, 5, "RCTView", 41, R"({"testID":"plain"})", arr4(0, 50, 100, 40))});
+  Json jr = query("pressstate", "{}", R"({"jsResponderTag":41})", r);
+  CHECK_EQ(str(at(&jr, {"responder", "testID"})), "plain");  // a plain View responder, named natively
+  Json j = query("pressstate", R"({"match":{"testID":"btn"}})", "null", r);
+  CHECK(j.get("nodes") && j.get("nodes")->a.size() == 1);
+  if (j.get("nodes") && !j.get("nodes")->a.empty()) CHECK_EQ(str(j.get("nodes")->a[0].get("pressState")), "RESPONDER_ACTIVE_PRESS_IN");
 }
 
 TEST(touchmap_presses_where_the_element_takes_the_touch) {
@@ -2139,6 +2338,314 @@ TEST(trace_watch_patterns_are_not_repeated_and_drops_have_times) {
     CHECK(std::fabs(drops->a[0].get("at")->n - 100) < 0.5);
     CHECK_EQ(drops->a[0].get("frames")->n, 2);
   }
+}
+
+namespace gs = uitq::gesture;
+
+gs::Player player(const std::string &json) {
+  gs::Plan p;
+  std::string err;
+  bool ok = gs::parse(Json::parse(json), p, err);
+  if (!ok) std::fprintf(stderr, "  parse: %s\n", err.c_str());
+  return gs::Player(std::move(p));
+}
+
+std::string kinds(const std::vector<gs::Action> &as) {
+  static const char *n[] = {"down", "move", "up", "cancel"};
+  std::string o;
+  for (auto &a : as) o += std::string(n[a.type]) + (a.pointer ? std::to_string(a.pointer) : "") + " ";
+  return o;
+}
+
+TEST(gesture_tap_swipe_and_easing) {
+  auto tap = player(R"({"strokes":[{"points":[{"t":0,"x":10,"y":20},{"t":80,"x":10,"y":20}]}]})");
+  CHECK_EQ(kinds(tap.step(0)), "down1 ");
+  auto still = tap.step(40);  // held still: still reported, at the same place
+  CHECK_EQ(kinds(still), "move ");
+  CHECK(still[0].fingers[0].x == 10 && still[0].fingers[0].y == 20);
+  CHECK(!tap.done());
+  auto up = tap.step(100);
+  CHECK_EQ(kinds(up), "move up1 ");  // at its last point, then it lifts
+  CHECK_EQ(up[1].t, 80);
+  CHECK_EQ(up[1].fingers.size(), size_t(1));  // the lifting finger, where it lifts
+  CHECK(tap.done());
+  CHECK_EQ(tap.nextEventTime(), -1);
+  auto timed = player(R"({"strokes":[{"points":[{"t":0,"x":0,"y":0},{"t":60,"x":0,"y":0}]},{"points":[{"t":160,"x":0,"y":0},{"t":220,"x":0,"y":0}]}]})");
+  CHECK_EQ(timed.nextEventTime(), 0);
+  timed.step(0);
+  CHECK_EQ(timed.nextEventTime(), 60);
+  timed.step(70);
+  CHECK_EQ(timed.nextEventTime(), 160);
+  // A stroke shorter than a frame: down and up in one step, in that order.
+  auto quick = player(R"({"strokes":[{"points":[{"t":10,"x":0,"y":0},{"t":20,"x":0,"y":0}]}]})");
+  CHECK_EQ(kinds(quick.step(50)), "down1 move up1 ");
+  // Linear and eased swipes.
+  auto lin = player(R"({"strokes":[{"points":[{"t":0,"x":0,"y":0},{"t":100,"x":100,"y":-200}]}]})");
+  lin.step(0);
+  auto m = lin.step(25);
+  CHECK_EQ(kinds(m), "move ");
+  CHECK(std::fabs(m[0].fingers[0].x - 25) < 1e-9 && std::fabs(m[0].fingers[0].y + 50) < 1e-9);
+  auto eo = player(R"({"strokes":[{"points":[{"t":0,"x":0,"y":0},{"t":100,"x":100,"y":0,"ease":"ease-out"}]}]})");
+  eo.step(0);
+  CHECK(std::fabs(eo.step(50)[0].fingers[0].x - 75) < 1e-9);
+  auto ei = player(R"({"strokes":[{"points":[{"t":0,"x":0,"y":0},{"t":100,"x":100,"y":0,"ease":"ease-in"}]}]})");
+  ei.step(0);
+  CHECK(std::fabs(ei.step(50)[0].fingers[0].x - 25) < 1e-9);
+  // A path: up 100, down 100 (continuous, one finger), then lift.
+  auto path = player(R"({"strokes":[{"points":[{"t":0,"x":50,"y":300},{"t":100,"x":50,"y":200},{"t":200,"x":50,"y":300}]}]})");
+  path.step(0);
+  CHECK(std::fabs(path.step(100)[0].fingers[0].y - 200) < 1e-9);
+  CHECK(std::fabs(path.step(150)[0].fingers[0].y - 250) < 1e-9);
+  CHECK_EQ(kinds(path.step(250)), "move up1 ");
+}
+
+TEST(gesture_two_fingers_pinch_and_cancel) {
+  auto pinch = player(R"({"strokes":[
+    {"points":[{"t":0,"x":150,"y":300},{"t":200,"x":100,"y":300}]},
+    {"points":[{"t":0,"x":250,"y":300},{"t":200,"x":300,"y":300}]}]})");
+  auto first = pinch.step(0);
+  CHECK_EQ(kinds(first), "down1 down2 ");
+  CHECK_EQ(first[0].fingers.size(), size_t(1));
+  CHECK_EQ(first[1].fingers.size(), size_t(2));
+  auto mv = pinch.step(100);
+  CHECK_EQ(kinds(mv), "move ");
+  CHECK_EQ(mv[0].fingers.size(), size_t(2));
+  CHECK(std::fabs((mv[0].fingers[1].x - mv[0].fingers[0].x) - 150) < 1e-9);
+  auto end = pinch.step(250);
+  CHECK_EQ(kinds(end), "move up1 up2 ");  // both fingers reach their end points, then lift
+  CHECK(std::fabs((end[0].fingers[1].x - end[0].fingers[0].x) - 200) < 1e-9);
+  CHECK_EQ(end[1].fingers.size(), size_t(2));  // finger 2 is still down when 1 lifts
+  CHECK_EQ(end[2].fingers.size(), size_t(1));
+  // A second finger joins while the first moves, and lifts first.
+  auto join = player(R"({"strokes":[
+    {"points":[{"t":0,"x":0,"y":0},{"t":300,"x":0,"y":300}]},
+    {"points":[{"t":100,"x":200,"y":0},{"t":200,"x":200,"y":100}]}]})");
+  CHECK_EQ(kinds(join.step(0)), "down1 ");
+  CHECK_EQ(kinds(join.step(150)), "down2 move ");
+  CHECK_EQ(kinds(join.step(250)), "move up2 move ");
+  CHECK_EQ(kinds(join.step(250)), "");  // the same instant again: nothing new
+  CHECK_EQ(kinds(join.step(300)), "move up1 ");
+  auto cancel = player(R"({"strokes":[{"points":[{"t":0,"x":0,"y":0},{"t":50,"x":0,"y":10}],"cancel":true}]})");
+  CHECK_EQ(kinds(cancel.step(60)), "down1 move cancel1 ");
+}
+
+TEST(gesture_tap_counts_like_the_platforms) {
+  auto counts = [](const std::string &json) {
+    gs::Plan p;
+    std::string err;
+    CHECK(gs::parse(Json::parse(json), p, err));
+    std::string o;
+    for (auto &s : p.strokes) o += std::to_string(s.tapCount);
+    return o;
+  };
+  CHECK_EQ(counts(R"({"strokes":[{"points":[{"t":0,"x":100,"y":100},{"t":60,"x":100,"y":100}]},
+                                  {"points":[{"t":160,"x":104,"y":98},{"t":220,"x":104,"y":98}]},
+                                  {"points":[{"t":320,"x":100,"y":100},{"t":380,"x":100,"y":100}]}]})"), "123");
+  CHECK_EQ(counts(R"({"strokes":[{"points":[{"t":0,"x":100,"y":100},{"t":60,"x":100,"y":100}]},
+                                  {"points":[{"t":500,"x":100,"y":100},{"t":560,"x":100,"y":100}]}]})"), "11");  // too slow
+  CHECK_EQ(counts(R"({"strokes":[{"points":[{"t":0,"x":100,"y":100},{"t":60,"x":100,"y":100}]},
+                                  {"points":[{"t":160,"x":200,"y":100},{"t":220,"x":200,"y":100}]}]})"), "11");  // too far
+  CHECK_EQ(counts(R"({"strokes":[{"points":[{"t":0,"x":100,"y":100},{"t":900,"x":100,"y":100}]},
+                                  {"points":[{"t":1000,"x":100,"y":100},{"t":1060,"x":100,"y":100}]}]})"), "11");  // long press first
+  CHECK_EQ(counts(R"({"strokes":[{"points":[{"t":0,"x":100,"y":100},{"t":60,"x":100,"y":200}]},
+                                  {"points":[{"t":100,"x":100,"y":100},{"t":160,"x":100,"y":100}]}]})"), "11");  // first was a swipe
+  // The second tap of a double tap reports its count on the down.
+  auto dbl = player(R"({"strokes":[{"points":[{"t":0,"x":5,"y":5},{"t":50,"x":5,"y":5}]},{"points":[{"t":150,"x":5,"y":5},{"t":200,"x":5,"y":5}]}]})");
+  auto all = dbl.step(300);
+  CHECK_EQ(kinds(all), "down1 move up1 down2 move up2 ");
+  CHECK_EQ(all[3].tapCount, 2);
+}
+
+TEST(gesture_rejects_bad_specs) {
+  auto err = [](const std::string &json) {
+    gs::Plan p;
+    std::string e;
+    gs::parse(Json::parse(json), p, e);
+    return e;
+  };
+  CHECK(!err("{}").empty());
+  CHECK(!err(R"({"strokes":[]})").empty());
+  CHECK(!err(R"({"strokes":[{"points":[]}]})").empty());
+  CHECK(!err(R"({"strokes":[{"points":[{"t":10,"x":0,"y":0},{"t":5,"x":0,"y":0}]}]})").empty());
+  CHECK(!err(R"({"strokes":[{"points":[{"t":0,"x":"a","y":0}]}]})").empty());
+  CHECK(!err(R"({"strokes":[{"points":[{"t":0,"x":0,"y":0,"ease":"bounce"}]}]})").empty());
+  CHECK(!err(R"({"strokes":[{"points":[{"t":-1,"x":0,"y":0}]}]})").empty());
+  CHECK(!err(R"({"strokes":[{"points":[{"t":200000,"x":0,"y":0}]}]})").empty());
+  std::string eleven = R"({"strokes":[)";
+  for (int i = 0; i < 11; i++) eleven += std::string(i ? "," : "") + R"({"points":[{"t":0,"x":0,"y":0}]})";
+  CHECK(!err(eleven + "]}").empty());
+  char *e = nullptr;
+  CHECK(UiTreeQueryGestureCreate("not json", &e) == nullptr);
+  CHECK(e != nullptr);
+  UiTreeQueryFree(e);
+}
+
+TEST(gesture_random_plans_keep_platform_invariants) {
+  // Any plan, stepped at irregular frame times: every finger goes down once, then ends once; moves
+  // only report fingers that are down; times never go backwards; the C ABI agrees.
+  uint64_t seed = 77;
+  auto rnd = [&]() {
+    seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+    return double(seed >> 11) / double(1ULL << 53);
+  };
+  for (int c = 0; c < 400; c++) {
+    std::string json = R"({"strokes":[)";
+    int n = 1 + int(rnd() * 4);
+    for (int i = 0; i < n; i++) {
+      double t = rnd() * 300;
+      json += std::string(i ? "," : "") + R"({"cancel":)" + (rnd() < 0.2 ? "true" : "false") + R"(,"points":[)";
+      int pts = 1 + int(rnd() * 5);
+      for (int k = 0; k < pts; k++) {
+        t += rnd() < 0.3 ? 0 : rnd() * 120;
+        char buf[160];
+        std::snprintf(buf, sizeof buf, R"(%s{"t":%.3f,"x":%.2f,"y":%.2f,"ease":"%s"})", k ? "," : "", t, rnd() * 400, rnd() * 800,
+                      rnd() < 0.5 ? "linear" : "ease-out");
+        json += buf;
+      }
+      json += "]}";
+    }
+    json += "]}";
+    gs::Plan plan;
+    std::string err;
+    CHECK(gs::parse(Json::parse(json), plan, err));
+    gs::Player p(plan);
+    std::vector<int> state(plan.strokes.size(), 0);
+    double clock = 0, lastT = -1;
+    bool ok = true;
+    for (int guard = 0; guard < 10000 && !p.done(); guard++) {
+      clock += 4 + rnd() * 40;
+      for (auto &a : p.step(clock)) {
+        ok = ok && a.t >= lastT - 1e-9;
+        lastT = a.t;
+        if (a.type == gs::Action::Down) { ok = ok && state[a.pointer - 1] == 0; state[a.pointer - 1] = 1; }
+        else if (a.type == gs::Action::Up || a.type == gs::Action::Cancel) {
+          ok = ok && state[a.pointer - 1] == 1;
+          ok = ok && (a.type == gs::Action::Cancel) == plan.strokes[a.pointer - 1].cancel;
+          state[a.pointer - 1] = 2;
+        }
+        for (auto &f : a.fingers) ok = ok && state[f.id - 1] >= 1;
+      }
+    }
+    for (int s : state) ok = ok && s == 2;
+    if (!ok) std::fprintf(stderr, "  plan %d broke an invariant: %s\n", c, json.c_str());
+    CHECK(ok);
+    // The C ABI plays the same plan to the end.
+    void *g = UiTreeQueryGestureCreate(json.c_str(), nullptr);
+    CHECK(g != nullptr);
+    char *r = UiTreeQueryGestureStep(g, 1e6);
+    CHECK(Json::parse(r).get("done")->b);
+    UiTreeQueryFree(r);
+    UiTreeQueryGestureFree(g);
+  }
+}
+
+TEST(trace_drops_during_uitq_reads_are_attributed) {
+  tr::Decoded d;
+  d.refreshHz = 60;
+  d.durationMs = 600;
+  for (double t = 0; t <= 600; t += 1000.0 / 60) if (!(t > 101 && t < 150) && !(t > 401 && t < 450)) d.vsyncMs.push_back(t);
+  tr::Event e;
+  e.t = 148;
+  e.kind = tr::KNative;
+  e.name = "uitq";
+  tr::Value read, ui;
+  read.type = tr::FStr;
+  read.str = "layers";
+  ui.type = tr::FNum;
+  ui.num = 40;  // 108..148 on the main thread: the first hole; the second is the app's
+  e.fields.emplace_back("read", read);
+  e.fields.emplace_back("uiMs", ui);
+  d.events.push_back(e);
+  Json a = tr::analyze(d);
+  const Json *drops = a.get("frames")->get("drops");
+  CHECK(drops && drops->a.size() == 2);
+  if (drops && drops->a.size() == 2) {
+    CHECK_EQ(str(drops->a[0].get("uitqRead")), "layers");
+    CHECK(drops->a[1].get("uitqRead") == nullptr);
+  }
+  CHECK_EQ(a.get("frames")->get("droppedDuringUitqReads")->n, 2);
+  CHECK(hasFinding(a, "dropped-by-uitq"));
+  // The C ABI stores a read in running recordings only.
+  tr::reset();
+  UiTreeQueryTraceToolRead("layers", 12, 3);  // nothing running: ignored
+  traceCmd(R"J({"action":"start","tag":"tool"})J");
+  UiTreeQueryTraceToolRead("layers", 12, 3);
+  Json dump = traceCmd(R"J({"action":"dump","tag":"tool","raw":true})J");
+  int reads = 0;
+  for (auto &ev : dump.get("events")->a) reads += ev.get("name")->s == "uitq";
+  CHECK_EQ(reads, 1);
+  tr::reset();
+}
+
+// A large screen: `rows` list rows, each a pressable row view with a label and an icon, in a scroll
+// view taller than the screen. Returns {native, react}.
+std::pair<std::string, std::string> bigScreen(int rows) {
+  const char *press = R"(,"handlers":["onStartShouldSetResponder","onResponderGrant","onResponderRelease"])";
+  std::string kids;
+  std::vector<std::string> fibers = {fiber(-1, 3, nullptr, 0, "null")};
+  fibers.push_back(fiber(0, 5, "RCTScrollView", 2, R"({"testID":"list"})", arr4(0, 0, 400, 800)));
+  for (int i = 0; i < rows; i++) {
+    int tag = 10 + i * 3;
+    double y = i * 56;
+    std::string label = nv(tag + 1, 16, y + 8, 300, 20, R"(,"order":)" + std::to_string(i * 3 + 2) + R"(,"contents":true)");
+    std::string icon = nv(tag + 2, 360, y + 16, 24, 24, R"(,"order":)" + std::to_string(i * 3 + 3) + R"(,"backgroundColor":"#3B5BFDFF")");
+    if (!kids.empty()) kids += ",";
+    kids += nv(tag, 0, y, 400, 56, R"(,"order":)" + std::to_string(i * 3 + 1) + R"(,"backgroundColor":"#FFFFFFFF")", label + "," + icon);
+    int base = (int)fibers.size();
+    fibers.push_back(fiber(1, 5, "RCTView", tag, "{\"testID\":\"row-" + std::to_string(i) + "\"}", arr4(0, y, 400, 56), press));
+    fibers.push_back(fiber(base, 5, "RCTText", tag + 1, "{}", arr4(16, y + 8, 300, 20)));
+    fibers.push_back(fiber(base, 5, "RCTView", tag + 2, "{}", arr4(360, y + 16, 24, 24)));
+  }
+  std::string native = window(nv(2, 0, 0, 400, 800, R"(,"scroll":true,"order":0)", kids));
+  std::string r = "{\"error\":null,\"nodes\":[";
+  for (size_t i = 0; i < fibers.size(); i++) r += (i ? "," : "") + fibers[i];
+  return {native, r + "]}"};
+}
+
+TEST(large_screens_answer_within_a_budget) {
+  // Relative to parsing the inputs (so the bound holds on slow and fast machines, with sanitizers).
+  auto [native, r] = bigScreen(std::getenv("UITQ_ROWS") ? std::atoi(std::getenv("UITQ_ROWS")) : 1000);
+  if (const char *dump = std::getenv("UITQ_DUMP")) {
+    std::FILE *f = std::fopen((std::string(dump) + ".native.json").c_str(), "w"); std::fputs(native.c_str(), f); std::fclose(f);
+    f = std::fopen((std::string(dump) + ".react.json").c_str(), "w"); std::fputs(r.c_str(), f); std::fclose(f);
+  }
+  auto t0 = std::chrono::steady_clock::now();
+  for (int k = 0; k < 3; k++) { Json a = Json::parse(native); Json b = Json::parse(r); (void)a; (void)b; }
+  double parseMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 3;
+  auto timed = [&](const char *cmd) {
+    auto s0 = std::chrono::steady_clock::now();
+    Json j = query(cmd, R"({"visibleOnly":false})", native, r);
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - s0).count();
+  };
+  double measureMs = timed("measure"), coveredMs = timed("covered"), touchMs = timed("touchmap");
+  std::fprintf(stderr, "  1000 rows: parse %.1f ms, measure %.1f ms, covered %.1f ms, touchmap %.1f ms\n", parseMs, measureMs, coveredMs, touchMs);
+  CHECK(measureMs < 40 * parseMs);
+  CHECK(coveredMs < 40 * parseMs);
+  CHECK(touchMs < 40 * parseMs);
+}
+
+TEST(trace_view_animations_are_reported) {
+  tr::Decoded d;
+  d.refreshHz = 60;
+  d.durationMs = 800;
+  auto ev = [&](double t, bool running) {
+    tr::Event e;
+    e.t = t;
+    e.kind = tr::KNative;
+    e.name = "screen";
+    tr::Value n, r;
+    n.type = tr::FStr;
+    n.str = "viewAnimation";
+    r.type = tr::FBool;
+    r.num = running ? 1 : 0;
+    e.fields.emplace_back("event", n);
+    e.fields.emplace_back("running", r);
+    d.events.push_back(e);
+  };
+  ev(100, true);
+  ev(400, false);
+  Json a = tr::analyze(d);
+  CHECK(hasFinding(a, "view-animation"));
 }
 
 TEST(motion_randomized_programs_are_recovered) {

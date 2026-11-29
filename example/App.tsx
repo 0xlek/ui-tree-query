@@ -1,17 +1,21 @@
 import { useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
+import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import Svg, { Circle, Line, Rect } from 'react-native-svg';
 import { BlurView } from 'expo-blur';
 import { GlassView } from 'expo-glass-effect';
 import { AnimFixtures } from './AnimFixtures';
+import { GestureFixtures } from './GestureFixtures';
 import { LayerFixtures } from './LayerFixtures';
+import { RNGHFixtures } from './RNGHFixtures';
 
 export default function App() {
   const [presses, setPresses] = useState(0);
   const [name, setName] = useState('');
   const [submitted, setSubmitted] = useState('');
   return (
+    <GestureHandlerRootView style={{ flex: 1 }}>
     <SafeAreaProvider>
       <SafeAreaView style={styles.container}>
         <ScrollView testID="main">
@@ -93,12 +97,15 @@ export default function App() {
           <View testID="invisible" style={[styles.box, { opacity: 0 }]} />
           <LayerFixtures />
           <AnimFixtures />
+          <GestureFixtures />
+          <RNGHFixtures />
           <View testID="offscreen" style={styles.offscreen} />
         </ScrollView>
         {/* Pinned to the bottom with no keyboard avoidance: the keyboard covers it. */}
         <TextInput testID="field-bottom" placeholder="Covered by the keyboard" style={[styles.field, styles.bottomField]} />
       </SafeAreaView>
     </SafeAreaProvider>
+    </GestureHandlerRootView>
   );
 }
 

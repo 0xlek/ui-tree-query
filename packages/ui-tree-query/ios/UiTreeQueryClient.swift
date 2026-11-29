@@ -128,25 +128,51 @@ final class UiTreeQueryClient: NSObject {
     case "screenshot":
       let shot = Self.json(Screenshot.capture(Screenshot.Options(params))) ?? "null"
       send(t, raw: "{\"type\":\"response\",\"id\":\(id),\"ok\":true,\"platform\":\"ios\",\"result\":{\"screenshot\":\(shot)}}")
-    case "tree", "measure", "fits", "squeezed", "testids", "styles", "covered", "layers", "touchmap":
-      // Same main-thread turn as the snapshot, so the pixels match the geometry. The screenshot goes
-      // first: after the snapshot has read every view, drawHierarchy without a screen update draws black.
-      let shot = params["screenshot"] != nil ? Self.json(Screenshot.capture(Screenshot.Options(params["screenshot"]))) : nil
-      let native = NativeTree.snapshot(visibleOnly: params["visibleOnly"] as? Bool ?? true)
+    case "tree", "measure", "fits", "squeezed", "testids", "styles", "covered", "layers", "touchmap", "pressstate":
+      // The React walk first (JS thread), then the native snapshot in the same main-thread turn as
+      // the walk's answer arrives: the two describe the screen within a frame of each other, rather
+      // than up to the walk's duration apart. The C++ join then runs off the main thread.
+      var hitAt: CGPoint?
+      if cmd == "layers", let at = params["at"] as? [String: Any], let x = (at["x"] as? NSNumber)?.doubleValue, let y = (at["y"] as? NSNumber)?.doubleValue {
+        hitAt = CGPoint(x: x, y: y)
+      }
+      let tracing = UiTreeQueryTraceRunning() != 0
+      let shotOptions = params["screenshot"]
       params.removeValue(forKey: "screenshot")
       let paramsJson = Self.json(params) ?? "{}"
-      let nativeJson = Self.json(native) ?? "null"
+      let jsStart = CACurrentMediaTime()
       runWalker { [weak self] react, error in
-        guard let out = UiTreeQueryBuild(cmd, paramsJson, nativeJson, react ?? "null", error ?? "") else { return }
-        let body = String(cString: out)
-        UiTreeQueryFree(out)
-        let result = shot.map { Self.withField(body, "screenshot", $0) } ?? body
-        self?.send(t, raw: "{\"type\":\"response\",\"id\":\(id),\"ok\":true,\"platform\":\"ios\",\"result\":\(result)}")
+        let jsMs = (CACurrentMediaTime() - jsStart) * 1000
+        let uiStart = CACurrentMediaTime()
+        // The screenshot goes first: after the snapshot has read every view, drawHierarchy without a
+        // screen update draws black.
+        let shot = shotOptions != nil ? Self.json(Screenshot.capture(Screenshot.Options(shotOptions))) : nil
+        let native: Any = cmd == "pressstate"
+          ? ["jsResponderTag": NativeTree.jsResponderTag() ?? 0] as [String: Any]
+          : NativeTree.snapshot(visibleOnly: params["visibleOnly"] as? Bool ?? true, hitAt: hitAt)
+        let nativeJson = Self.json(native) ?? "null"
+        // While a trace records, stamp this read into it: drops it causes are the tool's, not the app's.
+        if tracing { UiTreeQueryTraceToolRead(cmd, (CACurrentMediaTime() - uiStart) * 1000, jsMs) }
+        DispatchQueue.global(qos: .userInitiated).async {
+          guard let out = UiTreeQueryBuild(cmd, paramsJson, nativeJson, react ?? "null", error ?? "") else { return }
+          let body = String(cString: out)
+          UiTreeQueryFree(out)
+          let result = shot.map { Self.withField(body, "screenshot", $0) } ?? body
+          self?.send(t, raw: "{\"type\":\"response\",\"id\":\(id),\"ok\":true,\"platform\":\"ios\",\"result\":\(result)}")
+        }
       }
     case "focus", "type", "blur":
       params.removeValue(forKey: "cmd")
       let result = Self.json(TextInputs.command(cmd, params)) ?? "{\"ok\":false,\"error\":\"result not serializable\"}"
       send(t, raw: "{\"type\":\"response\",\"id\":\(id),\"ok\":true,\"platform\":\"ios\",\"result\":\(result)}")
+    case "scrollstate":
+      let result = Self.json(["scrollers": NativeTree.scrollState()]) ?? "{}"
+      send(t, raw: "{\"type\":\"response\",\"id\":\(id),\"ok\":true,\"platform\":\"ios\",\"result\":\(result)}")
+    case "gesture":
+      GesturePlayer.play(params) { [weak self] r in
+        let result = Self.json(r) ?? "{\"ok\":false,\"error\":\"result not serializable\"}"
+        self?.send(t, raw: "{\"type\":\"response\",\"id\":\(id),\"ok\":true,\"platform\":\"ios\",\"result\":\(result)}")
+      }
     case "touch":
       params.removeValue(forKey: "cmd")
       let result = Self.json(TouchInjector.inject(params)) ?? "{\"ok\":false,\"error\":\"result not serializable\"}"

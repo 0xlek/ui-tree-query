@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { Image, Pressable, StyleSheet, Text, View } from 'react-native';
 
 // Z-order and touch fixtures:
 // - z-toast is drawn before z-header and sits partly under it; z-hidden is entirely under it.
@@ -58,6 +58,18 @@ export function LayerFixtures() {
         </Pressable>
         {late ? <View testID="late-box" style={styles.lateBox} /> : null}
       </View>
+      {/* A photo (an opaque JPEG, cover-filled) drawn over a label: the label is hidden. */}
+      <View style={styles.photoStage}>
+        <Text testID="under-photo" style={styles.underPhoto}>Price $24.00</Text>
+        <Image testID="photo-cover" source={require('./assets/cover.jpg')} resizeMode="cover" style={styles.photo} />
+      </View>
+      {/* Text truncation both platforms must agree on: one line stretched to a 48 pt row, and a title
+          that fits once its font shrinks. */}
+      <View style={styles.titleRow}>
+        <View style={styles.avatar} />
+        <Text testID="title-stretched" numberOfLines={1} style={styles.title}>A long title that needs two lines here</Text>
+      </View>
+      <Text testID="title-shrunk" numberOfLines={1} adjustsFontSizeToFit style={styles.shrunk}>Shrinks to fit this box</Text>
       <Text testID="slop-counts">{`row ${slop.row} dot ${slop.dot}`}</Text>
       <Text testID="press-counts">{`card ${counts.card} button ${counts.button} steal ${counts.steal} steal-button ${counts.stealButton}`}</Text>
     </View>
@@ -83,5 +95,12 @@ const styles = StyleSheet.create({
   slopRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', padding: 16, borderRadius: 16, backgroundColor: '#FFFFFF' },
   dot: { width: 24, height: 24, borderRadius: 12, backgroundColor: '#12A150' },
   inline: { flexDirection: 'row', gap: 12, alignItems: 'center' },
+  titleRow: { flexDirection: 'row', width: 248, height: 48, gap: 8 },
+  photoStage: { height: 80, width: 240 },
+  underPhoto: { position: 'absolute', left: 20, top: 30, fontSize: 16 },
+  photo: { position: 'absolute', left: 0, top: 0, width: 240, height: 80 },
+  avatar: { width: 40, height: 48, borderRadius: 20, backgroundColor: '#E8ECFF' },
+  title: { width: 200, fontSize: 16 },
+  shrunk: { width: 200, fontSize: 24 },
   lateBox: { width: 40, height: 40, borderRadius: 8, backgroundColor: '#D93A3A' },
 });

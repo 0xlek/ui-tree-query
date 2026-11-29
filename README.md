@@ -82,6 +82,21 @@ uitq touches [--verify]            # every pressable: does a touch at its middle
 - `press` sends real touches: `MotionEvent`s on Android, and on iOS a `UITouch` / `UIEvent` through `UIApplication.sendEvent` (private UIKit API; the module is debug-only). React Native's responder system, Gesture Handler and native scrolling see them like a finger.
 - Conflicts are proven with Pressability's own state while the touch is held, for example a card with a capture handler that takes its button's press.
 
+## Gestures
+
+Fingers as a person moves them, played natively at display rate with multi-touch events (UITouch + HID hand events on iOS, multi-pointer MotionEvents on Android). Fingers land and lift at their exact planned times and keep reporting while held still, so double taps, flings and stops behave as on a device.
+
+```sh
+uitq press row-1 --taps 2                                # double tap
+uitq swipe --from 200,700 --to 200,300 --duration 150    # released while moving: a scroll view flings
+uitq swipe --path "60,400 200,300 340,400" --ease ease-in-out --release hold
+uitq swipe feed --moves "up 50%, down 50%" --repeat 3    # one finger, up and down three times, then released
+uitq pinch photo --scale 2 --rotate 15                   # two fingers spreading and turning
+uitq gesture --file gesture.json                         # any fingers: {"strokes":[{"points":[{"t","x","y","ease"}]}]}
+```
+
+Each prints how the scroll views under the finger moved (and how far they kept going after release), or the element's frame before and after.
+
 ## Release
 
 Publishing runs in GitHub Actions (`.github/workflows/ci.yml`) after the tests pass.

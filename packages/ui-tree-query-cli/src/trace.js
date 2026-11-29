@@ -139,8 +139,11 @@ function summary(dump, paint, { all = false } = {}) {
     `${f.count ?? 0} frames at ${dump.refreshHz ?? '?'} Hz · ${f.dropped ? c.red(`${f.dropped} dropped`) : '0 dropped'} · ` +
     `${dump.entries ?? 0} entries${dump.lost ? c.yellow(` · ${dump.lost} lost`) : ''}`);
   if (Array.isArray(f.drops) && f.drops.length) {
-    const shown = f.drops.slice(0, 12).map((g) => `${g.at} ms (+${g.gapMs} ms, ${g.frames} lost)`);
+    const shown = f.drops.slice(0, 12).map((g) => `${g.at} ms (+${g.gapMs} ms, ${g.frames} lost${g.uitqRead ? `, during uitq's ${g.uitqRead} read` : ''})`);
     lines.push(c.dim(`drops at: ${shown.join(', ')}${f.drops.length > 12 ? `, … ${f.drops.length - 12} more` : ''}`));
+  }
+  if (fin(f.uitqReads) && f.uitqReads > 0) {
+    lines.push(c.dim(`uitq read the screen ${f.uitqReads} time${f.uitqReads === 1 ? '' : 's'} during the recording; ${f.droppedDuringUitqReads || 0} of the dropped frames fall in those reads`));
   }
   if (dump.stopReason === 'max-duration' && fin(dump.maxMs)) lines.push(c.yellow(`stopped at its ${dump.maxMs} ms limit (start with --max to record longer)`));
   if (dump.sampler) lines.push(c.dim(`native sampler: ${dump.sampler.avgUs} µs per frame on average, ${dump.sampler.maxUs} µs at most, over ${dump.sampler.ticks} frames`));

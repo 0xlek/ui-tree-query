@@ -24,6 +24,7 @@ object TraceSampler {
     val identity = System.identityHashCode(view)
     var skip = 1  // a new or recycled view's first frame may still show its old values
     var gone = false
+    var tween = false  // a legacy View Animation runs on it or an ancestor (invisible to the sampler)
   }
 
   // Field indices: keep in sync with SampleField in cpp/Trace.hpp.
@@ -45,7 +46,7 @@ object TraceSampler {
   private val values = DoubleArray(21)
   // Set by a global layout pass while recording (views mounted, moved, re-laid out): re-resolve soon.
   private var dirty = false
-  private var listening: WeakReference<View> = WeakReference(null)
+  private val listening = java.util.WeakHashMap<View, Boolean>()
   private val layoutListener = android.view.ViewTreeObserver.OnGlobalLayoutListener { dirty = true }
   private val rect = RectF()
   private val loc = IntArray(2)
@@ -72,10 +73,13 @@ object TraceSampler {
     val v = UiTreeQueryCore.traceWatchVersion()
     framesSinceResolve++
     val activity = FpsMeter.activityProvider()
-    activity?.window?.decorView?.let { decor ->
-      if (listening.get() !== decor) {
-        decor.viewTreeObserver.addOnGlobalLayoutListener(layoutListener)
-        listening = WeakReference(decor)
+    // Watch every window's layout (a Modal is its own window): views mounting there re-resolve too.
+    activity?.let { act ->
+      for (root in NativeTree.rootViews(act)) {
+        if (!listening.containsKey(root)) {
+          root.viewTreeObserver.addOnGlobalLayoutListener(layoutListener)
+          listening[root] = true
+        }
       }
     }
     if (v != version || (dirty && framesSinceResolve >= 3) || (entries.size < patternCount && framesSinceResolve >= 30)) {
@@ -101,8 +105,26 @@ object TraceSampler {
         e.skip--
         continue
       }
+      // A legacy View Animation (some screen transitions) moves pixels without changing the view's
+      // matrix or position, so the sampler cannot see it: say when one runs, instead of reporting
+      // still values as if nothing moved.
+      val tween = tweenRunning(view)
+      if (tween != e.tween) {
+        e.tween = tween
+        UiTreeQueryCore.traceNativeEvent(e.index, "viewAnimation", "{\"running\":$tween}")
+      }
       sample(e, view, d)
     }
+  }
+
+  private fun tweenRunning(view: View): Boolean {
+    var v: View? = view
+    while (v != null) {
+      val a = v.animation
+      if (a != null && a.hasStarted() && !a.hasEnded()) return true
+      v = v.parent as? View
+    }
+    return false
   }
 
   private fun resolve() {
@@ -115,7 +137,8 @@ object TraceSampler {
       val dm = activity.resources.displayMetrics
       UiTreeQueryCore.traceSetScreen(dm.widthPixels / dm.density.toDouble(), dm.heightPixels / dm.density.toDouble())
       UiTreeQueryCore.traceSetPixel(1.0 / dm.density.coerceAtLeast(1f))
-      activity.window?.decorView?.let { walk(it, found) }
+      // Every window: a watched view inside an RN Modal (its own dialog window) resolves too.
+      for (root in NativeTree.rootViews(activity)) walk(root, found)
     }
     // Same view as before keeps its state; a new or recycled view for an index is reported as mounted;
     // indexes no longer found are unmounted.

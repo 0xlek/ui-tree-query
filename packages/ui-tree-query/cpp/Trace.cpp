@@ -848,6 +848,21 @@ extern "C" void UiTreeQueryTraceSetPixel(double pt) {
   if (std::isfinite(pt) && pt > 0 && pt <= 1) gPixel.store(pt);
 }
 
+/// uitq's own work during a recording: a read of the screen took `uiMs` on the main thread and `jsMs`
+/// on the JS thread, ending now. Stored in every running recording, so drops can be put down to it.
+extern "C" void UiTreeQueryTraceToolRead(const char *what, double uiMs, double jsMs) {
+  if (gRunning.load() == 0) return;
+  Payload p;
+  const char *w = what ? what : "read";
+  p.string(intern("read", 4), w, std::strlen(w));
+  if (std::isfinite(uiMs) && uiMs >= 0) p.num(intern("uiMs", 4), uiMs);
+  if (std::isfinite(jsMs) && jsMs >= 0) p.num(intern("jsMs", 4), jsMs);
+  uint32_t nm = intern("uitq", 4);
+  for (int i = 0; i < kRecs; i++) {
+    if (gRecs[i].state.load() == 1) append(handleOf(i), KNative, nm, p);
+  }
+}
+
 /// A watched view's lifetime: "mounted" when a (new or recycled) view starts carrying the id (its
 /// first values belong to the new view), "unmounted" when it leaves the window.
 static void lifetime(int index, const char *what) {

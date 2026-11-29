@@ -107,6 +107,34 @@ final class NativeTreeTests: XCTestCase {
     UiTreeQueryTraceReset()
   }
 
+  /// A container that passes touches through (hitTest returns nil where no subview is), like the
+  /// floating tab-bar container react-native-screens adds over each screen.
+  final class PassThroughContainer: UIView {
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+      let hit = super.hitTest(point, with: event)
+      return hit === self ? nil : hit
+    }
+  }
+
+  func testPassThroughContainersAreReported() {
+    let w = window()
+    let container = PassThroughContainer(frame: w.bounds)
+    let bar = UIView(frame: CGRect(x: 0, y: 700, width: 400, height: 100))
+    container.addSubview(bar)
+    w.addSubview(container)
+    let plain = UIView(frame: CGRect(x: 0, y: 0, width: 50, height: 50))
+    w.addSubview(plain)
+    NativeTree.passThroughBudget = 64
+    XCTAssertTrue(NativeTree.passesTouchesThrough(container))
+    XCTAssertFalse(NativeTree.passesTouchesThrough(plain))       // does not override hit testing
+    XCTAssertFalse(NativeTree.passesTouchesThrough(bar))
+    container.tag = 12
+    XCTAssertFalse(NativeTree.passesTouchesThrough(container))   // React views: pointerEvents from props
+    container.tag = 0
+    let snap = snapshot(w)
+    XCTAssertTrue(String(data: try! JSONSerialization.data(withJSONObject: snap), encoding: .utf8)!.contains("\"passThrough\":true"))
+  }
+
   func testFramesAreInWindowAndScreenCoordinates() {
     let w = window()
     let a = add(w, CGRect(x: 10, y: 20, width: 100, height: 100), tag: 2)
@@ -290,6 +318,66 @@ final class NativeTreeTests: XCTestCase {
     XCTAssertGreaterThan(tm?["lines"] as? Int ?? 0, 2)
     XCTAssertEqual(tm?["renderedLines"] as? Int, 2)
     XCTAssertGreaterThan((tm?["natural"] as? [String: Any])?["w"] as? CGFloat ?? 0, 200)
+  }
+
+  /// A fake paragraph carrying React Native's `_paragraphAttributes` ivar (same type encoding), so
+  /// the reader and the layout are tested as on a real Fabric paragraph.
+  static var textKey = 0
+  static let rnParagraphClass: AnyClass = {
+    let cls: AnyClass = objc_allocateClassPair(UIView.self, "FakeRNParagraphView", 0)!
+    let enc = "{ParagraphAttributes=" + NativeTree.paragraphFields + "\"minimumFontScale\"d}"
+    let added = enc.withCString { class_addIvar(cls, "_paragraphAttributes", 48, 3, $0) }
+    precondition(added, "class_addIvar failed")
+    // attributedText, as RCTParagraphComponentView exposes it.
+    let getter: @convention(block) (AnyObject) -> AnyObject? = { obj in objc_getAssociatedObject(obj, &NativeTreeTests.textKey) as AnyObject? }
+    class_addMethod(cls, NSSelectorFromString("attributedText"), imp_implementationWithBlock(getter), "@@:")
+    objc_registerClassPair(cls)
+    return cls
+  }()
+
+  private func rnParagraph(_ text: String, frame: CGRect, maxLines: Int32, mode: Int32 = 2) -> UIView {
+    let p = (Self.rnParagraphClass as! UIView.Type).init(frame: frame)
+    objc_setAssociatedObject(p, &Self.textKey, NSAttributedString(string: text, attributes: [.font: UIFont.systemFont(ofSize: 16)]), .OBJC_ASSOCIATION_RETAIN)
+    let ivar = class_getInstanceVariable(type(of: p), "_paragraphAttributes")!
+    let ptr = UnsafeMutableRawPointer(Unmanaged.passUnretained(p).toOpaque()).advanced(by: ivar_getOffset(ivar))
+    ptr.storeBytes(of: maxLines, as: Int32.self)
+    ptr.storeBytes(of: mode, toByteOffset: 4, as: Int32.self)
+    ptr.storeBytes(of: false, toByteOffset: 12, as: Bool.self)
+    let inner = FakeParagraphTextView(frame: p.bounds)
+    inner.drawingFrame = p.bounds
+    p.addSubview(inner)
+    return p
+  }
+
+  func testTruncationComesFromReactNativesLayout() {
+    let w = window()
+    let long = "A long title that needs two lines here"
+    // numberOfLines 1 stretched to 48 pt by its row: one line with an ellipsis, not "wraps".
+    let one = rnParagraph(long, frame: CGRect(x: 0, y: 0, width: 200, height: 48), maxLines: 1)
+    one.tag = 2
+    // No line limit, same box: two lines fit.
+    let free = rnParagraph(long, frame: CGRect(x: 0, y: 60, width: 200, height: 48), maxLines: 0)
+    free.tag = 3
+    // No line limit, a 20 pt box, three lines of text: clipped, no ellipsis.
+    let clipped = rnParagraph(long + " and then some more words to fill a third line", frame: CGRect(x: 0, y: 120, width: 200, height: 20), maxLines: 0)
+    clipped.tag = 4
+    // ellipsizeMode clip with one line: cut, no ellipsis.
+    let clipMode = rnParagraph(long, frame: CGRect(x: 0, y: 160, width: 120, height: 22), maxLines: 1, mode: 0)
+    clipMode.tag = 5
+    for v in [one, free, clipped, clipMode] { w.addSubview(v) }
+    let snap = snapshot(w)
+    let tm = { (tag: Int) in self.find(snap, tag: tag)?["textMetrics"] as? [String: Any] }
+    XCTAssertEqual(NativeTree.paragraphAttributes(one)?.maxLines, 1)
+    XCTAssertEqual(tm(2)?["truncated"] as? Bool, true)
+    XCTAssertEqual(tm(2)?["ellipsized"] as? Bool, true)
+    XCTAssertEqual(tm(2)?["renderedLines"] as? Int, 1)
+    XCTAssertEqual(tm(3)?["truncated"] as? Bool, false)
+    XCTAssertEqual(tm(3)?["renderedLines"] as? Int, 2)
+    XCTAssertEqual(tm(4)?["truncated"] as? Bool, true, "\(String(describing: tm(4)))")
+    XCTAssertEqual(tm(4)?["ellipsized"] as? Bool, false)
+    XCTAssertEqual(tm(5)?["truncated"] as? Bool, true, "\(String(describing: tm(5)))")
+    XCTAssertEqual(tm(5)?["ellipsized"] as? Bool, false)
+    XCTAssertNil(NativeTree.paragraphAttributes(UIView()))
   }
 
   func testTextMetricsForPlainLabels() {

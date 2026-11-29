@@ -74,13 +74,13 @@ enum TouchInjector {
     ]
   }
 
-  private static func unavailable(_ what: String) -> [String: Any] {
+  static func unavailable(_ what: String) -> [String: Any] {
     touch = nil
     return ["ok": false, "error": "touch injection is unavailable on this iOS version (\(what) is missing)"]
   }
 
   /// The topmost visible window (keyboard windows included, as for a finger) that takes the point.
-  private static func windowAt(_ screenPoint: CGPoint) -> UIWindow? {
+  static func windowAt(_ screenPoint: CGPoint) -> UIWindow? {
     let windows = NativeTree.visibleScenes().flatMap { $0.windows }
       .filter { !$0.isHidden && $0.alpha > 0.01 && $0.accessibilityIdentifier != FpsMeter.overlayIdentifier }
       .sorted { $0.windowLevel > $1.windowLevel }
@@ -93,55 +93,55 @@ enum TouchInjector {
 
   // MARK: private API calls, each checked first
 
-  private static func imp(_ obj: AnyObject, _ name: String) -> (Selector, IMP)? {
+  static func imp(_ obj: AnyObject, _ name: String) -> (Selector, IMP)? {
     let sel = NSSelectorFromString(name)
     guard obj.responds(to: sel), let m = class_getInstanceMethod(type(of: obj), sel) else { return nil }
     return (sel, method_getImplementation(m))
   }
 
-  private static func set(_ obj: AnyObject, _ name: String, _ arg: AnyObject) -> Bool {
+  static func set(_ obj: AnyObject, _ name: String, _ arg: AnyObject) -> Bool {
     guard let (sel, f) = imp(obj, name) else { return false }
     unsafeBitCast(f, to: (@convention(c) (AnyObject, Selector, AnyObject) -> Void).self)(obj, sel, arg)
     return true
   }
 
-  private static func call(_ obj: AnyObject, _ name: String) -> Bool {
+  static func call(_ obj: AnyObject, _ name: String) -> Bool {
     guard let (sel, f) = imp(obj, name) else { return false }
     unsafeBitCast(f, to: (@convention(c) (AnyObject, Selector) -> Void).self)(obj, sel)
     return true
   }
 
-  private static func callInt(_ obj: AnyObject, _ name: String, _ v: Int) -> Bool {
+  static func callInt(_ obj: AnyObject, _ name: String, _ v: Int) -> Bool {
     guard let (sel, f) = imp(obj, name) else { return false }
     unsafeBitCast(f, to: (@convention(c) (AnyObject, Selector, Int) -> Void).self)(obj, sel, v)
     return true
   }
 
-  private static func callBool(_ obj: AnyObject, _ name: String, _ v: Bool) -> Bool {
+  static func callBool(_ obj: AnyObject, _ name: String, _ v: Bool) -> Bool {
     guard let (sel, f) = imp(obj, name) else { return false }
     unsafeBitCast(f, to: (@convention(c) (AnyObject, Selector, Bool) -> Void).self)(obj, sel, v)
     return true
   }
 
-  private static func callDouble(_ obj: AnyObject, _ name: String, _ v: Double) -> Bool {
+  static func callDouble(_ obj: AnyObject, _ name: String, _ v: Double) -> Bool {
     guard let (sel, f) = imp(obj, name) else { return false }
     unsafeBitCast(f, to: (@convention(c) (AnyObject, Selector, Double) -> Void).self)(obj, sel, v)
     return true
   }
 
-  private static func callPointBool(_ obj: AnyObject, _ name: String, _ p: CGPoint, _ b: Bool) -> Bool {
+  static func callPointBool(_ obj: AnyObject, _ name: String, _ p: CGPoint, _ b: Bool) -> Bool {
     guard let (sel, f) = imp(obj, name) else { return false }
     unsafeBitCast(f, to: (@convention(c) (AnyObject, Selector, CGPoint, Bool) -> Void).self)(obj, sel, p, b)
     return true
   }
 
-  private static func callObjectBool(_ obj: AnyObject, _ name: String, _ o: AnyObject, _ b: Bool) -> Bool {
+  static func callObjectBool(_ obj: AnyObject, _ name: String, _ o: AnyObject, _ b: Bool) -> Bool {
     guard let (sel, f) = imp(obj, name) else { return false }
     unsafeBitCast(f, to: (@convention(c) (AnyObject, Selector, AnyObject, Bool) -> Void).self)(obj, sel, o, b)
     return true
   }
 
-  private static func callPointer(_ obj: AnyObject, _ name: String, _ p: UnsafeMutableRawPointer) -> Bool {
+  static func callPointer(_ obj: AnyObject, _ name: String, _ p: UnsafeMutableRawPointer) -> Bool {
     guard let (sel, f) = imp(obj, name) else { return false }
     unsafeBitCast(f, to: (@convention(c) (AnyObject, Selector, UnsafeMutableRawPointer) -> Void).self)(obj, sel, p)
     return true
@@ -157,9 +157,36 @@ enum TouchInjector {
   private typealias SetInteger = @convention(c) (UnsafeMutableRawPointer, UInt32, Int) -> Void
 
   private static let iokit: UnsafeMutableRawPointer? = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_NOW)
-  private static func symbol<T>(_ name: String, _: T.Type) -> T? {
+  static func symbol<T>(_ name: String, _: T.Type) -> T? {
     guard let h = iokit, let s = dlsym(h, name) else { return nil }
     return unsafeBitCast(s, to: T.self)
+  }
+
+  /// A hand event with several fingers (window points), as the digitizer sends for multi-touch.
+  /// `touching` is false for a finger lifting in this event; `moved` marks fingers whose position changed.
+  static func hidHandEvent(_ fingers: [(id: Int, location: CGPoint, touching: Bool, moved: Bool, changed: Bool)]) -> UnsafeMutableRawPointer? {
+    guard let hand = symbol("IOHIDEventCreateDigitizerEvent", CreateHand.self),
+          let finger = symbol("IOHIDEventCreateDigitizerFingerEvent", CreateFinger.self),
+          let append = symbol("IOHIDEventAppendEvent", Append.self),
+          let setInt = symbol("IOHIDEventSetIntegerValue", SetInteger.self) else { return nil }
+    let time = mach_absolute_time()
+    let displayIntegrated: UInt32 = 0xB0019
+    let touchMask: UInt32 = 0x2, rangeMask: UInt32 = 0x1, positionMask: UInt32 = 0x4
+    let anyTouching: UInt8 = fingers.contains { $0.touching } ? 1 : 0
+    guard let handEvent = hand(kCFAllocatorDefault, time, 3, 0, 0, touchMask, 0, 0, 0, 0, 0, 0, anyTouching, anyTouching, 0) else { return nil }
+    setInt(handEvent, displayIntegrated, 1)
+    for f in fingers {
+      let touching: UInt8 = f.touching ? 1 : 0
+      let mask = f.changed ? (rangeMask | touchMask) : (f.moved ? positionMask : 0)
+      if let e = finger(kCFAllocatorDefault, time, UInt32(f.id), UInt32(f.id + 1), mask, Double(f.location.x), Double(f.location.y), 0, 0, 0, touching, touching, 0) {
+        setInt(e, displayIntegrated, 1)
+        append(handEvent, e, 0)
+        Unmanaged<AnyObject>.fromOpaque(e).release()
+      }
+    }
+    lastHID.map { Unmanaged<AnyObject>.fromOpaque($0).release() }
+    lastHID = handEvent
+    return handEvent
   }
 
   /// A hand event with one finger at `location` (window points), as the digitizer would send.
