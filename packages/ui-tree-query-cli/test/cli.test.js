@@ -433,3 +433,72 @@ test('back on an iOS presented sheet pulls it down instead of the edge swipe; a 
   assert.equal(f.code, 1, f.stdout + f.stderr);
   assert.match(f.stderr, /presented fullScreen.*no system gesture closes it/);
 });
+
+test('perf start, stop prints the report (exit 1 with warnings), nodes prints why views are native', async (t) => {
+  const port = await freePort();
+  const server = await serve(port, tmpDir());
+  t.after(() => server.child.kill());
+  const seen = [];
+  const app = await fakeApp(port, hello(), (m) => {
+    const ok = (result) => ({ type: 'response', id: m.id, ok: true, result });
+    if (m.cmd === 'perf') {
+      seen.push(m.params.action);
+      if (m.params.action === 'start') return ok({ ok: true, action: 'start', renders: true, commits: true });
+      if (m.params.action === 'stop') return ok({ ok: true, action: 'stop' });
+      if (m.params.action === 'dump') return ok({ ok: true, tag: 'p', durationMs: 2000, commits: 3, reactCommits: 2, renders: 7, interactions: [
+        { label: 'tap press-me', startMs: 100, screenDoneMs: 48, commits: 2, renders: 7, mutations: { update: 1 }, components: [{ type: 'Row', owner: 'List', renders: 3, causes: { parent: 3 }, views: 2, viewsUpdated: 0 }] }],
+        findings: [{ rule: 'wasted-render', severity: 'warning', message: 'Row rendered 3 times during tap press-me and none of its 2 views changed' }] });
+    }
+    if (m.cmd === 'perfnodes') return ok({ hosts: 10, nativeViews: 5, views: 9, viewsFlattened: 4, viewsForTestIDOnly: 2, removable: [{ tag: 11, owner: 'Card', reason: 'collapsable={false}' }], chains: [{ length: 5, owner: 'List', tag: 21 }], byOwner: [{ owner: 'List', hosts: 6, nativeViews: 2 }] });
+    return ok({});
+  });
+  t.after(() => app.close());
+  await new Promise((r) => setTimeout(r, 100));
+  const s = await uitq(['perf', 'start', 'p', '--port', String(port)]);
+  assert.equal(s.code, 0, s.stdout + s.stderr);
+  assert.match(s.stdout, /React renders, Fabric commits and mounts/);
+  const st = await uitq(['perf', 'stop', '--port', String(port)]);
+  assert.equal(st.code, 1, st.stdout + st.stderr);
+  assert.deepEqual(seen, ['start', 'stop', 'dump']);
+  assert.match(st.stdout, /tap press-me .*screen done 48 ms after it/);
+  assert.match(st.stdout, /Row \(from List\) ×3 \(parent ×3\) · 0 of 2 views updated/);
+  assert.match(st.stdout, /warning wasted-render: Row rendered 3 times/);
+  const nd = await uitq(['perf', 'nodes', '--port', String(port)]);
+  assert.equal(nd.code, 0, nd.stdout + nd.stderr);
+  assert.match(nd.stdout, /10 host elements .*→ 5 native views/);
+  assert.match(nd.stdout, /#11 in Card: collapsable=\{false\}/);
+  assert.match(nd.stdout, /5 deep from #21 in List/);
+});
+
+test('tap refuses when only a scroll view would take the touch, and reads again an element still mounting', async (t) => {
+  const port = await freePort();
+  const server = await serve(port, tmpDir());
+  t.after(() => server.child.kill());
+  let measures = 0;
+  const app = await fakeApp(port, hello(), (m) => {
+    const ok = (result) => ({ type: 'response', id: m.id, ok: true, result });
+    const id = m.params && m.params.match && m.params.match.testID;
+    const vis = { screenVisibleRect: { x: 0, y: 100, w: 200, h: 40 }, screenFrame: { x: 0, y: 100, w: 200, h: 40 } };
+    if (m.cmd === 'screens') return ok({ ok: true, screens: [] });
+    if (m.cmd === 'measure' && id === 'txn-1') return ok({ joined: [{ testID: 'txn-1', tag: 5, status: 'visible', native: vis }] });
+    if (m.cmd === 'measure' && id === 'btn') {
+      measures++;
+      return ok({ joined: [{ testID: 'btn', tag: 6, status: measures < 2 ? 'not-mounted' : 'visible', handlers: ['onClick'], native: measures < 2 ? {} : vis }] });
+    }
+    if (m.cmd === 'layers') {
+      const self = m.params.target === 'btn';
+      return ok({ touch: { hit: { testID: m.params.target, relation: 'self' }, receiver: self ? { testID: 'btn', type: 'RCTView', relation: 'self' } : { testID: 'activity-list', type: 'RCTScrollView', relation: 'ancestor' } } });
+    }
+    if (m.cmd === 'touch') return ok({ ok: true });
+    return ok({});
+  });
+  t.after(() => app.close());
+  await new Promise((r) => setTimeout(r, 100));
+  const r = await uitq(['tap', 'txn-1', '--port', String(port)]);
+  assert.equal(r.code, 1, r.stdout + r.stderr);
+  assert.match(r.stderr, /no onPress handler.*which scrolls/);
+  const b = await uitq(['tap', 'btn', '--port', String(port)]);
+  assert.equal(b.code, 0, b.stdout + b.stderr);
+  assert.ok(measures >= 2, `measured ${measures} times`);
+  assert.match(b.stdout, /a finger at/);
+});

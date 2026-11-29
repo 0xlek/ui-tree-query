@@ -26,6 +26,17 @@ char *UiTreeQueryBuildWalk(const char *cmd, const char *params, const char *nati
 /// own command; route reads the navigation state. Returns malloc'd JSON (UiTreeQueryFree).
 char *UiTreeQueryReactAction(void *jsiRuntime, const char *params);
 
+/// `uitq perf` (Perf*.cpp). On the JS thread: {action: start (tag?) | stop | status}; start installs the
+/// render recorder and registers Fabric's commit / mount hooks. Returns malloc'd JSON.
+char *UiTreeQueryPerfCommand(void *jsiRuntime, const char *params);
+/// Any thread (not the JS or main thread: it diffs the recorded trees): the report as malloc'd JSON.
+char *UiTreeQueryPerfDump(const char *params);
+/// Marks an interaction (a touch, a gesture, a tap) in the running perf recording, if any: its id (0 when
+/// not recording).
+unsigned long long UiTreeQueryPerfMark(const char *what);
+/// Takes back a mark (by the id UiTreeQueryPerfMark returned) whose action then failed.
+void UiTreeQueryPerfUnmark(unsigned long long id);
+
 // FPS meter and recorder. Call UiTreeQueryFpsFrame once per hardware vsync callback with the
 // vsync timestamp in seconds and the wall clock in epoch milliseconds.
 void UiTreeQueryFpsFrame(double vsyncSeconds, double nowEpochMs);

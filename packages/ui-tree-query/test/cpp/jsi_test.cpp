@@ -2,6 +2,8 @@
 // fiber-shaped fixtures built in JS: the invariants the walker promises the app (never throw, never
 // call an app getter, never change app data, bounded output) and parity with React's shapes.
 #include "FiberWalk.hpp"
+#include "Perf.hpp"
+#include "PerfJsi.hpp"
 #include "Json.hpp"
 
 #include <hermes/hermes.h>
@@ -234,6 +236,20 @@ static void pressStateOnlyWhenNeeded() {
   CHECK(str(nodes(t)->a[1].get("pressState")) == "RESPONDER_ACTIVE_PRESS_IN");
 }
 
+static void handlersPastThePropsCap() {
+  Env e;
+  e.eval(R"JS(
+    var props = {};
+    for (var i = 0; i < 120; i++) props['k' + i] = i;
+    props.onPress = function () {};
+    var root = link(fiber(3, null, null), host('RCTView', 1, props));
+    globalThis.__REACT_DEVTOOLS_GLOBAL_HOOK__ = hookWith({ current: root });
+  )JS");
+  Json r = e.walk("touchmap");
+  const Json *h = byTag(r, 1)->get("handlers");
+  CHECK(h && h->dump() == R"(["onPress"])");  // read directly, not from the capped props copy
+}
+
 static void tapUsesTheCommittedFiber() {
   Env e;
   // A Fabric node's instance handle can be the older alternate; the walk from root.current reaches
@@ -295,12 +311,104 @@ static void routeState() {
   CHECK(!r.get("navigators")->a[1].get("routes")->a[0].get("params"));                      // over 500 characters: dropped
 }
 
+static void perfRecordsWhyComponentsRendered() {
+  Env e;
+  e.eval(R"JS(
+    var calls = 0;
+    var hook = { onCommitFiberRoot: function () { calls++; } }; globalThis.__REACT_DEVTOOLS_GLOBAL_HOOK__ = hook;
+    function mk(tag, type, props, extra) { var f = fiber(tag, type, props); f.flags = 0; if (extra) for (var k in extra) f[k] = extra[k]; return f; }
+    var hostOld = host('RCTView', 40, {}), hostNew = host('RCTView', 40, {});
+    // Row: rendered again with a new onPress (props), its host view 40.
+    var onA = function () {}, onB = function () {};
+    var rowOld = mk(0, function Row() {}, { onPress: onA, label: 'x' });
+    var rowNew = mk(0, rowOld.type, { onPress: onB, label: 'x' }, { alternate: rowOld, flags: 1 });
+    rowOld.child = hostOld; rowNew.child = hostNew; hostNew.alternate = hostOld;
+    // Counter: its useState hook changed.
+    var qOld = { memoizedState: 1, queue: {}, next: null }, qNew = { memoizedState: 2, queue: {}, next: null };
+    var cOld = mk(0, function Counter() {}, {}, { memoizedState: qOld });
+    var props = {};
+    cOld.memoizedProps = props;
+    var cNew = mk(0, cOld.type, props, { alternate: cOld, flags: 1, memoizedState: qNew });
+    // Themed: a context value changed.
+    var tOld = mk(0, function Themed() {}, props, { dependencies: { firstContext: { memoizedValue: 'light', next: null } } });
+    var tNew = mk(0, tOld.type, props, { alternate: tOld, flags: 1, dependencies: { firstContext: { memoizedValue: 'dark', next: null } } });
+    // Still: bailed out (same child fibers as before): not descended, its child not recorded.
+    var inner = mk(0, function Inner() {}, {}, { flags: 1 });
+    var sOld = mk(0, function Still() {}, {}); sOld.child = inner;
+    var sNew = mk(0, sOld.type, sOld.memoizedProps, { alternate: sOld }); sNew.child = inner;
+    // Fresh: mounted in this commit.
+    var fresh = mk(0, function Fresh() {}, {}); fresh.child = host('RCTView', 70, {});
+    var app = mk(0, function App() {}, {}, { flags: 0 }); var appOld = mk(0, app.type, {}); app.alternate = appOld;
+    link(app, rowNew, cNew, tNew, sNew, fresh);
+    appOld.child = rowOld;
+    var root = mk(3, null, null); var rootOld = mk(3, null, null); root.alternate = rootOld; root.child = app; rootOld.child = appOld;
+    var fiberRoot = { current: root };
+  )JS");
+  uitq::perf::begin("t");
+  CHECK(uitq::perf::installJsi(*e.rt));
+  uitq::perf::setOn(*e.rt, true);
+  e.eval("hook.onCommitFiberRoot(1, fiberRoot);");
+  CHECK(e.num("calls") == 1);  // the app's own callback still runs
+  uitq::perf::Session s = uitq::perf::snapshot();
+  CHECK(s.renders.size() == 1);
+  if (s.renders.size() != 1) return;
+  auto find = [&](const char *type) -> const uitq::perf::Render * {
+    for (auto &r : s.renders[0].renders) if (r.type == type) return &r;
+    return nullptr;
+  };
+  auto row = find("Row"), counter = find("Counter"), themed = find("Themed"), fresh = find("Fresh");
+  CHECK(row && row->cause == uitq::perf::CProps && row->keys.size() == 1 && row->keys[0] == "f:onPress");
+  CHECK(row && row->hosts.size() == 1 && row->hosts[0] == 40 && row->owner == "App");
+  CHECK(counter && (counter->cause & uitq::perf::CState));
+  CHECK(themed && (themed->cause & uitq::perf::CContext));
+  CHECK(fresh && fresh->cause == uitq::perf::CMount && fresh->hosts.size() == 1 && fresh->hosts[0] == 70);
+  CHECK(!find("Still") && !find("Inner") && !find("App"));  // not rendered / bailed out
+  // Off: nothing is recorded, and a throwing recorder never reaches React.
+  uitq::perf::setOn(*e.rt, false);
+  e.eval("hook.onCommitFiberRoot(1, fiberRoot);");
+  CHECK(uitq::perf::snapshot().renders.size() == 1);
+  uitq::perf::setOn(*e.rt, true);
+  e.eval("hook.onCommitFiberRoot(1, { get current() { throw new Error('x'); } });");
+  CHECK(e.num("calls") == 3);
+  uitq::perf::end();
+}
+
+static void perfMemoIsOneRender() {
+  Env e;
+  e.eval(R"JS(
+    var hook = { onCommitFiberRoot: function () {} }; globalThis.__REACT_DEVTOOLS_GLOBAL_HOOK__ = hook;
+    function mk(tag, type, props, extra) { var f = fiber(tag, type, props); f.flags = 0; if (extra) for (var k in extra) f[k] = extra[k]; return f; }
+    function Card() {}
+    var memoType = { type: Card, compare: function () { return false; } };
+    // React.memo(Card, compare): a memo fiber (14) that renders the inner Card fiber; both set PerformedWork.
+    var mOld = mk(14, memoType, { id: 1, onPress: function () {} });
+    var mNew = mk(14, memoType, { id: 1, onPress: function () {} }, { alternate: mOld, flags: 1 });
+    var iOld = mk(0, Card, mOld.memoizedProps), iNew = mk(0, Card, mNew.memoizedProps, { alternate: iOld, flags: 1 });
+    mOld.child = iOld; mNew.child = iNew;
+    var h = host('RCTView', 9, {}); iNew.child = h; iOld.child = host('RCTView', 9, {});
+    var root = mk(3, null, null); var rootOld = mk(3, null, null); root.alternate = rootOld; root.child = mNew; rootOld.child = mOld;
+    var fiberRoot = { current: root };
+  )JS");
+  uitq::perf::begin("m");
+  CHECK(uitq::perf::installJsi(*e.rt));
+  uitq::perf::setOn(*e.rt, true);
+  e.eval("hook.onCommitFiberRoot(1, fiberRoot);");
+  auto s = uitq::perf::snapshot();
+  CHECK(s.renders.size() == 1 && s.renders[0].renders.size() == 1);
+  if (s.renders.size() == 1 && s.renders[0].renders.size() == 1) {
+    auto &r = s.renders[0].renders[0];
+    CHECK(r.type == "Card" && r.memo && r.kind == 0);
+    CHECK(r.keys.size() == 1 && r.keys[0] == "f:onPress");
+  }
+  uitq::perf::end();
+}
+
 int main() {
   struct T { const char *name; void (*fn)(); };
   T tests[] = {{"missing_hook", missingHook}, {"roots_from_commits", rootsFromCommits}, {"preorder_shapes", preorderShapes},
                {"hostile_objects", hostileObjects}, {"broken_hook", brokenHook}, {"caps", caps},
                {"app_getters_and_data", appGettersAndData}, {"press_state_only_when_needed", pressStateOnlyWhenNeeded},
-               {"tap_uses_the_committed_fiber", tapUsesTheCommittedFiber}, {"tap_refusals", tapRefusals}, {"route_state", routeState}};
+               {"handlers_past_the_props_cap", handlersPastThePropsCap}, {"tap_uses_the_committed_fiber", tapUsesTheCommittedFiber}, {"tap_refusals", tapRefusals}, {"route_state", routeState}, {"perf_records_why_components_rendered", perfRecordsWhyComponentsRendered}, {"perf_memo_is_one_render", perfMemoIsOneRender}};
   for (auto &t : tests) {
     int before = failures;
     try {

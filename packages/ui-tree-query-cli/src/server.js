@@ -7,7 +7,7 @@ const { EventEmitter } = require('events');
 const { WebSocketServer } = require('ws');
 const { Registry, httpError } = require('./registry');
 
-const COMMANDS = new Set(['ping', 'tree', 'measure', 'fits', 'squeezed', 'testids', 'styles', 'screenshot', 'fps', 'trace', 'covered', 'layers', 'touchmap', 'pressstate', 'align', 'scrollstate', 'route', 'screens', 'open', 'back', 'touch', 'gesture', 'tap', 'scroll', 'focus', 'type', 'blur']);
+const COMMANDS = new Set(['ping', 'tree', 'measure', 'fits', 'squeezed', 'testids', 'styles', 'screenshot', 'fps', 'trace', 'covered', 'layers', 'touchmap', 'pressstate', 'align', 'perf', 'perfnodes', 'scrollstate', 'route', 'screens', 'open', 'back', 'touch', 'gesture', 'tap', 'scroll', 'focus', 'type', 'blur']);
 const WEB_ROOT = path.join(__dirname, '..', 'web');
 const STATIC = { '/': 'index.html', '/app.js': 'app.js', '/geometry.js': 'geometry.js', '/style.css': 'style.css' };
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8' };
@@ -187,6 +187,9 @@ function validateTouch(params) {
     if (k === 'phase') {
       if (!['down', 'move', 'up', 'cancel', 'await'].includes(v)) throw httpError(400, 'phase must be down, move, up, cancel or await');
       out.phase = v;
+    } else if (k === 'label') {
+      if (typeof v !== 'string' || v.length > 200) throw httpError(400, 'label must be a string of at most 200 characters');
+      out.label = v;
     } else if (k === 'liftAfterMs') {
       if (typeof v !== 'number' || !(v >= 0 && v <= 30000)) throw httpError(400, 'liftAfterMs must be 0 to 30000');
       out.liftAfterMs = v;
@@ -212,7 +215,8 @@ function validateGesture(params) {
   const strokes = params.strokes;
   if (!Array.isArray(strokes) || !strokes.length) throw httpError(400, 'gesture needs strokes: [{points: [{t, x, y}]}]');
   if (strokes.length > 10) throw httpError(400, 'at most 10 strokes');
-  for (const k of Object.keys(params)) if (k !== 'strokes' && k !== 'settle') throw httpError(400, `Unknown gesture field "${k}"`);
+  for (const k of Object.keys(params)) if (k !== 'strokes' && k !== 'settle' && k !== 'label') throw httpError(400, `Unknown gesture field "${k}"`);
+  if (params.label !== undefined && (typeof params.label !== 'string' || params.label.length > 200)) throw httpError(400, 'label must be a string of at most 200 characters');
   // settle: after the fingers lift, the device waits until nothing on screen moves.
   let settle;
   if (params.settle !== undefined) {
@@ -242,7 +246,9 @@ function validateGesture(params) {
     });
     out.push(s.cancel ? { points, cancel: true } : { points });
   }
-  return settle ? { strokes: out, settle } : { strokes: out };
+  const res = settle ? { strokes: out, settle } : { strokes: out };
+  if (params.label !== undefined) res.label = params.label;
+  return res;
 }
 
 /** How long a gesture plays: the server waits that long plus the usual timeout for the answer. */
@@ -276,6 +282,20 @@ function validateParams(params, cmd) {
     return { url: params.url };
   }
   if (cmd === 'gesture') return validateGesture(params);
+  if (cmd === 'perf') {
+    const out = {};
+    for (const [k, v] of Object.entries(params)) {
+      if (k === 'action') {
+        if (!['start', 'stop', 'status', 'mark', 'dump'].includes(v)) throw httpError(400, 'perf action must be start, stop, status, mark or dump');
+        out.action = v;
+      } else if (k === 'tag' || k === 'label') {
+        if (typeof v !== 'string' || !v || v.length > 200) throw httpError(400, `${k} must be a non-empty string of at most 200 characters`);
+        out[k] = v;
+      } else throw httpError(400, `Unknown perf field "${k}"`);
+    }
+    if (!out.action) throw httpError(400, 'perf needs action');
+    return out;
+  }
   if (cmd === 'focus' || cmd === 'type' || cmd === 'blur') return validateTextInput(params, cmd);
   const out = {};
   if (params.diffsOnly !== undefined) {

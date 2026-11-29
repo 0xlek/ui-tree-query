@@ -3,6 +3,7 @@
 // read is guarded and the output is bounded: the walk must never throw into the app, hang, call an
 // app getter, or change what the app renders.
 #include "FiberWalk.hpp"
+#include "Perf.hpp"
 
 #include <chrono>
 #include <cmath>
@@ -226,6 +227,11 @@ class Walker {
           } catch (...) {
             continue;
           }
+          // A host's event handlers (functions are not copied): their names, for Fabric's view rule.
+          if (depth == 0 && collect_ && key.size() > 2 && key[0] == 'o' && key[1] == 'n' && val.isObject() && val.getObject(rt_).isFunction(rt_)) {
+            collect_->push_back(key);
+            continue;
+          }
           auto j = toJson(val, depth + 1, seen);
           if (j) {
             out.set(key, std::move(*j));
@@ -408,15 +414,25 @@ class Walker {
       if (kind == 5) {
         if (auto t = whole(read(read(sn, n.canonical), n.nativeTag))) o.set("tag", Json::number(double(*t)));
         jsi::Value props = read(f, n.memoizedProps);
+        std::vector<std::string> events;
         if (fields_.props) {
           std::vector<jsi::Object> seen;
+          collect_ = &events;
           if (auto p = toJson(props, 0, seen)) o.set("props", std::move(*p));
+          collect_ = nullptr;
         } else if (props.isObject()) {
           Json p = Json::object();
           jsi::Value id = read(props, n.testID);
           if (id.isString()) p.set("testID", Json::string(text(id)));
           o.set("props", std::move(p));
         }
+        if (!events.empty()) {
+          Json ev = Json::array();
+          for (auto &k : events) ev.push(Json::string(k));
+          o.set("events", std::move(ev));
+        }
+        // Touch handlers are read directly (every one, whatever the props copy left out): they decide
+        // where a touch goes. The collected names above are for Fabric's view rule (perf nodes) only.
         if (fields_.handlers) {
           if (auto h = handlers(props)) o.set("handlers", std::move(*h));
         }
@@ -470,6 +486,7 @@ class Walker {
   jsi::Runtime &rt_;
   Fields fields_;
   std::optional<jsi::Function> keys_, isFrozen_, descriptor_, arrayFrom_, slice_, call_;
+  std::vector<std::string> *collect_ = nullptr;  // function-valued on* keys of the props being copied
   std::vector<jsi::PropNameID> touch_;
 
  public:
@@ -664,6 +681,7 @@ std::string act(jsi::Runtime &rt, const Json &p) {
       method("stopPropagation", std::nullopt);
       method("isDefaultPrevented", false);
       method("isPropagationStopped", false);
+      if (uitq::perf::active()) uitq::perf::mark("tap " + id + " (onPress called directly)");
       try {
         onPress.getObject(rt).getFunction(rt).call(rt, event);
       } catch (const std::exception &e) {

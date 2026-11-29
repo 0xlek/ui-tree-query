@@ -42,6 +42,7 @@ object TouchInjector {
   fun inject(activity: Activity?, params: JSONObject): String {
     activity ?: return error("no activity")
     val phase = params.optString("phase")
+    if (phase == "down") UiTreeQueryCore.perfMark(params.optString("label").ifEmpty { "touch at ${Math.round(params.optDouble("x", 0.0))},${Math.round(params.optDouble("y", 0.0))}" })
     if (phase != "move") {
       // Any down, up or cancel sent by the caller replaces a scheduled lift.
       generation++

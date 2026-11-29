@@ -103,6 +103,20 @@ final class UiTreeQueryClient: NSObject {
     var params = req["params"] as? [String: Any] ?? [:]
     params["cmd"] = cmd
 
+    // Actions that are interactions in a running `uitq perf` recording (touches and gestures mark
+    // themselves natively; the direct tap marks itself in the core).
+    if ["open", "back", "scroll", "focus", "type", "blur"].contains(cmd) {
+      let what = (params["testID"] as? String) ?? (params["url"] as? String) ?? ""
+      let label = what.isEmpty ? cmd : "\(cmd == "open" ? "nav" : cmd) \(what)"
+      let mark = UiTreeQueryPerfMark(label)
+      if mark != 0 {
+        // Taken back if the action fails (see send).
+        marksLock.lock()
+        if pendingMarks.count > 200 { pendingMarks.removeAll() }
+        pendingMarks[id] = mark
+        marksLock.unlock()
+      }
+    }
     switch cmd {
     case "ping":
       send(t, raw: "{\"type\":\"response\",\"id\":\(id),\"ok\":true,\"pong\":true}")
@@ -119,7 +133,7 @@ final class UiTreeQueryClient: NSObject {
     case "screenshot":
       let shot = Self.json(Screenshot.capture(Screenshot.Options(params))) ?? "null"
       send(t, raw: "{\"type\":\"response\",\"id\":\(id),\"ok\":true,\"platform\":\"ios\",\"result\":{\"screenshot\":\(shot)}}")
-    case "tree", "measure", "fits", "squeezed", "testids", "styles", "covered", "layers", "touchmap", "pressstate", "align":
+    case "tree", "measure", "fits", "squeezed", "testids", "styles", "covered", "layers", "touchmap", "pressstate", "align", "perfnodes":
       // The React walk first (JS thread), then the native snapshot in the same main-thread turn as
       // the walk's answer arrives: the two describe the screen within a frame of each other, rather
       // than up to the walk's duration apart. The C++ join then runs off the main thread.
@@ -156,7 +170,10 @@ final class UiTreeQueryClient: NSObject {
       }
     case "focus", "type", "blur":
       params.removeValue(forKey: "cmd")
-      let result = Self.json(TextInputs.command(cmd, params)) ?? "{\"ok\":false,\"error\":\"result not serializable\"}"
+      let dict = TextInputs.command(cmd, params)
+      // Failure decided from the result itself (its JSON key order is not fixed).
+      if (dict["ok"] as? Bool) == false { takeBackMark(id) }
+      let result = Self.json(dict) ?? "{\"ok\":false,\"error\":\"result not serializable\"}"
       send(t, raw: "{\"type\":\"response\",\"id\":\(id),\"ok\":true,\"platform\":\"ios\",\"result\":\(result)}")
     case "scrollstate":
       let start = CACurrentMediaTime()
@@ -193,6 +210,34 @@ final class UiTreeQueryClient: NSObject {
     case "screens":
       let result = Self.json(["ok": true, "screens": NativeTree.screens()]) ?? "{\"ok\":false}"
       send(t, raw: "{\"type\":\"response\",\"id\":\(id),\"ok\":true,\"platform\":\"ios\",\"result\":\(result)}")
+    case "perf":
+      params.removeValue(forKey: "cmd")
+      let action = params["action"] as? String ?? ""
+      let reply: (String) -> Void = { [weak self] body in
+        self?.send(t, raw: "{\"type\":\"response\",\"id\":\(id),\"ok\":true,\"platform\":\"ios\",\"result\":\(body)}")
+      }
+      if action == "dump" {
+        // Diffing the recorded trees is real work: never on the JS or main thread.
+        DispatchQueue.global(qos: .userInitiated).async {
+          let out = UiTreeQueryPerfDump(Self.json(params) ?? "{}")
+          let body = out.map { String(cString: $0) } ?? "{\"ok\":false}"
+          if let out { UiTreeQueryFree(out) }
+          reply(body)
+        }
+      } else if action == "mark" {
+        UiTreeQueryPerfMark((params["label"] as? String) ?? "mark")
+        reply("{\"ok\":true,\"action\":\"mark\"}")
+      } else {
+        // start / stop / status: on the JS thread (the render recorder lives in the JS runtime).
+        guard let runtime = try? appContext?.runtime else { return reply("{\"ok\":false,\"error\":\"JS runtime not available\"}") }
+        let json = Self.json(params) ?? "{}"
+        runtime.schedule {
+          let out: UnsafeMutablePointer<CChar>? = runtime.withUnsafePointee { UiTreeQueryPerfCommand($0, json) }
+          let body = out.map { String(cString: $0) } ?? "{\"ok\":false}"
+          if let out { UiTreeQueryFree(out) }
+          DispatchQueue.main.async { reply(body) }
+        }
+      }
     case "tap", "scroll", "route":
       params["action"] = cmd
       params.removeValue(forKey: "cmd")
@@ -256,7 +301,35 @@ final class UiTreeQueryClient: NSObject {
     if let s = Self.json(object) { send(t, raw: s) }
   }
 
+  // Perf marks of actions still waiting for their reply, by request id. send() runs on main and on
+  // background queues: guarded.
+  private var pendingMarks: [String: UInt64] = [:]
+  private let marksLock = NSLock()
+
+  /// The perf interaction this request opened, taken back (its action failed).
+  private func takeBackMark(_ id: String) {
+    marksLock.lock()
+    let mark = pendingMarks.removeValue(forKey: id) ?? 0
+    marksLock.unlock()
+    if mark != 0 { UiTreeQueryPerfUnmark(mark) }
+  }
+
   private func send(_ t: URLSessionWebSocketTask, raw: String) {
+    // An action that opened a perf interaction and then failed: the interaction is taken back.
+    marksLock.lock()
+    var failedMark: UInt64 = 0
+    if !pendingMarks.isEmpty {
+      for (rid, mark) in pendingMarks {
+        let head = "{\"type\":\"response\",\"id\":\(rid),"
+        guard raw.hasPrefix(head) else { continue }
+        pendingMarks.removeValue(forKey: rid)
+        let rest = raw.dropFirst(head.count)
+        if rest.hasPrefix("\"ok\":false") || raw.contains("\"result\":{\"ok\":false") { failedMark = mark }
+        break
+      }
+    }
+    marksLock.unlock()
+    if failedMark != 0 { UiTreeQueryPerfUnmark(failedMark) }
     t.send(.string(raw)) { _ in }
   }
 

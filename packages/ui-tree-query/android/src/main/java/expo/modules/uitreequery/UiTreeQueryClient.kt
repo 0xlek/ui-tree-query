@@ -136,13 +136,44 @@ object UiTreeQueryClient {
     }
   }
 
-  private fun handle(socket: WebSocket, text: String) {
+  private val pendingMarks = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+  /** Sends replies; an action that opened a perf interaction and then failed takes it back. */
+  private class Replies(private val ws: WebSocket) {
+    fun send(raw: String): Boolean {
+      if (pendingMarks.isNotEmpty()) {
+        for ((rid, mark) in pendingMarks) {
+          val head = "{\"type\":\"response\",\"id\":$rid,"
+          if (!raw.startsWith(head)) continue
+          pendingMarks.remove(rid)
+          if (raw.startsWith("\"ok\":false", head.length) || raw.contains("\"result\":{\"ok\":false")) UiTreeQueryCore.perfUnmark(mark)
+          break
+        }
+      }
+      return ws.send(raw)
+    }
+  }
+
+  private fun handle(webSocket: WebSocket, text: String) {
+    val socket = Replies(webSocket)
     val req = try { JSONObject(text) } catch (_: Throwable) { return }
     val id = JSONObject.wrap(req.opt("id"))?.let { if (it is String) JSONObject.quote(it) else it.toString() } ?: "null"
     val cmd = req.optString("cmd")
     val params = req.optJSONObject("params") ?: JSONObject()
     params.put("cmd", cmd)
 
+    // Actions that are interactions in a running `uitq perf` recording (touches and gestures mark
+    // themselves natively; the direct tap marks itself in the core).
+    if (cmd in setOf("open", "back", "scroll", "focus", "type", "blur")) {
+      val what = params.optString("testID").ifEmpty { params.optString("url") }
+      val label = if (what.isEmpty()) cmd else "${if (cmd == "open") "nav" else cmd} $what"
+      val mark = UiTreeQueryCore.perfMark(label)
+      if (mark != 0L) {
+        // Taken back if the action fails (see Replies).
+        if (pendingMarks.size > 200) pendingMarks.clear()
+        pendingMarks[id] = mark
+      }
+    }
     when (cmd) {
       "ping" -> socket.send("{\"type\":\"response\",\"id\":$id,\"ok\":true,\"pong\":true}")
       "fps" -> socket.send("{\"type\":\"response\",\"id\":$id,\"ok\":true,\"platform\":\"android\",\"result\":${FpsMeter.command(params)}}")
@@ -155,7 +186,7 @@ object UiTreeQueryClient {
       "screenshot" -> Screenshot.capture(currentActivity(), Screenshot.Options(params)) { shot ->
         socket.send("{\"type\":\"response\",\"id\":$id,\"ok\":true,\"platform\":\"android\",\"result\":{\"screenshot\":$shot}}")
       }
-      "tree", "measure", "fits", "squeezed", "testids", "styles", "covered", "layers", "touchmap", "pressstate", "align" -> {
+      "tree", "measure", "fits", "squeezed", "testids", "styles", "covered", "layers", "touchmap", "pressstate", "align", "perfnodes" -> {
         // The React walk first (JS thread), then the native snapshot (and screenshot) on the main
         // thread when the walk's answer arrives: the two describe the screen within a frame of each
         // other. The C++ join then runs off the main thread.
@@ -280,6 +311,41 @@ object UiTreeQueryClient {
         val a = currentActivity()
         val list = if (a == null) org.json.JSONArray() else NativeTree.screens(a)
         socket.send("{\"type\":\"response\",\"id\":$id,\"ok\":true,\"platform\":\"android\",\"result\":${JSONObject().put("ok", true).put("screens", list)}}")
+      }
+      "perf" -> {
+        params.remove("cmd")
+        val action = params.optString("action")
+        val reply = { body: String -> socket.send("{\"type\":\"response\",\"id\":$id,\"ok\":true,\"platform\":\"android\",\"result\":$body}") }
+        when (action) {
+          // Diffing the recorded trees is real work: never on the JS or main thread.
+          "dump" -> joinExecutor.execute {
+            val body = UiTreeQueryCore.perfDump(params.toString()) ?: "{\"ok\":false}"
+            main.post { reply(body) }
+          }
+          "mark" -> {
+            UiTreeQueryCore.perfMark(params.optString("label", "mark"))
+            reply("{\"ok\":true,\"action\":\"mark\"}")
+          }
+          else -> {
+            // start / stop / status: on the JS thread (the render recorder lives in the JS runtime).
+            val app = appContext.get()
+            val runtime = app?.runtime
+            if (runtime == null) reply("{\"ok\":false,\"error\":\"JS runtime not available\"}")
+            else try {
+              runtime.schedule {
+                val body = try {
+                  val ptr = (app.reactContext as? com.facebook.react.bridge.ReactContext)?.javaScriptContextHolder?.get() ?: 0L
+                  if (ptr == 0L) "{\"ok\":false,\"error\":\"JS runtime not available\"}" else UiTreeQueryCore.perfCommand(ptr, params.toString()) ?: "{\"ok\":false}"
+                } catch (t: Throwable) {
+                  "{\"ok\":false,\"error\":${JSONObject.quote(t.message ?: t.toString())}}"
+                }
+                main.post { reply(body) }
+              }
+            } catch (t: Throwable) {
+              reply("{\"ok\":false,\"error\":${JSONObject.quote(t.message ?: t.toString())}}")
+            }
+          }
+        }
       }
       "tap", "scroll", "route" -> {
         params.put("action", cmd)

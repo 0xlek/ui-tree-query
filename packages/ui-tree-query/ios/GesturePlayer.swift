@@ -82,6 +82,8 @@ final class GesturePlayer: NSObject {
     if current != nil { return reply(["ok": false, "error": "a gesture is already playing"]) }
     var spec = params
     spec.removeValue(forKey: "cmd")
+    UiTreeQueryPerfMark((params["label"] as? String) ?? "gesture")
+    spec.removeValue(forKey: "label")
     // The display's refresh rate decides the touch sampling: a touchscreen samples at least as fast as
     // the screen draws (twice as fast on iPhones: 120 Hz at 60, 240 Hz on ProMotion).
     let screen = UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.screen }.first ?? UIScreen.main

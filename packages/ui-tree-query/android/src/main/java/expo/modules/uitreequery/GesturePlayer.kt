@@ -22,6 +22,7 @@ object GesturePlayer {
   fun play(activity: Activity?, spec: String, reply: (String) -> Unit) {
     if (activity == null) return reply(error("no activity"))
     if (running) return reply(error("a gesture is already playing"))
+    UiTreeQueryCore.perfMark(try { JSONObject(spec).optString("label").ifEmpty { "gesture" } } catch (_: Throwable) { "gesture" })
     // The display's current refresh rate decides the touch sampling: a touchscreen samples at least
     // as fast as the screen draws (twice as fast on most phones: 120 Hz at 60, 240 Hz at 120).
     @Suppress("DEPRECATION")
@@ -302,7 +303,8 @@ class Settle(private val activity: Activity, private val density: Float, spec: J
     for (r in roots()) {
       for (tag in tags) {
         val v = r.findViewById<View>(tag) ?: continue
-        out.put(JSONObject().put("tag", tag).put("offset", JSONObject().put("x", Math.round(v.scrollX / density * 10) / 10.0).put("y", Math.round(v.scrollY / density * 10) / 10.0)))
+        val id = v.getTag(com.facebook.react.R.id.react_test_id) as? String
+        out.put(JSONObject().put("tag", tag).apply { if (!id.isNullOrEmpty()) put("testID", id) }.put("offset", JSONObject().put("x", Math.round(v.scrollX / density * 10) / 10.0).put("y", Math.round(v.scrollY / density * 10) / 10.0)))
       }
     }
     return out

@@ -3,6 +3,79 @@
 User-visible changes of @0xlek/ui-tree-query and @0xlek/ui-tree-query-cli, newest first. IDs refer to
 the canary.21 audit (A = bug, B = feature, C = gestures).
 
+## 0.1.0-canary.25
+
+### New: `uitq perf`
+What the app renders and commits while uitq interacts with it, and what to change.
+- `uitq perf start [tag]`, interact (tap, press, swipe, pinch, gesture, nav, back, scroll, focus,
+  type and blur each start an interaction), then
+  `uitq perf stop` for the report (exit 1 with warnings); `perf dump [--all] [--json]` at any
+  time; `perf mark <label>` names an interaction yourself.
+- Recorded natively:
+  - React renders, from React's commit callback, on the JS thread. Only subtrees that changed are
+    read, by pointer comparison: which components rendered and why (mounted, props with the changed
+    keys, state, context, parent), their views, and React's render time when the build profiles.
+    React Native's own components (an exact list) are attributed to the app component around them;
+    React.memo is one render, marked as memo; "from" names the app component that wrote the element
+    (React's dev owner, past React Native's own, such as a list's CellRenderer). A commit's walk is capped (5000 fibers): the report says when it was.
+  - Fabric commits and mounts, from UIManager hooks: times, source (React or native), layout
+    nodes recomputed; commits that fail are dropped. When recording stops, off the app's threads,
+    each commit is diffed against the one before it (calculateShadowViewMutations: what changed in
+    that commit, which can differ from what one mount of several commits applied), existing nodes
+    cloned are counted, each commit is joined to the mount that showed its tree, and the trees are
+    released. A reload while recording is reported, with the commits recorded before it; the old
+    runtime's trees are kept for the rest of the app's life rather than released after their
+    runtime is gone (also when the runtime dies while they are converted). A dump while the
+    conversion still runs says so.
+- Per interaction: commits, renders, mutations by type, how long until the screen finished
+  updating (commits that changed something), the slowest commit, commit to screen without uitq's
+  own JS-thread time, and the components that rendered with "N of M views updated" (a view counts
+  as updated when it or anything inside it changed).
+- Findings, each with its numbers:
+  - state-too-high: one state change rendered many components, few of which changed anything;
+  - wasted-render;
+  - unstable-prop (a memo component re-rendered for new function / object identities);
+  - context-fan-out;
+  - animation-on-js (one instance setting its own state 20+ times a second);
+  - clone-without-effect;
+  - layout-thrash;
+  - slow-commit (over one frame from commit to screen);
+  - commits-before-mount;
+  - views-recreated.
+  Rules judge one instance (a component and its first view), not all components of a name;
+  components without views of their own are not judged by them. The
+  same finding about the same component in several interactions is said once, with the number of
+  interactions.
+- `uitq perf nodes`:
+  - host elements (shadow nodes) against native views, and Views flattened by Fabric;
+  - Views native only for their testID;
+  - why each View is native, by Fabric's own rule (ViewShadowNode, with Android's traits and the
+    event handlers that set its event bits);
+  - wrappers native only because of collapsable={false} or removeClippedSubviews (one child,
+    drawing nothing, no testID, not an Animated component);
+  - chains of single-child elements;
+  - host elements by the app component that renders them.
+- An action that fails (scroll on a missing id, a focus on a missing field) takes its interaction
+  back. Gesture and touch commands accept a `label` (the interaction's name). The server accepts `perf`
+  and `perfnodes`.
+
+### Fixes from the canary.24 drive
+- An element read right after its screen loads:
+  - Inside a fading-in parent it reads `hidden`; one whose view is not created yet (Android mounts
+    a commit a moment after React) reads `not-mounted`, no longer `detached`.
+  - `detached` now means a react-native-screens screen on the way has no view (RNSScreen,
+    RNSModalScreen, RNSStackScreen, tab and split screens). A row a list removed because it is
+    scrolled away (removeClippedSubviews) reads `offscreen`.
+  - `press`, `swipe` and `tap` read such an element again (not-mounted: 3 × 150 ms; hidden: once)
+    before refusing. In
+    canary.24 the re-read checked a field measure never returned, so it never ran.
+- `tap` on an element with no onPress whose touch only reaches a scroll view refuses ("no onPress
+  handler ... which scrolls"), as before canary.24, instead of claiming it tapped.
+- `nav` / `back` wait for a screen transition in progress before reading the route they start
+  from (Android printed the screen before a push as the one it left).
+- Android settle JSON scroll rows carry the testID; `back --json` says `how: "pulled the sheet
+  down"` with the sheet's presentation.
+
 ## 0.1.0-canary.24
 
 Reads no longer run a script in the app, gestures finish at human speed, and the canary.23 drive's

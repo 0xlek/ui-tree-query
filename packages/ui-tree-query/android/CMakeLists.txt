@@ -28,6 +28,9 @@ add_library(uitreequery SHARED
   ../cpp/TraceJsi.cpp
   ../cpp/ReactWalk.cpp
   ../cpp/FiberWalk.cpp
+  ../cpp/Perf.cpp
+  ../cpp/PerfJsi.cpp
+  ../cpp/PerfFabric.cpp
   src/main/cpp/UiTreeQueryJni.cpp
 )
 target_include_directories(uitreequery PRIVATE ../cpp)

@@ -43,6 +43,7 @@ const { parseReference, referenceScreen, referenceParents, appFrames, compare, a
 const { compareStyles, deltaE, flatten: flattenStyle } = require('../src/styles');
 const { decodePng, pixelAt } = require('../src/png');
 const traceFmt = require('../src/trace');
+const perfFmt = require('../src/perf');
 const layersFmt = require('../src/layers');
 const { version } = require('../package.json');
 
@@ -141,6 +142,19 @@ Commands
               takes it (not a nested button): conflicts such as a card that takes its button's press;
               disabled elements and elements under a sheet are listed, not conflicts; missing a11y role or
               name. --verify presses each one natively and cancels.
+  perf        What the app renders and commits while uitq interacts with it, and what to improve:
+                uitq perf start [tag]     record React renders (which components, why: mounted, props,
+                                          state, context, parent) and Fabric commits / mounts natively
+                uitq tap|press|swipe|...  each action is an interaction in the report
+                uitq perf stop            stop and print the report (exit 1 with warnings)
+                uitq perf dump [--all] [--json]   the report so far (while recording too)
+                uitq perf mark <label>    start a new interaction by name
+                uitq perf nodes [--json]  host elements, native views, why each View is native, wrappers
+                                          native for one removable prop, chains of single-child elements
+              Findings: state-too-high, wasted-render, unstable-prop, context-fan-out, animation-on-js,
+              clone-without-effect, layout-thrash, slow-commit, commits-before-mount, views-recreated; each
+              with the numbers it rests on. Interactions: tap, press, swipe, pinch, gesture, nav, back,
+              scroll, focus, type, blur.
   trace       Record values over time (animations, worklet styles, gestures, rendered views):
                 uitq trace start <tag> [--watch 'sheet,backdrop'] [--props frame,opacity,transform,backgroundColor,radius,shadow|all (default: frame,opacity,transform,backgroundColor)] [--max ms]
                                  [--max ms] [--capacity slots] [--keep first|last] [--no-interpolations]
@@ -370,6 +384,48 @@ async function main() {
     return console.log(out);
   }
 
+  if (cmd === 'perf') {
+    const action = positionals[1] || 'dump';
+    const ACTIONS = ['start', 'stop', 'dump', 'mark', 'status', 'nodes'];
+    if (!ACTIONS.includes(action)) throw new Error(`Unknown perf action "${action}". Use one of: ${ACTIONS.join(', ')}`);
+    const waitMs = Number(o.wait) * 1000;
+    if (action === 'nodes') {
+      const res = await query({ port, device, cmd: 'perfnodes', params: { visibleOnly: false }, waitMs });
+      if (o.json) return console.log(JSON.stringify(res, null, 2));
+      if (res.ok === false || (res.result && res.result.error)) throw new Error(res.error || res.result.error);
+      return console.log(perfFmt.nodes(res, format.c));
+    }
+    if (action === 'mark') {
+      const st = await query({ port, device, cmd: 'perf', params: { action: 'status' }, waitMs });
+      if (!(st.result && st.result.running)) throw refusal(`${st.device || device} · not recording: nothing to mark. Run uitq perf start first.`, { status: 'not-recording' });
+    }
+    const params = { action: action === 'stop' ? 'stop' : action };
+    if (action === 'start' && positionals[2]) params.tag = positionals[2];
+    if (action === 'mark') {
+      if (!positionals[2]) throw new Error('Usage: uitq perf mark <label>');
+      params.label = positionals.slice(2).join(' ');
+    }
+    const res = await query({ port, device, cmd: 'perf', params, waitMs });
+    const r = res.result || {};
+    if (r.ok === false) throw new Error(r.error || 'perf failed');
+    if (action === 'start') {
+      if (o.json) return console.log(JSON.stringify(res, null, 2));
+      const what = [r.renders ? 'React renders' : format.c.yellow('no React renders (no DevTools hook)'), r.commits ? 'Fabric commits and mounts' : format.c.yellow('no Fabric commits (not the new architecture)')];
+      return console.log(`${res.device} · perf recording${params.tag ? ` "${params.tag}"` : ''} · ${what.join(', ')}. Interact, then uitq perf stop.`);
+    }
+    if (action === 'mark' || action === 'status') {
+      if (o.json) return console.log(JSON.stringify(res, null, 2));
+      return console.log(`${res.device} · ${action === 'mark' ? `marked "${params.label}"` : r.running ? 'recording' : 'not recording'}`);
+    }
+    // stop: stop, then the report.
+    const rep = action === 'stop' ? await query({ port, device: res.device || device, cmd: 'perf', params: { action: 'dump' }, waitMs: Math.max(waitMs, 30000) }) : res;
+    const rr = rep.result || {};
+    if (rr.ok === false) throw new Error(rr.error || 'perf dump failed');
+    if ((rr.findings || []).some((f) => f.severity === 'warning')) process.exitCode = 1;
+    if (o.json) return console.log(JSON.stringify(rep, null, 2));
+    return console.log(perfFmt.report(rep, format.c, { all: o.all }));
+  }
+
   if (cmd === 'trace') {
     const action = positionals[1] || 'list';
     const ACTIONS = ['start', 'stop', 'list', 'dump', 'check', 'clear', 'watch'];
@@ -451,8 +507,9 @@ async function main() {
       }
       const pick = () => chooseCopy(m.result && m.result.joined, id, o.index !== undefined ? wholeNumber(o.index, '--index') : undefined);
       let { node: j, note } = pick();
-      // Inside a parent that is fading in (a screen swapping its placeholder): read again shortly.
-      for (let i = 0; i < 3 && j && j.status === 'hidden' && j.native && j.native.effectiveAlpha < 0.01; i++) {
+      // Just mounted (its view not created yet) or inside a parent fading in (a screen swapping its
+      // placeholder): read again shortly before refusing.
+      for (let i = 0; j && ((j.status === 'hidden' && i < 1) || (j.status === 'not-mounted' && i < 3)); i++) {
         await sleepMs(150);
         m = await readAll();
         ({ node: j, note } = pick());
@@ -511,7 +568,9 @@ async function main() {
       // The gesture, then the device itself waits until nothing on screen moves (a fling, a pager
       // snapping, a transition, a re-render) and reads the scroll views at release and at rest.
       const tags = before.map((b) => b.tag).filter((t) => Number.isInteger(t) && t > 0);
-      const res = await query({ port, device: d, cmd: 'gesture', params: { ...spec, settle: { maxMs: 3000, quietMs: 130, scroll: tags } }, waitMs: Math.max(waitMs, 15000) });
+      // The label names this interaction in a running `uitq perf` recording.
+      const label = [cmd, ...positionals.slice(1)].join(' ').slice(0, 200);
+      const res = await query({ port, device: d, cmd: 'gesture', params: { ...spec, label, settle: { maxMs: 3000, quietMs: 130, scroll: tags } }, waitMs: Math.max(waitMs, 15000) });
       const r = res.result || {};
       if (r.ok !== true) throw new Error(r.error || res.error || 'gesture failed');
       const settle = r.settle || {};
@@ -741,7 +800,7 @@ async function main() {
       // Without a drag the platform lifts the finger itself at down + hold (cancel: a cancelled touch),
       // so the reads made while it is down cannot stretch the hold (into a long press).
       const timed = !drag;
-      const down = await ask('touch', { phase: 'down', x: at.x, y: at.y, ...(timed ? { liftAfterMs: hold, liftPhase: cancel ? 'cancel' : 'up' } : {}) }, layer.device);
+      const down = await ask('touch', { phase: 'down', x: at.x, y: at.y, label: `press ${id || `${Math.round(at.x)},${Math.round(at.y)}`}`.slice(0, 200), ...(timed ? { liftAfterMs: hold, liftPhase: cancel ? 'cancel' : 'up' } : {}) }, layer.device);
       if (!down.result || down.result.ok !== true) throw new Error((down.result && down.result.error) || 'touch down failed');
       const downAt = Date.now();
       // Whatever fails from here on, the finger is lifted (cancel), never left down.
@@ -946,6 +1005,11 @@ async function main() {
   if (cmd === 'route' || cmd === 'nav' || cmd === 'back' || (cmd === 'swipe' && o.back)) {
     const limit = o.within !== undefined ? wholeNumber(o.within, '--within') : 5000;
     const routeOf = async (dev) => (await query({ port, device: dev, cmd: 'route', params: {}, waitMs: 5000 }));
+    // A screen still sliding in: its route may not be the one React reports yet. Wait for it first.
+    if (cmd !== 'route') {
+      const sc = await query({ port, device, cmd: 'screens', params: {}, waitMs: 5000 }).catch(() => null);
+      if (sc && ((sc.result && sc.result.screens) || []).some((x) => x.animating)) await waitSettled(sc.device || device, 2000);
+    }
     const before = await routeOf(device);
     const dev = before.device || device;
     const was = (before.result && before.result.focused) || null;
@@ -1024,7 +1088,8 @@ async function main() {
       const d = afterDiff.diff(shown.state, (await onScreen()).state);
       if (d.disappeared.length || d.screenChanged) closed = d.disappeared;
     }
-    const result = { action: cmd, url: cmd === 'nav' ? positionals[1] : undefined, before: was, after: st.focused, changed, closed, settled: st.settled, settledMs: st.settledMs };
+    const result = { action: cmd, url: cmd === 'nav' ? positionals[1] : undefined, before: was, after: st.focused, changed, closed, settled: st.settled, settledMs: st.settledMs,
+                     ...(sheet && sheet.dismissible && !o.force ? { how: 'pulled the sheet down', sheet: { presentation: sheet.presentation } } : {}) };
     if (!st.settled) process.exitCode = 1;
     else if (isBack && !changed && !closed) process.exitCode = 1;
     if (o.json) return console.log(JSON.stringify({ device: dev, ok: true, result }, null, 2));
@@ -1086,7 +1151,12 @@ async function main() {
         await new Promise((r) => setTimeout(r, 500));
         m = await query({ port, device, cmd: 'measure', params: { visibleOnly: false, match: { testID } }, waitMs: 5000 });
       }
-      const chosen = chooseCopy(m.result && m.result.joined, testID, params.index);
+      let chosen = chooseCopy(m.result && m.result.joined, testID, params.index);
+      for (let i = 0; chosen.node && ((chosen.node.status === 'hidden' && i < 1) || (chosen.node.status === 'not-mounted' && i < 3)); i++) {
+        await new Promise((r) => setTimeout(r, 150));
+        m = await query({ port, device, cmd: 'measure', params: { visibleOnly: false, match: { testID } }, waitMs: 5000 });
+        chosen = chooseCopy(m.result && m.result.joined, testID, params.index);
+      }
       const j = chosen.node;
       if (chosen.note) process.stderr.write(format.c.dim(chosen.note) + '\n');
       // The action fires exactly the copy that was checked (by its native tag), whatever order the
@@ -1123,6 +1193,11 @@ async function main() {
           if (t && !ok) {
             warning = `A real finger at its middle would reach ${rec ? `${layersFmt.who(rec)} (${rec.decidedIn})` : `${layersFmt.who(t.hit)}, which has no handlers`}, not this onPress, so onPress was called directly. Use \`uitq press ${testID}\` to touch it like a user.`;
           }
+          // Nothing of its own takes the touch, only a scroll view around it: a finger there scrolls, no
+          // onPress runs (the direct call would find none either).
+          if (rec && /ScrollView/.test(String(rec.type || '')) && !ownHandlers && rec.relation === 'ancestor' && !o.force) {
+            throw refusal(`"${testID}" and its ancestors have no onPress handler: a finger there only reaches ${layersFmt.who(rec)}, which scrolls. Nothing to tap.`, { status: 'no-handler', receiver: rec });
+          }
           // A disabled element takes the touch and does nothing (as the direct call refuses).
           if (rec && rec.disabled && (rec.relation === 'self' || rec.relation === 'inside') && !o.force) {
             throw refusal(`"${testID}" is disabled: a tap does nothing. Add --force to call its onPress anyway.`, { status: 'disabled' });
@@ -1146,7 +1221,7 @@ async function main() {
       // A quick tap: down, lifted natively 90 ms later, wherever the reads in between take.
       const t0 = Date.now();
       const waitMs = Number(o.wait) * 1000;
-      const down = await query({ port, device, cmd: 'touch', params: { phase: 'down', x: touch.x, y: touch.y, liftAfterMs: 90, liftPhase: 'up' }, waitMs });
+      const down = await query({ port, device, cmd: 'touch', params: { phase: 'down', x: touch.x, y: touch.y, label: `tap ${testID}`.slice(0, 200), liftAfterMs: 90, liftPhase: 'up' }, waitMs });
       const up = down.result && down.result.ok === true ? await query({ port, device: down.device || device, cmd: 'touch', params: { phase: 'await' }, waitMs }) : down;
       const failed = !(up.result && up.result.ok === true);
       res = { ...down, ms: Date.now() - t0, result: failed

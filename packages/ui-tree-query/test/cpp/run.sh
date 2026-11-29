@@ -8,7 +8,7 @@ PKG="$(cd "$HERE/../.." && pwd)"
 OUT="${OUT:-$PKG/build/cpp-test}"
 CXX="${CXX:-clang++}"
 SAN="-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer"
-SRC="$PKG/cpp/Json.cpp $PKG/cpp/Gesture.cpp $PKG/cpp/Layers.cpp $PKG/cpp/Query.cpp $PKG/cpp/Styles.cpp $PKG/cpp/Fps.cpp $PKG/cpp/Trace.cpp $PKG/cpp/TraceAnalysis.cpp"
+SRC="$PKG/cpp/Json.cpp $PKG/cpp/Perf.cpp $PKG/cpp/Gesture.cpp $PKG/cpp/Layers.cpp $PKG/cpp/Query.cpp $PKG/cpp/Styles.cpp $PKG/cpp/Fps.cpp $PKG/cpp/Trace.cpp $PKG/cpp/TraceAnalysis.cpp"
 mkdir -p "$OUT"
 
 echo "== unit tests"
@@ -20,7 +20,7 @@ HERMES="${HERMES_DESTROOT:-$PKG/../../example/ios/Pods/hermes-engine/destroot}"
 if [ -d "$HERMES/Library/Frameworks/macosx/hermesvm.framework" ]; then
   echo "== jsi tests"
   $CXX -std=c++20 -g -O1 -Wall -Wextra -Werror $SAN -I"$PKG/cpp" -I"$HERMES/include" -I"$HERMES/include/hermes/Public" \
-    "$PKG/cpp/FiberWalk.cpp" "$PKG/cpp/Json.cpp" "$HERE/jsi_test.cpp" -F"$HERMES/Library/Frameworks/macosx" -framework hermesvm \
+    "$PKG/cpp/FiberWalk.cpp" "$PKG/cpp/PerfJsi.cpp" "$PKG/cpp/Perf.cpp" "$PKG/cpp/Json.cpp" "$HERE/jsi_test.cpp" -F"$HERMES/Library/Frameworks/macosx" -framework hermesvm \
     -Wl,-rpath,"$HERMES/Library/Frameworks/macosx" -o "$OUT/jsi"
   "$OUT/jsi"
 else

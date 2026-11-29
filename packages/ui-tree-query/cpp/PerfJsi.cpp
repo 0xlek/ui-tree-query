@@ -1,0 +1,336 @@
+// React renders for `uitq perf`, on the JS thread: React's commit callback (the DevTools hook's
+// onCommitFiberRoot, wrapped once) hands each committed root to a host function while a recording
+// runs. It descends only where the tree changed (a subtree React bailed out of keeps the same child
+// fibers as before), and for each component that rendered (PerformedWork) notes why: mounted, props
+// (which keys, by identity), state (hooks with an update queue), context, or only its parent. Pointer
+// comparisons only; host views are read for recorded components alone.
+#include "PerfJsi.hpp"
+#include "Perf.hpp"
+
+#include <cmath>
+#include <optional>
+#include <string>
+#include <vector>
+
+using namespace facebook;
+
+namespace uitq::perf {
+
+namespace {
+
+constexpr size_t kMaxFibers = 5000;  // per commit
+constexpr size_t kMaxHosts = 32;     // host views noted per component
+constexpr size_t kMaxKeys = 12;
+
+struct Ids {
+  jsi::PropNameID tag, child, sibling, alternate, flags, memoizedProps, memoizedState, next, queue, dependencies, firstContext,
+      memoizedValue, type, displayName, name, render, stateNode, canonical, nativeTag, actualDuration, current, debugOwner, containerInfo,
+      containerTag;
+  explicit Ids(jsi::Runtime &rt)
+      : tag(jsi::PropNameID::forAscii(rt, "tag")), child(jsi::PropNameID::forAscii(rt, "child")),
+        sibling(jsi::PropNameID::forAscii(rt, "sibling")), alternate(jsi::PropNameID::forAscii(rt, "alternate")),
+        flags(jsi::PropNameID::forAscii(rt, "flags")), memoizedProps(jsi::PropNameID::forAscii(rt, "memoizedProps")),
+        memoizedState(jsi::PropNameID::forAscii(rt, "memoizedState")), next(jsi::PropNameID::forAscii(rt, "next")),
+        queue(jsi::PropNameID::forAscii(rt, "queue")), dependencies(jsi::PropNameID::forAscii(rt, "dependencies")),
+        firstContext(jsi::PropNameID::forAscii(rt, "firstContext")), memoizedValue(jsi::PropNameID::forAscii(rt, "memoizedValue")),
+        type(jsi::PropNameID::forAscii(rt, "type")), displayName(jsi::PropNameID::forAscii(rt, "displayName")),
+        name(jsi::PropNameID::forAscii(rt, "name")), render(jsi::PropNameID::forAscii(rt, "render")),
+        stateNode(jsi::PropNameID::forAscii(rt, "stateNode")), canonical(jsi::PropNameID::forAscii(rt, "canonical")),
+        nativeTag(jsi::PropNameID::forAscii(rt, "nativeTag")), actualDuration(jsi::PropNameID::forAscii(rt, "actualDuration")),
+        current(jsi::PropNameID::forAscii(rt, "current")), debugOwner(jsi::PropNameID::forAscii(rt, "_debugOwner")),
+        containerInfo(jsi::PropNameID::forAscii(rt, "containerInfo")), containerTag(jsi::PropNameID::forAscii(rt, "containerTag")) {}
+};
+
+class Recorder {
+ public:
+  explicit Recorder(jsi::Runtime &rt) : rt_(rt), n_(rt) {
+    try {
+      keys_ = rt.global().getPropertyAsObject(rt, "Object").getPropertyAsFunction(rt, "keys");
+    } catch (...) {
+    }
+  }
+
+  jsi::Value read(const jsi::Value &o, const jsi::PropNameID &k) {
+    if (!o.isObject()) return jsi::Value::undefined();
+    try {
+      return o.getObject(rt_).getProperty(rt_, k);
+    } catch (...) {
+      return jsi::Value::undefined();
+    }
+  }
+  bool same(const jsi::Value &a, const jsi::Value &b) { return jsi::Value::strictEquals(rt_, a, b); }
+  int num(const jsi::Value &v, int def = -1) {
+    if (!v.isNumber() || !std::isfinite(v.getNumber()) || std::fabs(v.getNumber()) > 1e9) return def;
+    return int(v.getNumber());
+  }
+  bool isComposite(int kind) { return kind == 0 || kind == 1 || kind == 11 || kind == 14 || kind == 15; }
+
+  std::string name(const jsi::Value &t, int depth = 0) {
+    if (depth > 3) return "";
+    if (t.isString()) return t.getString(rt_).utf8(rt_);
+    if (!t.isObject()) return "";
+    for (const jsi::PropNameID *k : {&n_.displayName, &n_.name}) {
+      jsi::Value v = read(t, *k);
+      if (v.isString()) {
+        std::string s = v.getString(rt_).utf8(rt_);
+        if (!s.empty()) return s.substr(0, 120);
+      }
+    }
+    jsi::Value r = read(t, n_.render);
+    if (r.isObject()) return name(r, depth + 1);
+    jsi::Value inner = read(t, n_.type);
+    if ((inner.isObject() || inner.isString()) && !same(inner, t)) return name(inner, depth + 1);
+    return "";
+  }
+
+  // Who wrote the element (dev builds keep it: _debugOwner, a fiber or React's component info):
+  // the component whose render created these props, not the one it sits inside.
+  std::string author(const jsi::Value &f) {
+    // React Native's own components (a list's CellRenderer, VirtualizedList) create elements from
+    // the app's render functions: climb past them to the app component.
+    jsi::Value o = read(f, n_.debugOwner);
+    for (int i = 0; o.isObject() && i < 20; i++) {
+      std::string t = name(read(o, n_.type));
+      if (t.empty()) {
+        jsi::Value nm = read(o, n_.name);
+        if (nm.isString()) t = nm.getString(rt_).utf8(rt_);
+      }
+      if (!t.empty() && !isBuiltinComponent(t)) return t;
+      // A fiber links on through _debugOwner, React's component info through owner.
+      jsi::Value next = read(o, n_.debugOwner);
+      if (!next.isObject()) {
+        try {
+          next = o.getObject(rt_).getProperty(rt_, "owner");
+        } catch (...) {
+          next = jsi::Value::undefined();
+        }
+      }
+      o = std::move(next);
+    }
+    return "";
+  }
+
+  // Changed props by identity, each key with its value type (f function, o object, p other).
+  std::vector<std::string> changedKeys(const jsi::Value &now, const jsi::Value &was) {
+    std::vector<std::string> out;
+    if (!keys_ || !now.isObject() || !was.isObject()) return out;
+    try {
+      jsi::Object a = now.getObject(rt_), b = was.getObject(rt_);
+      auto scan = [&](jsi::Object &from, jsi::Object &other, bool second) {
+        jsi::Array ks = keys_->call(rt_, from).getObject(rt_).getArray(rt_);
+        size_t n = ks.size(rt_);
+        for (size_t i = 0; i < n && out.size() < kMaxKeys; i++) {
+          jsi::String k = ks.getValueAtIndex(rt_, i).getString(rt_);
+          std::string key = k.utf8(rt_);
+          if (key == "children") continue;
+          jsi::Value x = from.getProperty(rt_, k), y = other.getProperty(rt_, k);
+          if (second && !y.isUndefined()) continue;  // already compared from the other side
+          if (same(x, y)) continue;
+          char t = x.isObject() ? (x.getObject(rt_).isFunction(rt_) ? 'f' : 'o') : 'p';
+          out.push_back(std::string(1, t) + ":" + key);
+        }
+      };
+      scan(a, b, false);
+      scan(b, a, true);
+    } catch (...) {
+    }
+    return out;
+  }
+
+  bool stateChanged(const jsi::Value &f, const jsi::Value &alt, int kind) {
+    jsi::Value h1 = read(f, n_.memoizedState), h2 = read(alt, n_.memoizedState);
+    if (kind == 1) return !same(h1, h2);  // a class component's state object
+    // Hooks: only those with an update queue hold state (useState / useReducer); effects and memos
+    // are new objects on every render.
+    for (int i = 0; h1.isObject() && h2.isObject() && i < 100; i++) {
+      if (!read(h1, n_.queue).isNull() && !read(h1, n_.queue).isUndefined()) {
+        if (!same(read(h1, n_.memoizedState), read(h2, n_.memoizedState))) return true;
+      }
+      h1 = read(h1, n_.next);
+      h2 = read(h2, n_.next);
+    }
+    return false;
+  }
+
+  bool contextChanged(const jsi::Value &f, const jsi::Value &alt) {
+    jsi::Value c1 = read(read(f, n_.dependencies), n_.firstContext), c2 = read(read(alt, n_.dependencies), n_.firstContext);
+    for (int i = 0; c1.isObject() && c2.isObject() && i < 50; i++) {
+      if (!same(read(c1, n_.memoizedValue), read(c2, n_.memoizedValue))) return true;
+      c1 = read(c1, n_.next);
+      c2 = read(c2, n_.next);
+    }
+    return false;
+  }
+
+  // The nearest host views under a component (their native tags), bounded.
+  std::vector<int> hosts(const jsi::Value &f) {
+    std::vector<int> out;
+    std::vector<jsi::Value> stack;
+    jsi::Value c = read(f, n_.child);
+    if (c.isObject()) stack.push_back(std::move(c));
+    for (size_t visited = 0; !stack.empty() && out.size() < kMaxHosts && visited < 500; visited++) {
+      jsi::Value x = std::move(stack.back());
+      stack.pop_back();
+      jsi::Value sib = read(x, n_.sibling);
+      if (sib.isObject()) stack.push_back(std::move(sib));
+      if (num(read(x, n_.tag)) == 5) {
+        int t = num(read(read(read(x, n_.stateNode), n_.canonical), n_.nativeTag));
+        if (t > 0) out.push_back(t);
+        continue;
+      }
+      jsi::Value ch = read(x, n_.child);
+      if (ch.isObject()) stack.push_back(std::move(ch));
+    }
+    return out;
+  }
+
+  void commit(const jsi::Value &fiberRoot) {
+    double t0 = nowMs();
+    RenderCommit rc;
+    rc.t = t0;
+    // The root's surface: FiberRoot.containerInfo is the root tag (or {containerTag}).
+    {
+      jsi::Value ci = read(fiberRoot, n_.containerInfo);
+      int tag = ci.isNumber() ? num(ci) : num(read(ci, n_.containerTag));
+      if (tag >= 0) rc.surface = tag;
+    }
+    struct Entry { jsi::Value fiber; std::string owner; int parent; bool memo; };
+    std::vector<Entry> stack;
+    jsi::Value top = read(fiberRoot, n_.current);
+    if (top.isObject()) stack.push_back({std::move(top), "", -1, false});
+    size_t visited = 0;
+    while (!stack.empty()) {
+      if (visited++ >= kMaxFibers) {
+        rc.truncated = true;
+        break;
+      }
+      Entry e = std::move(stack.back());
+      stack.pop_back();
+      const jsi::Value &f = e.fiber;
+      int kind = num(read(f, n_.tag));
+      jsi::Value alt = read(f, n_.alternate);
+      std::string owner = e.owner;
+      int parent = e.parent;
+      bool memo = false;  // what this fiber passes to its child
+      bool composite = isComposite(kind);
+      // React.memo with a compare function or around forwardRef is its own fiber (14) that renders
+      // the inner component: the inner fiber is the render; it is marked as inside memo.
+      if (kind == 14) {
+        composite = false;
+        memo = true;
+      }
+      std::string type;
+      if (composite) {
+        type = name(read(f, n_.type));
+        if (type.empty()) type = "Anonymous";
+        // React Native's own components are passed through: their renders belong to the app's
+        // component around them (which is what rendered them).
+        composite = !isBuiltinComponent(type);
+      }
+      if (composite) {
+        if (!alt.isObject()) {
+          // Mounted now, with everything inside it: noted once, not descended.
+          Render r;
+          r.type = type;
+          r.owner = owner;
+          r.kind = kind;
+          r.cause = CMount;
+          r.hosts = hosts(f);
+          r.parent = e.parent;
+          r.memo = e.memo || kind == 15;
+          std::string by = author(f);
+          if (!by.empty()) r.owner = by;
+          rc.renders.push_back(std::move(r));
+          continue;
+        }
+        if (num(read(f, n_.flags), 0) & 1) {  // PerformedWork: it rendered in this commit
+          Render r;
+          r.type = type;
+          r.owner = owner;
+          r.kind = kind;
+          jsi::Value p1 = read(f, n_.memoizedProps), p2 = read(alt, n_.memoizedProps);
+          if (!same(p1, p2)) {
+            r.keys = changedKeys(p1, p2);
+            r.cause |= r.keys.empty() ? CParent : CProps;
+          }
+          if (stateChanged(f, alt, kind)) r.cause |= CState;
+          if (contextChanged(f, alt)) r.cause |= CContext;
+          if (!r.cause) r.cause = CParent;
+          jsi::Value ad = read(f, n_.actualDuration);
+          if (ad.isNumber() && std::isfinite(ad.getNumber()) && ad.getNumber() >= 0) r.actualMs = ad.getNumber();
+          r.hosts = hosts(f);
+          r.parent = e.parent;
+          r.memo = e.memo || kind == 15;
+          std::string by = author(f);
+          if (!by.empty()) r.owner = by;
+          rc.renders.push_back(std::move(r));
+          parent = int(rc.renders.size()) - 1;
+        }
+        owner = type;
+      } else if (!alt.isObject() && kind == 5) {
+        continue;  // a new host subtree under a component already noted as mounted
+      }
+      // Descend only where this commit changed the children (a bailed-out subtree keeps them).
+      jsi::Value child = read(f, n_.child);
+      if (!child.isObject()) continue;
+      if (alt.isObject() && same(child, read(alt, n_.child))) continue;
+      std::vector<jsi::Value> kids;
+      for (int i = 0; child.isObject(); i++) {
+        if (i >= 2000) {
+          rc.truncated = true;
+          break;
+        }
+        jsi::Value sib = read(child, n_.sibling);
+        kids.push_back(std::move(child));
+        child = std::move(sib);
+      }
+      for (size_t i = kids.size(); i-- > 0;) stack.push_back({std::move(kids[i]), owner, parent, memo});
+    }
+    rc.walkMs = nowMs() - t0;
+    // Kept even when nothing rendered: its JS-thread time sits inside that commit's span to the screen.
+    addRenders(std::move(rc));
+  }
+
+ private:
+  jsi::Runtime &rt_;
+  Ids n_;
+  std::optional<jsi::Function> keys_;
+};
+
+// The wrapper of React's commit callback, installed once per runtime: it calls the recorder only
+// while a recording runs, and never lets it throw into React.
+const char *kPatch =
+    "(function(p){var h=globalThis.__REACT_DEVTOOLS_GLOBAL_HOOK__;if(!h||h.__uitqPerfPatched)return !!h;"
+    "var o=h.onCommitFiberRoot;try{h.onCommitFiberRoot=function(id,root){"
+    "if(p.on){try{p.commit(root);}catch(e){}}"
+    "return typeof o==='function'?o.apply(this,arguments):undefined;};h.__uitqPerfPatched=true;}catch(e){return false;}return true;})";
+
+} // namespace
+
+bool installJsi(jsi::Runtime &rt) {
+  jsi::Value existing = rt.global().getProperty(rt, "__uitqPerf");
+  jsi::Object perf = existing.isObject() ? existing.getObject(rt) : jsi::Object(rt);
+  if (!existing.isObject()) {
+    perf.setProperty(rt, "on", false);
+    perf.setProperty(rt, "commit", jsi::Function::createFromHostFunction(rt, jsi::PropNameID::forAscii(rt, "commit"), 1,
+                                                                         [](jsi::Runtime &r, const jsi::Value &, const jsi::Value *args, size_t count) {
+                                                                           if (count < 1 || !active()) return jsi::Value::undefined();
+                                                                           try {
+                                                                             Recorder(r).commit(args[0]);
+                                                                           } catch (...) {
+                                                                           }
+                                                                           return jsi::Value::undefined();
+                                                                         }));
+    rt.global().setProperty(rt, "__uitqPerf", perf);
+  }
+  jsi::Value patch = rt.evaluateJavaScript(std::make_shared<jsi::StringBuffer>(kPatch), "uitq-perf");
+  jsi::Value ok = patch.getObject(rt).getFunction(rt).call(rt, perf);
+  return ok.isBool() && ok.getBool();
+}
+
+void setOn(jsi::Runtime &rt, bool on) {
+  jsi::Value p = rt.global().getProperty(rt, "__uitqPerf");
+  if (p.isObject()) p.getObject(rt).setProperty(rt, "on", on);
+}
+
+} // namespace uitq::perf

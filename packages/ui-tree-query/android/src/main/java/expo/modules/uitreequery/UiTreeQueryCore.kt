@@ -15,6 +15,13 @@ object UiTreeQueryCore {
   /** tap / scroll / route natively on the JS thread (ReactWalk.cpp): the JSON reply. */
   fun reactAction(runtime: Long, params: String): String? = reactAction(runtime, params.utf8())?.toString(Charsets.UTF_8)
   private external fun reactAction(runtime: Long, params: ByteArray): ByteArray?
+  fun perfCommand(runtime: Long, params: String): String? = perfCommand(runtime, params.utf8())?.toString(Charsets.UTF_8)
+  private external fun perfCommand(runtime: Long, params: ByteArray): ByteArray?
+  fun perfDump(params: String): String? = perfDump(params.utf8())?.toString(Charsets.UTF_8)
+  private external fun perfDump(params: ByteArray): ByteArray?
+  /** The mark's id, 0 when no recording runs. */
+  external fun perfMark(what: String): Long
+  external fun perfUnmark(id: Long)
   external fun reactWalkMs(walk: Long): Double
   external fun reactWalkFree(walk: Long)
   private external fun buildWalk(cmd: ByteArray, params: ByteArray, native: ByteArray, walk: Long, error: ByteArray): ByteArray?

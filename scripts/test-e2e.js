@@ -614,6 +614,29 @@ async function main() {
       const touched = cli('tap', 'press-direct', '--json');
       await new Promise((r) => setTimeout(r, 300));
       const direct3 = await directText();
+      // perf: what a tap renders and commits, recorded natively; the static node report.
+      const perfStart = cli('perf', 'start', 'e2e');
+      cli('tap', 'press-direct');
+      await new Promise((r) => setTimeout(r, 300));
+      cli('tap', 'press-direct');
+      await new Promise((r) => setTimeout(r, 300));
+      const perfStop = cli('perf', 'stop', '--json');
+      const perfNodes = cli('perf', 'nodes', '--json');
+      check(`${platform}: perf records each tap's renders, commits and the text it updated; perf nodes counts views`, () => {
+        assert.equal(perfStart.code, 0, perfStart.out);
+        assert.match(perfStart.out, /React renders, Fabric commits and mounts/);
+        const rep = JSON.parse(perfStop.out).result;
+        const taps = rep.interactions.filter((i) => i.label === 'tap press-direct');
+        assert.equal(taps.length, 2, JSON.stringify(rep.interactions.map((i) => i.label)));
+        for (const tp of taps) {
+          assert.ok(tp.reactCommits >= 1, JSON.stringify(tp));
+          assert.ok((tp.mutations.update || 0) >= 1, JSON.stringify(tp.mutations));
+          assert.ok(tp.renders >= 1 && tp.components.some((c) => c.causes.state), JSON.stringify(tp.components));
+          assert.ok(tp.screenDoneMs > 0 && tp.screenDoneMs < 2000, String(tp.screenDoneMs));
+        }
+        const nd = JSON.parse(perfNodes.out).result;
+        assert.ok(nd.hosts > 50 && nd.nativeViews > 20 && nd.nativeViews <= nd.hosts, JSON.stringify(nd).slice(0, 300));
+      });
       const off = cli('tap', 'press-off');
       await run(platform, 'focus', { testID: 'field-name' });
       await new Promise((r) => setTimeout(r, 800));

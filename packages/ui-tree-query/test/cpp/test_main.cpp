@@ -2,11 +2,15 @@
 #include "Glob.hpp"
 #include "Gesture.hpp"
 #include "Json.hpp"
+#include "Perf.hpp"
 #include "Styles.hpp"
 #include "Trace.hpp"
 #include "UiTreeQueryCore.h"
 
 #include <algorithm>
+#include <stdexcept>
+#include <set>
+#include <unordered_map>
 #include <chrono>
 #include <clocale>
 #include <cmath>
@@ -848,6 +852,400 @@ TEST(touchmap_lists_continuous_gestures_with_their_offsets) {
   CHECK_EQ(str(&d.get("gestures")->a[0]), "pan");
   CHECK_EQ(num(at(&d, {"offsets", "activeOffsetXEnd"})), 10);
   CHECK_EQ(str(d.get("inScrollView")), "budgets-scroll");
+}
+
+TEST(perf_nodes_names_why_a_view_is_native_and_finds_removable_wrappers) {
+  // A collapsable={false} wrapper with one child: native only for that prop. A View with a testID
+  // only. A flattened layout View (no native view). A chain of five single-child Views.
+  std::string native = screenAt(3, nv(10, 0, 0, 400, 800, "", nv(11, 0, 0, 400, 100, "", nv(12, 0, 0, 400, 100)) + "," +
+                                                                   nv(20, 0, 100, 400, 100) + "," + nv(30, 0, 200, 400, 100)));
+  std::string r = react({fiber(-1, 3, nullptr, 0, "null"),
+                         fiber(0, 5, "RCTView", 10, R"({"style":{"backgroundColor":"white"}})", arr4(0, 0, 400, 800)),
+                         fiber(1, 5, "RCTView", 11, R"({"collapsable":false})", arr4(0, 0, 400, 100)),
+                         fiber(2, 5, "RCTView", 12, R"({"testID":"inner"})", arr4(0, 0, 400, 100)),
+                         fiber(1, 5, "RCTView", 20, R"({"testID":"tagged"})", arr4(0, 100, 400, 100)),
+                         fiber(1, 5, "RCTView", 21, R"({"style":{"padding":4}})", arr4(0, 100, 400, 100)),  // flattened: no native view 21
+                         fiber(5, 5, "RCTView", 22, "{}", arr4(0, 100, 400, 100)),
+                         fiber(6, 5, "RCTView", 23, "{}", arr4(0, 100, 400, 100)),
+                         fiber(7, 5, "RCTView", 24, "{}", arr4(0, 100, 400, 100)),
+                         fiber(8, 5, "RCTView", 25, "{}", arr4(0, 100, 400, 100)),
+                         fiber(1, 5, "RCTView", 30, R"({"style":{"opacity":0.5}})", arr4(0, 200, 400, 100))});
+  Json m = query("perfnodes", "{}", native, r);
+  CHECK_EQ(num(m.get("hosts")), 10);
+  CHECK_EQ(num(m.get("nativeViews")), 5);
+  CHECK_EQ(num(m.get("viewsFlattened")), 5);
+  CHECK_EQ(num(m.get("viewsForTestIDOnly")), 2);
+  const Json *rm = m.get("removable");
+  CHECK(rm && rm->a.size() == 1);
+  if (rm && rm->a.size() == 1) {
+    CHECK_EQ(num(rm->a[0].get("tag")), 11);
+    CHECK_EQ(str(rm->a[0].get("reason")), "collapsable={false}");
+  }
+  const Json *ch = m.get("chains");
+  CHECK(ch && !ch->a.empty() && num(ch->a[0].get("length")) == 5);
+}
+
+TEST(perf_analysis_finds_wasted_renders_unstable_props_and_slow_commits) {
+  namespace pf = uitq::perf;
+  pf::Session s;
+  s.tag = "t";
+  s.start = 0;
+  s.stop = 1000;
+  s.marks = {{100, "tap press-me"}, {600, "swipe main"}};
+  // Three renders of Row from its parent, none of its views updated; a memo Chip re-rendered for a
+  // new onPress function twice; Counter rendered once and its text updated.
+  for (int k = 0; k < 3; k++) {
+    pf::RenderCommit rc;
+    rc.t = 150 + k * 50;
+    pf::Render row;
+    row.type = "Row"; row.owner = "List"; row.kind = 0; row.cause = pf::CParent; row.hosts = {40, 41};
+    rc.renders.push_back(row);
+    if (k < 2) {
+      pf::Render chip;
+      chip.type = "Chip"; chip.owner = "Toolbar"; chip.kind = 15; chip.memo = true; chip.cause = pf::CProps; chip.keys = {"f:onPress"}; chip.hosts = {50};
+      rc.renders.push_back(chip);
+    }
+    if (k == 0) {
+      pf::Render counter;
+      counter.type = "Counter"; counter.kind = 0; counter.cause = pf::CState; counter.hosts = {60};
+      rc.renders.push_back(counter);
+    }
+    s.renders.push_back(rc);
+  }
+  pf::Commit c;
+  c.t0 = 151; c.t1 = 160; c.mountT = 190; c.source = 1; c.affected = 3; c.cloned = 5; c.nodes = 100;
+  c.mutations = {{16, 60, -1, "Paragraph", 1}};
+  s.commits.push_back(c);
+  Json a = pf::analyze(s);
+  const Json *iv = a.get("interactions");
+  CHECK(iv && iv->a.size() == 2);  // nothing before the first mark: no "before" window
+  if (!iv || iv->a.empty()) return;
+  CHECK_EQ(str(iv->a[0].get("label")), "tap press-me");
+  CHECK_EQ(num(iv->a[0].get("screenDoneMs")), 90);
+  auto has = [&](const char *rule, const char *needle) {
+    for (auto &f : a.get("findings")->a) {
+      if (str(f.get("rule")) == rule && str(f.get("message")).find(needle) != std::string::npos) return true;
+    }
+    return false;
+  };
+  CHECK(has("wasted-render", "Row rendered 3 times"));
+  CHECK(has("unstable-prop", "memo(Chip)"));
+  CHECK(has("slow-commit", "39.0 ms"));
+  CHECK(!has("wasted-render", "Counter"));
+}
+
+TEST(perf_analysis_names_state_held_too_high_and_merges_repeats) {
+  namespace pf = uitq::perf;
+  pf::Session s;
+  s.start = 0;
+  s.stop = 2000;
+  s.marks = {{100, "tap a"}, {1000, "tap b"}};
+  for (double t : {200.0, 1100.0}) {
+    pf::RenderCommit rc;
+    rc.t = t;
+    pf::Render app;
+    app.type = "App"; app.kind = 0; app.cause = pf::CState; app.actualMs = 13; app.hosts = {1};
+    rc.renders.push_back(app);
+    for (int k = 0; k < 12; k++) {
+      pf::Render r;
+      r.type = k == 0 ? "Counter" : "Fixture" + std::to_string(k); r.kind = 0; r.cause = pf::CParent; r.parent = 0; r.hosts = {100 + k};
+      rc.renders.push_back(r);
+    }
+    s.renders.push_back(rc);
+    pf::Commit c;
+    c.t0 = t + 1; c.t1 = t + 2; c.mountT = t + 5; c.source = 1;
+    c.mutations = {{16, 500, -1, "Paragraph", 1}};
+    c.touched = {500, 100, 1};  // the counter's text changed: inside Counter's view, inside App's
+    s.commits.push_back(c);
+  }
+  Json a = pf::analyze(s);
+  int stateTooHigh = 0;
+  for (auto &f : a.get("findings")->a) {
+    if (str(f.get("rule")) == "state-too-high") {
+      stateTooHigh++;
+      CHECK(str(f.get("message")).find("App's state change rendered 12 components inside it (13.0 ms)") != std::string::npos);
+      CHECK(str(f.get("message")).find("only 1 (Counter)") != std::string::npos);
+      CHECK(num(f.get("interactions")) == 2);
+    }
+    CHECK(str(f.get("rule")) != "wasted-render");  // explained by the state finding
+  }
+  CHECK_EQ(stateTooHigh, 1);
+}
+
+TEST(a_view_not_created_yet_inside_a_shown_screen_is_mounting_not_detached) {
+  // Android mounts a commit a moment after React has it: a new Text has a tag but no view yet.
+  std::string native = screenAt(3, nv(1, 0, 0, 400, 800, "", nv(10, 0, 0, 400, 800)));
+  std::string r = react({fiber(-1, 3, nullptr, 0, "null"),
+                         fiber(0, 5, "RCTView", 10, R"({"testID":"screen"})", arr4(0, 0, 400, 800)),
+                         fiber(1, 5, "RCTText", 11, R"({"testID":"month-next"})", arr4(300, 140, 40, 40))});
+  Json m = query("measure", R"({"visibleOnly":false})", native, r);
+  auto n = find(*m.get("joined"), "month-next");
+  CHECK(n && str(n->get("status")) == "not-mounted");
+}
+
+TEST(perf_fabric_helpers_pair_commits_touch_parents_and_join_mounts_by_root) {
+  namespace pf = uitq::perf;
+  // Will / did per (thread, surface): a will with no did (a failed commit) is replaced, never ended.
+  pf::CommitPairing p;
+  p.will(1, 11, 0);
+  p.will(2, 11, 1);  // another thread, same surface
+  CHECK_EQ(p.did(1, 11), 0);
+  CHECK_EQ(p.did(2, 11), 1);
+  p.will(1, 11, 2);  // fails: no did
+  p.will(1, 11, 3);
+  CHECK_EQ(p.did(1, 11), 3);
+  CHECK_EQ(p.did(1, 11), -1);
+  // A removed view changes the view it was removed from, and everything around that.
+  std::unordered_map<int, int> parentOf = {{20, 10}, {10, 1}};
+  std::vector<pf::Mutation> ms = {{8, 30, 20, "View", 0}, {2, 30, -1, "View", 0}};
+  auto touched = pf::touchedTags(parentOf, ms);
+  std::set<int> t(touched.begin(), touched.end());
+  CHECK(t.count(30) && t.count(20) && t.count(10) && t.count(1));
+  // Mounts by root: commit 0 was coalesced into commit 1's mount; commit 2 never mounted (no changes).
+  std::vector<pf::Commit> cs(3);
+  for (int i = 0; i < 3; i++) { cs[i].surface = 11; cs[i].t0 = 10.0 * i; cs[i].t1 = 10.0 * i + 1; }
+  std::vector<uintptr_t> roots = {100, 200, 300};
+  std::vector<pf::MountRecord> mounts = {{11, 200, 15}, {11, 999, 40}};
+  pf::joinMounts(cs, roots, mounts);
+  CHECK_EQ(cs[0].mountT, 15);
+  CHECK_EQ(cs[1].mountT, 15);
+  CHECK_EQ(cs[2].mountT, -1);  // not joined to a later, unrelated mount
+}
+
+TEST(perf_analysis_stays_quiet_where_the_rules_would_guess) {
+  namespace pf = uitq::perf;
+  pf::Session s;
+  s.start = 0;
+  s.stop = 3000;
+  // Twelve avatars each set state once in one commit: not an animation.
+  pf::RenderCommit once;
+  once.t = 100;
+  for (int k = 0; k < 12; k++) {
+    pf::Render r;
+    r.type = "Avatar"; r.cause = pf::CState; r.hosts = {200 + k};
+    once.renders.push_back(r);
+  }
+  s.renders.push_back(once);
+  // A memo row given new data that changes what it shows: not an unstable prop.
+  for (int k = 0; k < 3; k++) {
+    pf::RenderCommit rc;
+    rc.t = 1000 + k * 100;
+    pf::Render row;
+    row.type = "Row"; row.kind = 0; row.memo = true; row.cause = pf::CProps; row.keys = {"o:item"}; row.hosts = {300};
+    rc.renders.push_back(row);
+    s.renders.push_back(rc);
+    pf::Commit c;
+    c.t0 = rc.t + 1; c.t1 = rc.t + 2; c.mountT = rc.t + 4; c.source = 1;
+    c.mutations = {{16, 300, -1, "Paragraph", 1}};
+    c.touched = {300};
+    s.commits.push_back(c);
+  }
+  // A screen mount laying out 300 new nodes: a first layout, not layout thrash.
+  pf::Commit mount;
+  mount.t0 = 2000; mount.t1 = 2003; mount.mountT = 2006; mount.source = 1; mount.affected = 300;
+  mount.mutations = {{1, 400, -1, "View", 0}};
+  s.commits.push_back(mount);
+  Json a = pf::analyze(s);
+  for (auto &f : a.get("findings")->a) {
+    std::string rule = str(f.get("rule"));
+    CHECK(rule != "animation-on-js");
+    CHECK(rule != "unstable-prop");
+    CHECK(rule != "layout-thrash");
+    CHECK(rule != "wasted-render");
+  }
+  // One instance setting state in twenty commits within a second: an animation in state.
+  pf::Session s2;
+  s2.start = 0;
+  s2.stop = 2000;
+  for (int k = 0; k < 20; k++) {
+    pf::RenderCommit rc;
+    rc.t = 100 + k * 16;
+    pf::Render r;
+    r.type = "Spinner"; r.cause = pf::CState; r.hosts = {500};
+    rc.renders.push_back(r);
+    s2.renders.push_back(rc);
+  }
+  bool animation = false;
+  Json a2 = pf::analyze(s2);
+  for (auto &f : a2.get("findings")->a) animation = animation || str(f.get("rule")) == "animation-on-js";
+  CHECK(animation);
+}
+
+TEST(perf_tool_time_counts_only_the_first_walk_and_marks_can_be_taken_back) {
+  namespace pf = uitq::perf;
+  pf::Session s;
+  pf::Commit c;
+  c.t1 = 10; c.mountT = 40;
+  s.commits.push_back(c);
+  for (double t : {12.0, 30.0}) {
+    pf::RenderCommit rc;
+    rc.t = t;
+    rc.walkMs = 2;
+    s.renders.push_back(rc);
+  }
+  pf::attributeToolTime(s);
+  CHECK_EQ(s.commits[0].toolMs, 2);  // the walk in the committing task, not a later one
+  // A reused root address: the later commit takes the mount after its own commit.
+  std::vector<pf::Commit> cs(2);
+  cs[0].surface = cs[1].surface = 1;
+  cs[0].t0 = 0; cs[0].t1 = 1; cs[1].t0 = 50; cs[1].t1 = 51;
+  std::vector<uintptr_t> roots = {7, 7};
+  std::vector<pf::MountRecord> mounts = {{1, 7, 5}, {1, 7, 60}};
+  pf::joinMounts(cs, roots, mounts);
+  CHECK_EQ(cs[0].mountT, 5);
+  CHECK_EQ(cs[1].mountT, 60);
+  // A failed action takes its mark back; renders survive a snapshot by pointer copy.
+  pf::begin("u");
+  pf::mark("scroll list");
+  uint64_t focus = pf::mark("focus field");
+  CHECK(focus != 0);
+  pf::unmark(focus);
+  pf::RenderCommit rc;
+  rc.t = pf::nowMs();
+  pf::Render r;
+  r.type = "Row";
+  rc.renders.push_back(r);
+  pf::addRenders(std::move(rc));
+  pf::Session snap = pf::snapshot();
+  CHECK(snap.marks.size() == 1 && snap.marks[0].what == "scroll list");
+  CHECK(snap.renders.size() == 1 && snap.renders[0].renders[0].type == "Row");
+  pf::setReloaded();
+  CHECK(pf::snapshot().reloaded);
+  pf::reset();
+}
+
+TEST(a_row_a_list_clipped_away_is_offscreen_and_one_still_mounting_inside_it_is_not) {
+  // Android FlatList (removeClippedSubviews): row 21 scrolled out of the list's frame has no view;
+  // row 22 inside the frame has none yet either (mounting).
+  std::string native = screenAt(3, nv(1, 0, 0, 400, 800, "", nv(20, 0, 0, 400, 600)));
+  std::string r = react({fiber(-1, 3, nullptr, 0, "null"),
+                         fiber(0, 5, "RCTScrollView", 20, R"({"testID":"list","removeClippedSubviews":true})", arr4(0, 0, 400, 600)),
+                         fiber(1, 5, "RCTText", 21, R"({"testID":"far-row"})", arr4(0, 1400, 400, 40)),
+                         fiber(1, 5, "RCTText", 22, R"({"testID":"near-row"})", arr4(0, 100, 400, 40))});
+  Json m = query("measure", R"({"visibleOnly":false})", native, r);
+  auto st = [&](const char *id) { auto n = find(*m.get("joined"), id); return n ? str(n->get("status")) : std::string("none"); };
+  CHECK_EQ(st("far-row"), "offscreen");
+  CHECK_EQ(st("near-row"), "not-mounted");
+  // A list lower on the screen, scrolled: rows are judged against where the list is drawn.
+  std::string native2 = screenAt(3, nv(1, 0, 0, 400, 800, "", nv(20, 0, 300, 400, 400)));
+  std::string r2 = react({fiber(-1, 3, nullptr, 0, "null"),
+                          fiber(0, 5, "RCTScrollView", 20, R"({"testID":"list","removeClippedSubviews":true})", arr4(0, 300, 400, 400)),
+                          fiber(1, 5, "RCTText", 21, R"({"testID":"above"})", arr4(0, 100, 400, 40)),     // scrolled up past the list's top
+                          fiber(1, 5, "RCTText", 22, R"({"testID":"inside"})", arr4(0, 350, 400, 40))});  // on screen, mounting
+  Json m2 = query("measure", R"({"visibleOnly":false})", native2, r2);
+  auto st2 = [&](const char *id) { auto n = find(*m2.get("joined"), id); return n ? str(n->get("status")) : std::string("none"); };
+  CHECK_EQ(st2("above"), "offscreen");
+  CHECK_EQ(st2("inside"), "not-mounted");
+}
+
+TEST(perf_commit_recorder_lifecycle_converts_releases_and_keeps_after_reload) {
+  namespace pf = uitq::perf;
+  static int released = 0;
+  auto tree = [](int id) { return pf::Tree(new int(id), [](const void *p) { released++; delete static_cast<const int *>(p); }); };
+  int converted = 0;
+  auto convert = [&](const std::vector<pf::RawCommit> &raw, const std::vector<pf::MountRecord> &) {
+    converted++;
+    std::vector<pf::Commit> out;
+    for (auto &r : raw) {
+      if (!r.done) continue;
+      pf::Commit c;
+      c.t0 = r.t0;
+      c.t1 = r.t1;
+      c.surface = r.surface;
+      out.push_back(c);
+    }
+    return out;
+  };
+  std::vector<std::function<void()>> jobs;  // a manual executor: jobs run when the test says
+  pf::CommitRecorder rec(convert, [&](std::function<void()> j) { jobs.push_back(std::move(j)); });
+  auto commit = [&](int n) {
+    for (int i = 0; i < n; i++) {
+      rec.willCommit(1, 11, 1, tree(100 + i), 10.0 * i);
+      rec.didCommit(1, 11, tree(200 + i), 3, 10.0 * i + 1);
+    }
+  };
+  // A failed commit (will without did) is dropped; a dump while recording converts copies.
+  rec.start();
+  commit(2);
+  rec.willCommit(1, 11, 1, tree(999), 50);
+  auto live = rec.commits();
+  CHECK_EQ(live.commits.size(), 2u);
+  CHECK_EQ(released, 0);
+  // Stop: the conversion is pending; a dump says "converting"; running it publishes and releases.
+  rec.stop(false, [] { return true; });
+  CHECK(rec.commits().converting);
+  CHECK_EQ(jobs.size(), 1u);
+  jobs[0]();
+  jobs.clear();
+  CHECK_EQ(rec.commits().commits.size(), 2u);
+  CHECK_EQ(released, 5);  // 2 x (old + new) + the failed commit's old root
+  // Stop, then a new start before the conversion runs: the old conversion never publishes.
+  released = 0;
+  rec.start();
+  commit(1);
+  rec.stop(false, [] { return true; });
+  rec.start();
+  commit(3);
+  jobs[0]();
+  jobs.clear();
+  auto now = rec.commits();
+  CHECK(!now.converting);
+  CHECK_EQ(now.commits.size(), 3u);  // the new recording's, not the old one's
+  // Start, reload, stop: nothing released, the trees are kept and still read for the report.
+  rec.start();  // releases the previous recording, which was never stopped (its runtime is alive)
+  released = 0;
+  commit(2);
+  rec.stop(true, nullptr);
+  CHECK(jobs.empty());
+  CHECK_EQ(released, 0);
+  CHECK_EQ(rec.commits().commits.size(), 2u);
+  rec.start();  // the next recording: the kept trees stay kept
+  CHECK_EQ(released, 0);
+  CHECK(rec.keptCommits() >= 2);
+  // The runtime died while converting after stop: the trees are kept instead of released.
+  released = 0;
+  commit(1);
+  rec.stop(false, [] { return false; });
+  jobs[0]();
+  jobs.clear();
+  CHECK_EQ(released, 0);
+  // A commit racing stop (it passed the hook's check just before) is not recorded.
+  rec.start();
+  rec.stop(false, [] { return true; });
+  jobs.clear();
+  released = 0;
+  rec.willCommit(1, 11, 1, tree(7), 1);
+  CHECK_EQ(released, 1);  // dropped at once, nothing kept for later
+  // An executor that cannot start a thread: the conversion runs where stop was called.
+  pf::CommitRecorder failing(convert, [](std::function<void()>) { throw std::runtime_error("no thread"); });
+  failing.start();
+  failing.willCommit(1, 5, 1, tree(1), 1);
+  failing.didCommit(1, 5, tree(2), 1, 2);
+  failing.stop(false, [] { return true; });
+  auto fr = failing.commits();
+  CHECK(!fr.converting && fr.commits.size() == 1);
+  (void)converted;
+}
+
+TEST(perf_nodes_follows_fabrics_rule_and_advises_only_safe_removals) {
+  // An Animated.View (collapsable false set by Animated), a collapsable={false} wrapper with a testID,
+  // a View with borderWidth 0 (a defined border forms a view), an Android elevation.
+  std::string native = screenAt(3, nv(10, 0, 0, 400, 800, "", nv(11, 0, 0, 400, 100, "", nv(12, 0, 0, 400, 100)) + "," +
+                                                                   nv(13, 0, 100, 400, 100, "", nv(14, 0, 100, 400, 100)) + "," +
+                                                                   nv(15, 0, 200, 400, 100) + "," + nv(16, 0, 300, 400, 100)));
+  std::string r = react({fiber(-1, 3, nullptr, 0, "null"),
+                         fiber(0, 5, "RCTView", 10, R"({"style":{"backgroundColor":"white"}})", arr4(0, 0, 400, 800)),
+                         fiber(1, 0, "AnimatedComponent(View)", 0, "null"),
+                         fiber(2, 5, "RCTView", 11, R"({"collapsable":false})", arr4(0, 0, 400, 100)),
+                         fiber(3, 5, "RCTView", 12, R"({"style":{"backgroundColor":"red"}})", arr4(0, 0, 400, 100)),
+                         fiber(1, 5, "RCTView", 13, R"({"collapsable":false,"testID":"w"})", arr4(0, 100, 400, 100)),
+                         fiber(5, 5, "RCTView", 14, R"({"style":{"backgroundColor":"red"}})", arr4(0, 100, 400, 100)),
+                         fiber(1, 5, "RCTView", 15, R"({"style":{"borderWidth":0}})", arr4(0, 200, 400, 100)),
+                         fiber(1, 5, "RCTView", 16, R"({"style":{"elevation":2}})", arr4(0, 300, 400, 100))});
+  Json m = query("perfnodes", "{}", native, r);
+  const Json *rm = m.get("removable");
+  CHECK(rm && rm->a.empty());  // neither the Animated wrapper nor the one with a testID
+  CHECK_EQ(num(m.get("viewsForTestIDOnly")), 0);
 }
 
 TEST(an_element_inside_a_transparent_parent_is_hidden_not_offscreen) {

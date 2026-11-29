@@ -35,8 +35,12 @@ enum TouchInjector {
   }
 
   static func inject(_ params: [String: Any]) -> [String: Any] {
-    let r = injectNow(params)
     let phase = params["phase"] as? String
+    if phase == "down" {
+      let x = (params["x"] as? NSNumber)?.doubleValue ?? 0, y = (params["y"] as? NSNumber)?.doubleValue ?? 0
+      UiTreeQueryPerfMark((params["label"] as? String) ?? "touch at \(Int(x.rounded())),\(Int(y.rounded()))")
+    }
+    let r = injectNow(params)
     if phase == "down", (r["ok"] as? Bool) == true, let after = (params["liftAfterMs"] as? NSNumber)?.doubleValue, after.isFinite, after >= 0 {
       let gen = generation
       let lift: [String: Any] = ["phase": (params["liftPhase"] as? String) == "cancel" ? "cancel" : "up", "x": params["x"] ?? 0, "y": params["y"] ?? 0]

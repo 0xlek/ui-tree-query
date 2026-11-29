@@ -49,6 +49,36 @@ extern "C" JNIEXPORT jbyteArray JNICALL Java_expo_modules_uitreequery_UiTreeQuer
   return arr;
 }
 
+static jbyteArray ownedBytes(JNIEnv *env, char *out) {
+  if (!out) return nullptr;
+  std::string result(out);
+  UiTreeQueryFree(out);
+  jbyteArray arr = env->NewByteArray(jsize(result.size()));
+  env->SetByteArrayRegion(arr, 0, jsize(result.size()), reinterpret_cast<const jbyte *>(result.data()));
+  return arr;
+}
+
+extern "C" JNIEXPORT jbyteArray JNICALL Java_expo_modules_uitreequery_UiTreeQueryCore_perfCommand(JNIEnv *env, jobject, jlong runtime, jbyteArray params) {
+  std::string p = bytes(env, params);
+  return ownedBytes(env, UiTreeQueryPerfCommand(reinterpret_cast<void *>(runtime), p.c_str()));
+}
+
+extern "C" JNIEXPORT jbyteArray JNICALL Java_expo_modules_uitreequery_UiTreeQueryCore_perfDump(JNIEnv *env, jobject, jbyteArray params) {
+  std::string p = bytes(env, params);
+  return ownedBytes(env, UiTreeQueryPerfDump(p.c_str()));
+}
+
+extern "C" JNIEXPORT void JNICALL Java_expo_modules_uitreequery_UiTreeQueryCore_perfUnmark(JNIEnv *, jobject, jlong id) {
+  UiTreeQueryPerfUnmark((unsigned long long)id);
+}
+
+extern "C" JNIEXPORT jlong JNICALL Java_expo_modules_uitreequery_UiTreeQueryCore_perfMark(JNIEnv *env, jobject, jstring what) {
+  const char *c = env->GetStringUTFChars(what, nullptr);
+  unsigned long long id = UiTreeQueryPerfMark(c);
+  env->ReleaseStringUTFChars(what, c);
+  return jlong(id);
+}
+
 extern "C" JNIEXPORT jdouble JNICALL Java_expo_modules_uitreequery_UiTreeQueryCore_reactWalkMs(JNIEnv *, jobject, jlong walk) {
   return UiTreeQueryReactWalkMs(reinterpret_cast<void *>(walk));
 }
