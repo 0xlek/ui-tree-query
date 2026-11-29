@@ -6,6 +6,7 @@
 
 #include <jsi/jsi.h>
 
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include <string>
@@ -27,6 +28,58 @@ struct Strings {
 };
 
 uint32_t key(const char *buf, size_t len) { return intern(buf, len); }
+
+// A JS string's UTF-8 bytes into `buf` (at most cap - 1, NUL-terminated), straight from the engine's
+// storage: no std::string per call on the hot path. Returns the length written.
+struct Utf8Out { char *buf; size_t cap, n; uint32_t high = 0; };  // high: a lead surrogate waiting for its pair
+
+bool putCodePoint(Utf8Out &c, uint32_t cp) {
+  char tmp[4];
+  size_t k = 0;
+  if (cp < 0x80) tmp[k++] = char(cp);
+  else if (cp < 0x800) { tmp[k++] = char(0xC0 | (cp >> 6)); tmp[k++] = char(0x80 | (cp & 0x3F)); }
+  else if (cp < 0x10000) { tmp[k++] = char(0xE0 | (cp >> 12)); tmp[k++] = char(0x80 | ((cp >> 6) & 0x3F)); tmp[k++] = char(0x80 | (cp & 0x3F)); }
+  else { tmp[k++] = char(0xF0 | (cp >> 18)); tmp[k++] = char(0x80 | ((cp >> 12) & 0x3F)); tmp[k++] = char(0x80 | ((cp >> 6) & 0x3F)); tmp[k++] = char(0x80 | (cp & 0x3F)); }
+  if (c.n + k >= c.cap) return false;
+  std::memcpy(c.buf + c.n, tmp, k);
+  c.n += k;
+  return true;
+}
+
+size_t utf8Into(jsi::Runtime &rt, const jsi::String &str, char *buf, size_t cap) {
+  Utf8Out c{buf, cap, 0};
+  rt.getStringData(str, &c, [](void *ctx, bool ascii, const void *data, size_t num) {
+    Utf8Out &c = *static_cast<Utf8Out *>(ctx);
+    if (ascii) {
+      if (c.high) {
+        c.high = 0;
+        if (!putCodePoint(c, 0xFFFD)) return;
+      }
+      size_t k = std::min(num, c.cap - 1 - c.n);
+      std::memcpy(c.buf + c.n, data, k);
+      c.n += k;
+      return;
+    }
+    auto *u = static_cast<const char16_t *>(data);
+    for (size_t i = 0; i < num; i++) {
+      uint32_t cu = u[i];
+      if (c.high) {
+        uint32_t hi = c.high;
+        c.high = 0;
+        if (cu >= 0xDC00 && cu < 0xE000) {
+          if (!putCodePoint(c, 0x10000 + ((hi - 0xD800) << 10) + (cu - 0xDC00))) return;
+          continue;
+        }
+        if (!putCodePoint(c, 0xFFFD)) return;  // a lone lead surrogate
+      }
+      if (cu >= 0xD800 && cu < 0xDC00) { c.high = cu; continue; }  // its pair may come in the next chunk
+      if (!putCodePoint(c, cu >= 0xDC00 && cu < 0xE000 ? 0xFFFD : cu)) return;
+    }
+  });
+  if (c.high) putCodePoint(c, 0xFFFD);
+  buf[c.n] = 0;
+  return c.n;
+}
 
 void flatten(jsi::Runtime &rt, const jsi::Value &v, char *prefix, size_t plen, int depth, Payload &p, Strings &strs) {
   if (p.full()) return;
@@ -62,10 +115,11 @@ void flatten(jsi::Runtime &rt, const jsi::Value &v, char *prefix, size_t plen, i
   }
   jsi::Array names = o.getPropertyNames(rt);
   size_t n = names.size(rt);
+  char kb[128];
   for (size_t i = 0; i < n && !p.full(); i++) {
     jsi::String name = names.getValueAtIndex(rt, i).getString(rt);
-    std::string ns = name.utf8(rt);
-    child(ns.data(), ns.size(), o.getProperty(rt, jsi::PropNameID::forString(rt, name)));
+    size_t kl = utf8Into(rt, name, kb, sizeof kb);
+    child(kb, kl, o.getProperty(rt, name));
   }
 }
 
@@ -84,14 +138,16 @@ int handleArg(jsi::Runtime &rt, const jsi::Value &v) {
   if (v.isNumber()) return int(v.getNumber());
   if (!v.isString()) return -1;
   if (!anyRunning()) return -1;
-  std::string s = v.getString(rt).utf8(rt);
-  return find(s.data(), s.size());
+  char b[128];
+  size_t n = utf8Into(rt, v.getString(rt), b, sizeof b);
+  return find(b, n);
 }
 
 uint32_t nameArg(jsi::Runtime &rt, const jsi::Value &v) {
   if (!v.isString()) return intern("?", 1);
-  std::string s = v.getString(rt).utf8(rt);
-  return intern(s.data(), s.size());
+  char b[128];
+  size_t n = utf8Into(rt, v.getString(rt), b, sizeof b);
+  return intern(b, n);
 }
 
 // Cold path: options objects for start/watch.

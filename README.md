@@ -24,7 +24,7 @@ npx expo install @0xlek/ui-tree-query          # or @0xlek/ui-tree-query@canary
 Production builds carry almost nothing of it, with no change to app code:
 
 - iOS: the pod is linked into the Debug configuration only.
-- Android: release builds (and app build types that fall back to release) get an empty module class instead: no native library, no client, no walker scripts.
+- Android: release builds (and app build types that fall back to release) get an empty module class instead: no native library, no client.
 - JS: add the Babel plugin. In production bundles it points every import of `@0xlek/ui-tree-query` at `@0xlek/uitq-noop` (installed with it), which has the same API and does nothing, so `trace.*` calls can stay in the code.
 
   ```js

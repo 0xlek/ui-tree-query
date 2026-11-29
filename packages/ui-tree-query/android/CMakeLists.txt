@@ -13,6 +13,8 @@ endif()
 
 # JSI from react-android's prefab, for the trace recorder's `global.__uitqTrace` binding.
 find_package(ReactAndroid REQUIRED CONFIG)
+# Fabric's headers include fbjni (a react-android dependency, shipped with its prefab).
+find_package(fbjni REQUIRED CONFIG)
 
 add_library(uitreequery SHARED
   ../cpp/Json.cpp
@@ -24,10 +26,16 @@ add_library(uitreequery SHARED
   ../cpp/Trace.cpp
   ../cpp/TraceAnalysis.cpp
   ../cpp/TraceJsi.cpp
+  ../cpp/ReactWalk.cpp
+  ../cpp/FiberWalk.cpp
   src/main/cpp/UiTreeQueryJni.cpp
 )
 target_include_directories(uitreequery PRIVATE ../cpp)
-target_link_libraries(uitreequery ReactAndroid::jsi)
+# Fabric (libreactnative) for the native React walk: the committed shadow trees and their layout.
+target_link_libraries(uitreequery ReactAndroid::jsi ReactAndroid::reactnative fbjni::fbjni)
+# The flags libreactnative is built with: its C++ types (Props, ShadowNode) must have the same layout.
+target_compile_options(uitreequery PRIVATE -fexceptions -frtti -DFOLLY_NO_CONFIG=1)
+target_compile_definitions(uitreequery PRIVATE RN_SERIALIZABLE_STATE HERMES_V1_ENABLED=1)
 target_link_options(uitreequery PRIVATE "-Wl,-z,max-page-size=16384")
 # Debug app builds compile at -O0; the core runs while the app does and is about ten times faster optimised.
 target_compile_options(uitreequery PRIVATE -O2)

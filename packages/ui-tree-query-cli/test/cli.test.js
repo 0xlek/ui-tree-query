@@ -396,7 +396,40 @@ test('measure of a test id that does not exist exits 2; squeezed with visible ma
   await new Promise((r) => setTimeout(r, 100));
   const r = await uitq(['measure', '--testID', 'no-such-id', '--port', String(port)]);
   assert.equal(r.code, 2, r.stdout + r.stderr);
+  const sq = await uitq(['squeezed', '--testID', 'no-such-id', '--port', String(port)]);
+  assert.equal(sq.code, 2, sq.stdout + sq.stderr);
+  assert.doesNotMatch(sq.stdout, /every node fits/);
+  assert.match(sq.stdout, /No matches/);
   const s = await uitq(['squeezed', '--testID', 'title', '--port', String(port)]);
   assert.equal(s.code, 0, s.stdout + s.stderr);
   assert.doesNotMatch(s.stdout, /No visible matches/);
+});
+
+test('back on an iOS presented sheet pulls it down instead of the edge swipe; a full-screen modal is refused', async (t) => {
+  const port = await freePort();
+  const server = await serve(port, tmpDir());
+  t.after(() => server.child.kill());
+  let open = true, presentation = 'pageSheet', gesture = null;
+  const app = await fakeApp(port, hello({ platform: 'ios', os: 'iOS 27' }), (m) => {
+    const ok = (result) => ({ type: 'response', id: m.id, ok: true, result });
+    const focused = open ? ['send'] : ['(tabs)', 'index'];
+    if (m.cmd === 'route') return ok({ ok: true, found: true, focused, navigators: [{ type: 'stack', index: open ? 1 : 0, routes: [{ name: '(tabs)' }, ...(open ? [{ name: 'send' }] : [])] }] });
+    if (m.cmd === 'screens') return ok({ ok: true, screens: [{ tag: 1, frame: { x: 0, y: 0, w: 390, h: 844 } }, ...(open ? [{ tag: 2, frame: { x: 0, y: 59, w: 390, h: 785 }, presented: true, presentation, dismissible: presentation !== 'fullScreen' }] : [])] });
+    if (m.cmd === 'measure') return ok({ joined: [] });
+    if (m.cmd === 'layers') return ok({ screen: { w: 390, h: 844 } });
+    if (m.cmd === 'gesture') { gesture = m.params; open = false; return ok({ ok: true, action: 'gesture', durationMs: 250, events: 30, frames: 15 }); }
+    return ok({});
+  });
+  t.after(() => app.close());
+  await new Promise((r) => setTimeout(r, 100));
+  const b = await uitq(['back', '--port', String(port)]);
+  assert.equal(b.code, 0, b.stdout + b.stderr);
+  assert.match(b.stdout, /send → .*index.*pulled the sheet down/);
+  const first = gesture.strokes[0].points;
+  assert.ok(first[0].x > 100 && first[0].y > 59 && first[first.length - 1].y > first[0].y, 'a drag down from the sheet top, not an edge swipe');
+  open = true;
+  presentation = 'fullScreen';
+  const f = await uitq(['back', '--port', String(port)]);
+  assert.equal(f.code, 1, f.stdout + f.stderr);
+  assert.match(f.stderr, /presented fullScreen.*no system gesture closes it/);
 });

@@ -39,7 +39,6 @@ Pod::Spec.new do |s|
 
   s.source_files = "ios/**/*.swift", "cpp/**/*.{h,hpp,cpp}"
   s.public_header_files = "cpp/UiTreeQueryCore.h"
-  s.resource_bundles = { 'UiTreeQuery' => ['js/ui-tree-query-walker.js', 'js/ui-tree-query-actions.js'] }
 
   s.test_spec 'Tests' do |test_spec|
     test_spec.source_files = 'test/ios/**/*.swift'

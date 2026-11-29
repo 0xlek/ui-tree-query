@@ -10,6 +10,19 @@ object UiTreeQueryCore {
   fun build(cmd: String, params: String, native: String, react: String?, error: String?): String? =
     build(cmd.utf8(), params.utf8(), native.utf8(), (react ?: "null").utf8(), (error ?: "").utf8())?.toString(Charsets.UTF_8)
 
+  /** The native React walk (ReactWalk.cpp), on the JS thread with the jsi::Runtime pointer: a handle. */
+  external fun reactWalk(runtime: Long, cmd: String): Long
+  /** tap / scroll / route natively on the JS thread (ReactWalk.cpp): the JSON reply. */
+  fun reactAction(runtime: Long, params: String): String? = reactAction(runtime, params.utf8())?.toString(Charsets.UTF_8)
+  private external fun reactAction(runtime: Long, params: ByteArray): ByteArray?
+  external fun reactWalkMs(walk: Long): Double
+  external fun reactWalkFree(walk: Long)
+  private external fun buildWalk(cmd: ByteArray, params: ByteArray, native: ByteArray, walk: Long, error: ByteArray): ByteArray?
+
+  /** Joins a walk (freed here) with the native snapshot and applies the query. */
+  fun buildWalk(cmd: String, params: String, native: String, walk: Long, error: String?): String? =
+    buildWalk(cmd.utf8(), params.utf8(), native.utf8(), walk, (error ?: "").utf8())?.toString(Charsets.UTF_8)
+
   external fun fpsFrame(vsyncSeconds: Double, nowEpochMs: Double)
   external fun fpsSetRefreshRate(hz: Double)
   external fun fpsCurrent(): Double

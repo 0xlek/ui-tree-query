@@ -13,6 +13,7 @@ import { AlignFixtures } from './AlignFixtures';
 
 export default function App() {
   const [presses, setPresses] = useState(0);
+  const [direct, setDirect] = useState(0);
   const [name, setName] = useState('');
   const [submitted, setSubmitted] = useState('');
   return (
@@ -75,6 +76,13 @@ export default function App() {
           <TextInput testID="field-secret" secureTextEntry placeholder="Password" placeholderTextColor="#9AA1AE" style={styles.field} />
           <Pressable testID="press-me" onPress={() => setPresses((n) => n + 1)} style={styles.button}>
             <Text testID="press-count">Pressed {presses}</Text>
+          </Pressable>
+          {/* A closure over the rendered value: only the committed onPress counts right. */}
+          <Pressable testID="press-direct" onPress={() => setDirect(direct + 1)} style={styles.button}>
+            <Text testID="press-direct-count">Direct {direct}</Text>
+          </Pressable>
+          <Pressable testID="press-off" disabled onPress={() => setPresses((n) => n + 100)} style={styles.button}>
+            <Text>Disabled</Text>
           </Pressable>
           <ScrollView testID="chips" horizontal style={styles.chips} contentContainerStyle={styles.chipsContent}>
             {[0, 1, 2, 3, 4, 5, 6, 7].map((i) => (

@@ -3,6 +3,83 @@
 User-visible changes of @0xlek/ui-tree-query and @0xlek/ui-tree-query-cli, newest first. IDs refer to
 the canary.21 audit (A = bug, B = feature, C = gestures).
 
+## 0.1.0-canary.24
+
+Reads no longer run a script in the app, gestures finish at human speed, and the canary.23 drive's
+misjudgments are fixed at their cause.
+
+### Native React walk
+- The fiber walk is C++ through JSI (cpp/FiberWalk.cpp), called on the JS thread with no eval'd
+  script, no JSON.stringify, no string handed through Swift / Kotlin and no parse: the result goes
+  straight into the core. It still calls a few engine built-ins (Object.keys, Object.isFrozen,
+  getOwnPropertyDescriptor for unfrozen objects, Array.from) and installs the commit hook once.
+  Measured on the example app: 0.7-3 ms of JS-thread time per read.
+- Layout comes from Fabric's committed shadow trees (the revision JS sees), computed as
+  nativeFabricUIManager.getBoundingClientRect does, with and without transforms, in one pass over
+  each tree off the JS thread (cpp/ReactWalk.cpp). The trees are released as soon as they are read.
+  A tree whose root does not match its surface (this build's view of Fabric's types does not match
+  the app's React Native) is not read: `layoutError`.
+- Props are copied as before: own enumerable keys only (an inherited accessor is never called),
+  strings cut at 2000 UTF-16 units in the engine, and a cyclic fiber graph is walked once per fiber.
+- Each command reads only what it needs: Pressability state only for `pressstate` and `touches`;
+  `pressstate` copies no props and no handlers.
+- `jsMs` in traces is the walk's own time on the JS thread, not the wait for the thread (which is
+  the app's), so a busy app is no longer blamed on uitq.
+- The modules link Fabric: iOS through install_modules_dependencies; Android links
+  `ReactAndroid::reactnative` and `fbjni` with React Native's own compile flags.
+- The walk and the actions are unit-tested against a real Hermes on the host
+  (test/cpp/jsi_test.cpp, run by test/cpp/run.sh when the example's pods are installed).
+
+### Actions
+- `tap` touches the element natively (a 90 ms tap at its middle: hit testing, Pressability and
+  gesture handlers, as for a person) when a finger there reaches it; JSON `result.via: "touch"`
+  with `receiver` and `at` (no `handler` / `depth`). `--force`, `--direct`, a finger that would
+  reach something else, or a capture handler on the way call onPress directly, as before ("onPress
+  of ..., called directly"); the output says which.
+- `tap` refuses a disabled element ("is disabled", exit 1), and, with the keyboard up, a tap inside
+  a ScrollView whose keyboardShouldPersistTaps is "never" (a finger there only closes the keyboard).
+- The direct onPress call uses the fiber React committed last, found from the root (a Fabric node's
+  instance handle can be the older alternate, holding a stale onPress closure).
+- `tap`, `scroll` and `route` run natively (C++ through JSI). `route` params are what JSON.stringify
+  gives (all keys, dates as text), dropped over 500 characters, as before. An onPress that throws
+  reports its message, not its stack.
+- The bundled walker and actions scripts are gone (js/ui-tree-query-walker.js,
+  js/ui-tree-query-actions.js).
+
+### Gestures
+- `swipe`, `pinch`, `gesture` and `press --taps` make one read before and one after: the device
+  itself waits after the fingers lift until nothing on screen moves (a per-frame fingerprint of
+  every view's presented geometry, opacity and scroll offset; text inputs' insides are left out, so
+  a blinking caret does not count), for 130 ms of quiet or 3 s at most, and reads the scroll views
+  at release and at rest. A held 200 ms swipe now returns in about 0.7 s (was 1.1 s or more, and
+  several seconds on a slow emulator); a fling returns when its content stops. Gesture JSON:
+  `settle {still, ms, scrollAtRelease, scrollAfter}`; `dragTakers` is empty (the platform's
+  recorded `recognizers` say who took it). The server accepts `settle` on `gesture`.
+- iOS reads Gesture Handler's hitSlop again: the ivar encoding carries field names
+  ({RNGHHitSlop="top"d...}), which the reader did not expect. `touches` names the left-out part.
+
+### Navigation
+- iOS `back` on a presented route (modal / formSheet / page sheet) pulls the sheet down, as a
+  person closes it, and says so; one no gesture closes (full-screen modal, gestures off) is refused
+  with that reason. `screens` reports `presented`, `presentation` and `dismissible`. "the first
+  screen" is said only when there is nothing to go back to.
+
+### Verdicts
+- `fits` / `squeezed` for a test id that does not exist print "No matches ..." (exit 2), not
+  "every node fits".
+- An element inside a transparent parent (a screen fading in) is `hidden`, not `offscreen`, and a
+  gesture or press on it reads again for a moment before refusing.
+
+### Traces
+- iOS: a watched view leaving the window is handed to its sliding react-native-screens screen
+  before the sampler drops it, so a pop's slide-out is recorded (`drawn-by-screen`, then the
+  series to the screen's edge).
+- The JSI recorder reads strings straight from the engine (no std::string per call, surrogate
+  pairs across chunks kept, lone surrogates as U+FFFD) and enumerates objects without a PropNameID
+  per key.
+- `trace.animated` logs plain numbers through the fast path and does nothing while no recording
+  runs. Its values are stamped when JS handles them; `trace.watch` records what is drawn.
+
 ## 0.1.0-canary.23
 
 Fixes from the canary.22 test drive (numbers are the report's "where uitq misjudged" items).

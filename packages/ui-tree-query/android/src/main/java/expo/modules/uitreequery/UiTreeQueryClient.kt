@@ -33,8 +33,6 @@ object UiTreeQueryClient {
   private var ws: WebSocket? = null
   private var activity = WeakReference<Activity>(null)
   private var appContext = WeakReference<AppContext>(null)
-  private var walkerSource: String? = null
-  private var actionsSource: String? = null
   private val sessionId = UUID.randomUUID().toString()
 
   fun attach(ctx: AppContext) { appContext = WeakReference(ctx) }
@@ -53,11 +51,6 @@ object UiTreeQueryClient {
       override fun onActivitySaveInstanceState(a: Activity, b: Bundle) {}
       override fun onActivityDestroyed(a: Activity) {}
     })
-    val asset = { name: String ->
-      try { application.assets.open(name).bufferedReader().use { it.readText() } } catch (_: Throwable) { null }
-    }
-    walkerSource = asset("ui-tree-query-walker.js")
-    actionsSource = asset("ui-tree-query-actions.js")
     FpsMeter.activityProvider = { currentActivity() }
     connect()
   }
@@ -170,9 +163,9 @@ object UiTreeQueryClient {
         val shotOptions = params.optJSONObject("screenshot") ?: if (params.optBoolean("screenshot", false)) JSONObject() else null
         params.remove("screenshot")
         val paramsJson = params.toString()
-        val jsStart = android.os.SystemClock.elapsedRealtimeNanos()
-        runWalker { react, error ->
-          val jsMs = (android.os.SystemClock.elapsedRealtimeNanos() - jsStart) / 1e6
+        reactWalk(cmd) { walk, error ->
+          // The walk's own time on the JS thread (not the wait for the thread, which is the app's).
+          val jsMs = if (walk != 0L) UiTreeQueryCore.reactWalkMs(walk) else 0.0
           val a = currentActivity()
           val uiStart = android.os.SystemClock.elapsedRealtimeNanos()
           val ctx = appContext.get()?.reactContext as? com.facebook.react.bridge.ReactContext
@@ -186,6 +179,11 @@ object UiTreeQueryClient {
             NativeTree.withText = cmd !in setOf("layers", "touchmap", "covered")
             try {
               NativeTree.snapshot(a, params.optBoolean("visibleOnly", true)).toString()
+            } catch (t: Throwable) {
+              // The walk (and the shadow trees it holds) is freed, not leaked.
+              if (walk != 0L) UiTreeQueryCore.reactWalkFree(walk)
+              socket.send("{\"type\":\"response\",\"id\":$id,\"ok\":true,\"platform\":\"android\",\"result\":{\"error\":${JSONObject.quote(t.message ?: t.toString())}}}")
+              return@reactWalk
             } finally {
               NativeTree.fabricView = null
               NativeTree.withText = true
@@ -211,7 +209,7 @@ object UiTreeQueryClient {
             }
           }
           joinExecutor.execute {
-            val built = (UiTreeQueryCore.build(cmd, paramsJson, nativeJson, react, error) ?: "{}").trimEnd()
+            val built = (UiTreeQueryCore.buildWalk(cmd, paramsJson, nativeJson, walk, error) ?: "{}").trimEnd()
             main.post {
               body = built
               reply()
@@ -286,7 +284,7 @@ object UiTreeQueryClient {
       "tap", "scroll", "route" -> {
         params.put("action", cmd)
         params.remove("cmd")
-        runScript(actionsSource, "ui-tree-query-actions.js", params.toString()) { result, error ->
+        reactAction(params.toString()) { result, error ->
           val body = result ?: "{\"ok\":false,\"error\":${JSONObject.quote(error ?: "no result")}}"
           socket.send("{\"type\":\"response\",\"id\":$id,\"ok\":true,\"platform\":\"android\",\"result\":$body}")
         }
@@ -305,13 +303,50 @@ object UiTreeQueryClient {
     return "{" + inner + (if (inner.isEmpty()) "" else ",") + JSONObject.quote(key) + ":" + valueJson + "}"
   }
 
-  private fun runWalker(done: (String?, String?) -> Unit) = runScript(walkerSource, "ui-tree-query-walker.js", "", done)
+  /**
+   * The React side of a read: a native fiber walk on the JS thread (C++ through JSI, no script), with
+   * the committed Fabric roots. `done` runs on main with the walk handle (0 on failure), which must go
+   * to UiTreeQueryCore.buildWalk; a walk that arrives after the timeout is freed here.
+   */
+  private fun reactWalk(cmd: String, done: (Long, String?) -> Unit) {
+    val app = appContext.get()
+    val runtime = app?.runtime ?: return done(0L, "JS runtime not available")
+    var finished = false
+    val finish = { w: Long, e: String? ->
+      main.post {
+        if (finished) {
+          if (w != 0L) UiTreeQueryCore.reactWalkFree(w)
+        } else {
+          finished = true
+          done(w, e)
+        }
+      }
+    }
+    main.postDelayed({ finish(0L, "JS thread did not respond in ${JS_TIMEOUT_MS / 1000}s") }, JS_TIMEOUT_MS)
+    try {
+      runtime.schedule {
+        // Nothing may escape onto the JS thread.
+        try {
+          val react = app.reactContext as? com.facebook.react.bridge.ReactContext
+          val ptr = react?.javaScriptContextHolder?.get() ?: 0L
+          if (ptr == 0L) finish(0L, "JS runtime not available")
+          else {
+            val w = UiTreeQueryCore.reactWalk(ptr, cmd)
+            finish(w, if (w == 0L) "walker-failed" else null)
+          }
+        } catch (t: Throwable) {
+          finish(0L, t.message ?: t.toString())
+        }
+      }
+    } catch (t: Throwable) {
+      finish(0L, t.message ?: t.toString())
+    }
+  }
 
-  /** Evaluates a bundled function expression as `(src)(arg)` on the JS thread; `done` runs on main. */
-  private fun runScript(source: String?, file: String, arg: String, done: (String?, String?) -> Unit) {
-    val src = source ?: return done(null, "$file missing from assets")
-    val runtime = appContext.get()?.runtime ?: return done(null, "JS runtime not available")
-
+  /** tap (its direct onPress call), scroll and route, natively on the JS thread (C++ through JSI). */
+  private fun reactAction(params: String, done: (String?, String?) -> Unit) {
+    val app = appContext.get()
+    val runtime = app?.runtime ?: return done(null, "JS runtime not available")
     var finished = false
     val finish = { r: String?, e: String? ->
       main.post {
@@ -322,13 +357,13 @@ object UiTreeQueryClient {
       }
     }
     main.postDelayed({ finish(null, "JS thread did not respond in ${JS_TIMEOUT_MS / 1000}s") }, JS_TIMEOUT_MS)
-
-    val script = "($src)($arg)"
     try {
       runtime.schedule {
         try {
-          val v = runtime.eval(script)
-          if (v.isString()) finish(v.getString(), null) else finish(null, "$file returned non-string")
+          val react = app.reactContext as? com.facebook.react.bridge.ReactContext
+          val ptr = react?.javaScriptContextHolder?.get() ?: 0L
+          if (ptr == 0L) finish(null, "JS runtime not available")
+          else finish(UiTreeQueryCore.reactAction(ptr, params), null)
         } catch (t: Throwable) {
           finish(null, t.message ?: t.toString())
         }

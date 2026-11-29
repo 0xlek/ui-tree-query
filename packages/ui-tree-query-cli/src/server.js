@@ -212,7 +212,24 @@ function validateGesture(params) {
   const strokes = params.strokes;
   if (!Array.isArray(strokes) || !strokes.length) throw httpError(400, 'gesture needs strokes: [{points: [{t, x, y}]}]');
   if (strokes.length > 10) throw httpError(400, 'at most 10 strokes');
-  for (const k of Object.keys(params)) if (k !== 'strokes') throw httpError(400, `Unknown gesture field "${k}"`);
+  for (const k of Object.keys(params)) if (k !== 'strokes' && k !== 'settle') throw httpError(400, `Unknown gesture field "${k}"`);
+  // settle: after the fingers lift, the device waits until nothing on screen moves.
+  let settle;
+  if (params.settle !== undefined) {
+    const st = params.settle;
+    if (!st || typeof st !== 'object' || Array.isArray(st)) throw httpError(400, 'settle must be an object');
+    settle = {};
+    for (const [k, v] of Object.entries(st)) {
+      if (k === 'maxMs' || k === 'quietMs') {
+        const [lo, hi] = k === 'maxMs' ? [100, 10000] : [50, 1000];
+        if (typeof v !== 'number' || !Number.isFinite(v) || v < lo || v > hi) throw httpError(400, `settle.${k} must be between ${lo} and ${hi}`);
+        settle[k] = v;
+      } else if (k === 'scroll') {
+        if (!Array.isArray(v) || v.length > 50 || !v.every((t) => Number.isInteger(t) && t > 0)) throw httpError(400, 'settle.scroll must be up to 50 native tags');
+        settle.scroll = v;
+      } else throw httpError(400, `Unknown settle field "${k}"`);
+    }
+  }
   const out = [];
   for (const [i, s] of strokes.entries()) {
     if (!s || typeof s !== 'object' || !Array.isArray(s.points) || !s.points.length) throw httpError(400, `strokes[${i}] needs points`);
@@ -225,14 +242,14 @@ function validateGesture(params) {
     });
     out.push(s.cancel ? { points, cancel: true } : { points });
   }
-  return { strokes: out };
+  return settle ? { strokes: out, settle } : { strokes: out };
 }
 
 /** How long a gesture plays: the server waits that long plus the usual timeout for the answer. */
 function gestureMs(params) {
   let end = 0;
   for (const s of (params && params.strokes) || []) for (const p of s.points || []) end = Math.max(end, p.t);
-  return end;
+  return end + ((params && params.settle && params.settle.maxMs) || 0);
 }
 
 function validateParams(params, cmd) {

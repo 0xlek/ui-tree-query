@@ -11,6 +11,21 @@ char *UiTreeQueryBuild(const char *cmd, const char *params, const char *native, 
 
 void UiTreeQueryFree(char *result);
 
+/// The React side of a read (ReactWalk.cpp; builds with React Native only). On the JS thread, with
+/// the jsi::Runtime*: walks the fiber tree natively and keeps the committed Fabric roots. Returns a
+/// walk handle; pass it to UiTreeQueryBuildWalk (which frees it) or UiTreeQueryReactWalkFree.
+void *UiTreeQueryReactWalk(void *jsiRuntime, const char *cmd);
+/// Milliseconds the walk spent on the JS thread.
+double UiTreeQueryReactWalkMs(void *walk);
+void UiTreeQueryReactWalkFree(void *walk);
+/// UiTreeQueryBuild with a walk handle instead of React JSON: adds layout from the shadow trees
+/// (any thread) and applies the query. Frees the walk. Returns malloc'd JSON (UiTreeQueryFree).
+char *UiTreeQueryBuildWalk(const char *cmd, const char *params, const char *native, void *walk, const char *error);
+/// On the JS thread: {action: tap|scroll|route, testID?, tag?, index?, to?, x?, y?, animated?}.
+/// tap calls the element's (or nearest ancestor's) onPress directly; scroll sends the ScrollView its
+/// own command; route reads the navigation state. Returns malloc'd JSON (UiTreeQueryFree).
+char *UiTreeQueryReactAction(void *jsiRuntime, const char *params);
+
 // FPS meter and recorder. Call UiTreeQueryFpsFrame once per hardware vsync callback with the
 // vsync timestamp in seconds and the wall clock in epoch milliseconds.
 void UiTreeQueryFpsFrame(double vsyncSeconds, double nowEpochMs);

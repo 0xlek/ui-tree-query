@@ -559,6 +559,15 @@ final class NativeTreeTests: XCTestCase {
     XCTAssertEqual(r?["topRight"] ?? 99, 0, accuracy: 0.6)
   }
 
+  func testGestureHandlerHitSlopEncodingIsParsedByName() {
+    XCTAssertEqual(Rngh.hitSlopFields("{RNGHHitSlop=\"top\"d\"left\"d\"bottom\"d\"right\"d\"width\"d\"height\"d}"), ["top", "left", "bottom", "right", "width", "height"])
+    XCTAssertEqual(Rngh.hitSlopFields("{RNGHHitSlop=\"left\"d\"top\"d\"right\"d\"bottom\"d\"width\"d\"height\"d}"), ["left", "top", "right", "bottom", "width", "height"])
+    XCTAssertEqual(Rngh.hitSlopFields("{RNGHHitSlop=dddddd}"), ["top", "left", "bottom", "right", "width", "height"])
+    XCTAssertNil(Rngh.hitSlopFields("{RNGHHitSlop=ffffff}"))
+    XCTAssertNil(Rngh.hitSlopFields("{Other=dddddd}"))
+    XCTAssertNil(Rngh.hitSlopFields("{RNGHHitSlop=\"top\"d}"))
+  }
+
   func testFuzzRandomHierarchies() {
     let iterations = (ProcessInfo.processInfo.environment["FUZZ"] ?? "").isEmpty ? 150 : 3000
     let seed = UInt64(ProcessInfo.processInfo.environment["FUZZ_SEED"] ?? "") ?? UInt64(Date().timeIntervalSince1970)

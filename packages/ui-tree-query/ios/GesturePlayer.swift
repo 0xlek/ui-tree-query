@@ -21,6 +21,7 @@ final class GesturePlayer: NSObject {
   private var events = 0
   private var refreshHz = 60
   private var sampleHz = 120
+  private var settleSpec: [String: Any]?
   // Who took the gesture: the recognizers on the views under the first finger (Gesture Handler's,
   // scroll views', the navigation back swipe) and every state each one went through.
   private var watched: [(r: UIGestureRecognizer, kind: String, view: String)] = []
@@ -96,6 +97,7 @@ final class GesturePlayer: NSObject {
       return reply(["ok": false, "error": message])
     }
     let p = GesturePlayer(handle: h, reply: reply)
+    p.settleSpec = params["settle"] as? [String: Any]
     current = p
     let link = CADisplayLink(target: p, selector: #selector(tick(_:)))
     // Every frame the display can draw (ProMotion idles at lower rates unless asked); on iPhone above
@@ -160,8 +162,18 @@ final class GesturePlayer: NSObject {
     if let error {
       reply(["ok": false, "error": error])
     } else {
-      reply(["ok": true, "action": "gesture", "durationMs": Int(((CACurrentMediaTime() - start) * 1000).rounded()), "events": events, "frames": frames, "refreshHz": refreshHz, "sampleHz": sampleHz, "recognizers": takers(),
-              "window": window.map { String(describing: type(of: $0)) } ?? NSNull()])
+      var result: [String: Any] = ["ok": true, "action": "gesture", "durationMs": Int(((CACurrentMediaTime() - start) * 1000).rounded()), "events": events, "frames": frames, "refreshHz": refreshHz, "sampleHz": sampleHz, "recognizers": takers(),
+                                   "window": window.map { String(describing: type(of: $0)) } ?? NSNull()]
+      if let spec = settleSpec {
+        // The fingers are up: wait natively, frame by frame, until nothing on screen moves.
+        let reply = self.reply
+        Settle.run(spec) { r in
+          result["settle"] = r
+          reply(result)
+        }
+      } else {
+        reply(result)
+      }
     }
   }
 
@@ -237,3 +249,79 @@ final class GesturePlayer: NSObject {
     app.sendEvent(event)
   }
 }
+
+/// After a gesture: waits until the screen holds still, by a cheap per-frame fingerprint of every
+/// layer's presented geometry (position, bounds, transform, opacity), scroll offsets and view counts
+/// in the app's windows, so a fling, a pager snapping, a screen transition or a re-render are
+/// waited for. Quiet for `quietMs`, or `maxMs` at most. Also reads the scroll views asked for
+/// (`scroll`: tags) when the fingers lifted and when it settled.
+final class Settle {
+  private static var live: [Settle] = []
+  private var link: CADisplayLink?
+  private let quiet: CFTimeInterval
+  private let maxWait: CFTimeInterval
+  private let tags: [Int]
+  private var startT: CFTimeInterval = 0
+  private var quietSince: CFTimeInterval = 0
+  private var last: Int = 0
+  private var atRelease: [[String: Any]] = []
+  private let done: ([String: Any]) -> Void
+
+  private init(_ spec: [String: Any], _ done: @escaping ([String: Any]) -> Void) {
+    quiet = min(1, max(0.05, ((spec["quietMs"] as? NSNumber)?.doubleValue ?? 130) / 1000))
+    maxWait = min(10, max(0.1, ((spec["maxMs"] as? NSNumber)?.doubleValue ?? 3000) / 1000))
+    tags = (spec["scroll"] as? [Any])?.compactMap { ($0 as? NSNumber)?.intValue }.filter { $0 > 0 } ?? []
+    self.done = done
+  }
+
+  static func run(_ spec: [String: Any], done: @escaping ([String: Any]) -> Void) {
+    let s = Settle(spec, done)
+    live.append(s)
+    s.startT = CACurrentMediaTime()
+    s.quietSince = s.startT
+    s.atRelease = s.offsets()
+    s.last = s.fingerprint()
+    let link = CADisplayLink(target: s, selector: #selector(tick))
+    s.link = link
+    link.add(to: .main, forMode: .common)
+  }
+
+  private func offsets() -> [[String: Any]] { tags.isEmpty ? [] : NativeTree.scrollState(tags: tags) }
+
+  private func fingerprint() -> Int {
+    var h = Hasher()
+    func f(_ v: CGFloat) { h.combine(v.isFinite ? Int((v * 2).rounded()) : 0) }  // half-point steps
+    // Views, not layers: a text field's caret blinks by its own layer animation forever, so the
+    // insides of text inputs are left out (their own frame still counts).
+    func walk(_ v: UIView, _ depth: Int) {
+      guard depth < 120 else { return }
+      let p = v.layer.presentation() ?? v.layer
+      f(p.position.x); f(p.position.y); f(p.bounds.origin.x); f(p.bounds.origin.y); f(p.bounds.width); f(p.bounds.height)
+      f(CGFloat(p.opacity) * 100)
+      let t = p.transform
+      f(t.m11 * 100); f(t.m12 * 100); f(t.m21 * 100); f(t.m22 * 100); f(t.m41); f(t.m42)
+      h.combine(v.isHidden)
+      h.combine(v.subviews.count)
+      if v is UITextField || v is UITextView { return }
+      for s in v.subviews { walk(s, depth + 1) }
+    }
+    for (w, _) in NativeTree.visibleWindows().windows { walk(w, 0) }
+    return h.finalize()
+  }
+
+  @objc private func tick() {
+    let now = CACurrentMediaTime()
+    let fp = fingerprint()
+    if fp != last {
+      last = fp
+      quietSince = now
+    }
+    let still = now - quietSince >= quiet
+    guard still || now - startT >= maxWait else { return }
+    link?.invalidate()
+    link = nil
+    Settle.live.removeAll { $0 === self }
+    done(["still": still, "ms": Int(((now - startT) * 1000).rounded()), "scrollAtRelease": atRelease, "scrollAfter": offsets()])
+  }
+}
+

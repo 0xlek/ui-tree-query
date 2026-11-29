@@ -31,6 +31,44 @@ Java_expo_modules_uitreequery_UiTreeQueryCore_build(JNIEnv *env, jobject, jbyteA
   return arr;
 }
 
+extern "C" JNIEXPORT jlong JNICALL Java_expo_modules_uitreequery_UiTreeQueryCore_reactWalk(JNIEnv *env, jobject, jlong runtime, jstring cmd) {
+  const char *c = env->GetStringUTFChars(cmd, nullptr);
+  void *w = UiTreeQueryReactWalk(reinterpret_cast<void *>(runtime), c);
+  env->ReleaseStringUTFChars(cmd, c);
+  return reinterpret_cast<jlong>(w);
+}
+
+extern "C" JNIEXPORT jbyteArray JNICALL Java_expo_modules_uitreequery_UiTreeQueryCore_reactAction(JNIEnv *env, jobject, jlong runtime, jbyteArray params) {
+  std::string p = bytes(env, params);
+  char *out = UiTreeQueryReactAction(reinterpret_cast<void *>(runtime), p.c_str());
+  if (!out) return nullptr;
+  std::string result(out);
+  UiTreeQueryFree(out);
+  jbyteArray arr = env->NewByteArray(jsize(result.size()));
+  env->SetByteArrayRegion(arr, 0, jsize(result.size()), reinterpret_cast<const jbyte *>(result.data()));
+  return arr;
+}
+
+extern "C" JNIEXPORT jdouble JNICALL Java_expo_modules_uitreequery_UiTreeQueryCore_reactWalkMs(JNIEnv *, jobject, jlong walk) {
+  return UiTreeQueryReactWalkMs(reinterpret_cast<void *>(walk));
+}
+
+extern "C" JNIEXPORT void JNICALL Java_expo_modules_uitreequery_UiTreeQueryCore_reactWalkFree(JNIEnv *, jobject, jlong walk) {
+  UiTreeQueryReactWalkFree(reinterpret_cast<void *>(walk));
+}
+
+extern "C" JNIEXPORT jbyteArray JNICALL
+Java_expo_modules_uitreequery_UiTreeQueryCore_buildWalk(JNIEnv *env, jobject, jbyteArray cmd, jbyteArray params, jbyteArray native, jlong walk, jbyteArray error) {
+  std::string c = bytes(env, cmd), p = bytes(env, params), n = bytes(env, native), e = bytes(env, error);
+  char *out = UiTreeQueryBuildWalk(c.c_str(), p.c_str(), n.c_str(), reinterpret_cast<void *>(walk), e.c_str());
+  if (!out) return nullptr;
+  std::string result(out);
+  UiTreeQueryFree(out);
+  jbyteArray arr = env->NewByteArray(jsize(result.size()));
+  env->SetByteArrayRegion(arr, 0, jsize(result.size()), reinterpret_cast<const jbyte *>(result.data()));
+  return arr;
+}
+
 extern "C" JNIEXPORT void JNICALL Java_expo_modules_uitreequery_UiTreeQueryCore_fpsFrame(JNIEnv *, jobject, jdouble vsync, jdouble now) {
   UiTreeQueryFpsFrame(vsync, now);
 }

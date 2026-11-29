@@ -39,13 +39,19 @@ function native() {
 const T = native();
 
 /**
- * Records an Animated.Value / Animated.ValueXY driven from JS. Animations on the native driver do
- * not report values to JS; watch the view instead (`trace.watch`).
+ * Records an Animated.Value / Animated.ValueXY as JS sees it. Each value is stamped when the JS thread
+ * handles the listener, so it lags while JS is busy, and a native-driver animation only reaches JS
+ * through this listener after the fact: for what is drawn, watch the view (`trace.watch`), which the
+ * native sampler reads on every frame.
  */
 function animated(tag, name, value) {
   if (!T || !value || typeof value.addListener !== 'function') return () => {};
-  // Listeners get {value} (Animated.Value) or {x, y} (Animated.ValueXY).
-  const id = value.addListener((v) => T.log(tag, name, v));
+  // Listeners get {value} (Animated.Value) or {x, y} (Animated.ValueXY). A plain number takes the
+  // recorder's fast path (no property enumeration); nothing is done while no recording runs.
+  const id = value.addListener((v) => {
+    if (!T.active()) return;
+    T.log(tag, name, v && typeof v.value === 'number' ? v.value : v);
+  });
   return () => value.removeListener(id);
 }
 

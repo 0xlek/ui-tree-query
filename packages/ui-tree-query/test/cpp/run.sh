@@ -13,6 +13,19 @@ mkdir -p "$OUT"
 
 echo "== unit tests"
 $CXX -std=c++20 -g -O1 -Wall -Wextra -Werror $SAN -I"$PKG/cpp" $SRC "$HERE/test_main.cpp" -o "$OUT/unit"
+
+# The fiber walk and actions against a real Hermes on the host (macOS, from the example app's pods;
+# HERMES_DESTROOT to point elsewhere). Skipped where no host Hermes is available (Linux CI).
+HERMES="${HERMES_DESTROOT:-$PKG/../../example/ios/Pods/hermes-engine/destroot}"
+if [ -d "$HERMES/Library/Frameworks/macosx/hermesvm.framework" ]; then
+  echo "== jsi tests"
+  $CXX -std=c++20 -g -O1 -Wall -Wextra -Werror $SAN -I"$PKG/cpp" -I"$HERMES/include" -I"$HERMES/include/hermes/Public" \
+    "$PKG/cpp/FiberWalk.cpp" "$PKG/cpp/Json.cpp" "$HERE/jsi_test.cpp" -F"$HERMES/Library/Frameworks/macosx" -framework hermesvm \
+    -Wl,-rpath,"$HERMES/Library/Frameworks/macosx" -o "$OUT/jsi"
+  "$OUT/jsi"
+else
+  echo "== jsi tests skipped (no host Hermes at $HERMES)"
+fi
 "$OUT/unit"
 
 if [ "${1:-}" = "fuzz" ]; then

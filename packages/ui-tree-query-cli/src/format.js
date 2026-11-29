@@ -292,7 +292,10 @@ function action(res, position) {
       : '';
     return `${header(res)} · ${verb} ${c.cyan(clean(r.testID))}${state ? ` · ${inputText(state)}` : ''}${kb}${cover}${timing}${noKeyboard}`;
   }
-  if (r.action !== 'scroll') return `${header(res)} · tapped ${c.cyan(clean(r.testID))}${r.handler ? c.dim(` (onPress of ${clean(r.handler)})`) : ''}`;
+  if (r.action !== 'scroll') {
+    if (r.via === 'touch') return `${header(res)} · tapped ${c.cyan(clean(r.testID))}${c.dim(` (a finger at ${r1(num(obj(r.at).x) ?? 0)},${r1(num(obj(r.at).y) ?? 0)}${r.receiver ? `, taken by ${clean(r.receiver)}` : ''})`)}`;
+    return `${header(res)} · tapped ${c.cyan(clean(r.testID))}${r.handler ? c.dim(` (onPress of ${clean(r.handler)}, called directly)`) : ''}`;
+  }
   const p = obj(position);
   const at = (o) => `${r1(num(obj(o).x) ?? 0)},${r1(num(obj(o).y) ?? 0)}`;
   let where = '';

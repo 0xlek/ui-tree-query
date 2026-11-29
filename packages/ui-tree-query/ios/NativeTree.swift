@@ -93,7 +93,22 @@ enum NativeTree {
           if !(a.layer.animationKeys() ?? []).isEmpty { animating = true }
           up = a.superview
         }
-        out.append(["cls": cls, "tag": v.tag, "frame": rect(r), "alpha": finite(CGFloat(p?.opacity ?? v.layer.opacity)), "animating": animating])
+        var entry: [String: Any] = ["cls": cls, "tag": v.tag, "frame": rect(r), "alpha": finite(CGFloat(p?.opacity ?? v.layer.opacity)), "animating": animating]
+        // Presented modally (a modal / formSheet route, a page sheet): closed by its own gesture, the
+        // pull-down, when the style allows it, never by the navigation back swipe.
+        var responder: UIResponder? = v.next
+        while let r = responder, !(r is UIViewController) { responder = r.next }
+        if let vc = responder as? UIViewController, vc.presentingViewController != nil {
+          var top: UIViewController = vc
+          while let parent = top.parent { top = parent }
+          let style = top.modalPresentationStyle
+          let names: [UIModalPresentationStyle: String] = [.automatic: "automatic", .pageSheet: "pageSheet", .formSheet: "formSheet", .fullScreen: "fullScreen",
+                                                            .overFullScreen: "overFullScreen", .overCurrentContext: "overCurrentContext", .currentContext: "currentContext", .popover: "popover"]
+          entry["presented"] = true
+          entry["presentation"] = names[style] ?? "other"
+          entry["dismissible"] = [.automatic, .pageSheet, .formSheet].contains(style) && !top.isModalInPresentation
+        }
+        out.append(entry)
       }
       for s in v.subviews { walk(s, window, depth + 1) }
     }

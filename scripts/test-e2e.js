@@ -595,6 +595,49 @@ async function main() {
           return { code: e.status, out: `${e.stdout || ''}${e.stderr || ''}` };
         }
       };
+      // tap, run as a user would: a real touch when a finger reaches the element, the committed
+      // onPress when called directly, refusals for a disabled element and a keyboard-dismissing tap.
+      // Bring the buttons into view, and put the list back where the checks below expect it.
+      const mainOf = async () => (await run(platform, 'measure', { visibleOnly: false, match: { testID: 'main' } })).result.joined.find((e) => e.native && e.native.scroll);
+      const main0 = await mainOf();
+      const y0 = (main0.native.contentOffset || { y: 0 }).y;
+      const btn = (await run(platform, 'measure', { visibleOnly: false, match: { testID: 'press-direct' } })).result.joined[0];
+      await run(platform, 'scroll', { testID: 'main', y: Math.max(0, y0 + btn.native.screenFrame.y - main0.native.screenFrame.y - 120) });
+      await new Promise((r) => setTimeout(r, 400));
+      const directText = async () => ((await run(platform, 'measure', { visibleOnly: false, match: { testID: 'press-direct-count' } })).result.joined[0] || {}).text;
+      const direct0 = await directText();
+      const d1 = cli('tap', 'press-direct', '--direct');
+      await new Promise((r) => setTimeout(r, 300));
+      const d2 = cli('tap', 'press-direct', '--direct');
+      await new Promise((r) => setTimeout(r, 300));
+      const direct2 = await directText();
+      const touched = cli('tap', 'press-direct', '--json');
+      await new Promise((r) => setTimeout(r, 300));
+      const direct3 = await directText();
+      const off = cli('tap', 'press-off');
+      await run(platform, 'focus', { testID: 'field-name' });
+      await new Promise((r) => setTimeout(r, 800));
+      const underKeyboard = cli('tap', 'press-direct');
+      await run(platform, 'blur', {});
+      await new Promise((r) => setTimeout(r, 800));
+      await run(platform, 'scroll', { testID: 'main', y: y0 });
+      await new Promise((r) => setTimeout(r, 400));
+      check(`${platform}: tap --direct calls the committed onPress (twice adds two), tap touches like a finger`, () => {
+        const n = (t) => Number(String(t || '').replace(/\D+/g, ''));
+        assert.equal(d1.code, 0, d1.out);
+        assert.equal(d2.code, 0, d2.out);
+        assert.equal(n(direct2), n(direct0) + 2, `${direct0} → ${direct2}`);
+        const j = JSON.parse(touched.out);
+        assert.equal(j.result.via, 'touch', touched.out);
+        assert.ok(j.platform && j.device, touched.out);
+        assert.equal(n(direct3), n(direct2) + 1, `${direct2} → ${direct3}`);
+      });
+      check(`${platform}: tap refuses a disabled element and a tap that would only close the keyboard`, () => {
+        assert.equal(off.code, 1, off.out);
+        assert.match(off.out, /is disabled/);
+        assert.equal(underKeyboard.code, 1, underKeyboard.out);
+        assert.match(underKeyboard.out, /would only close the keyboard/);
+      });
       const atPress = cli('press', '--at', `${btnAt.x},${btnAt.y}`, '--cancel');
       // The lift is timed natively: the hold is what was asked, whatever the reads while held cost.
       const timedPress = cli('press', '--at', `${btnAt.x},${btnAt.y}`, '--cancel', '--hold', '200', '--json');

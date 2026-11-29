@@ -10,15 +10,6 @@ final class UiTreeQueryClient: NSObject {
   private let session = URLSession(configuration: .default)
   private let jsTimeout: TimeInterval = 3
 
-  private lazy var walkerSource: String? = Self.script("ui-tree-query-walker")
-  private lazy var actionsSource: String? = Self.script("ui-tree-query-actions")
-
-  private static func script(_ name: String) -> String? {
-    let bundle = Bundle(for: UiTreeQueryClient.self)
-    let res = bundle.url(forResource: "UiTreeQuery", withExtension: "bundle").flatMap(Bundle.init(url:)) ?? bundle
-    return res.url(forResource: name, withExtension: "js").flatMap { try? String(contentsOf: $0, encoding: .utf8) }
-  }
-
   private let sessionId = UUID().uuidString
 
   private var url: URL {
@@ -140,9 +131,9 @@ final class UiTreeQueryClient: NSObject {
       let shotOptions = params["screenshot"]
       params.removeValue(forKey: "screenshot")
       let paramsJson = Self.json(params) ?? "{}"
-      let jsStart = CACurrentMediaTime()
-      runWalker { [weak self] react, error in
-        let jsMs = (CACurrentMediaTime() - jsStart) * 1000
+      reactWalk(cmd) { [weak self] walk, error in
+        // The walk's own time on the JS thread (not the wait for the thread, which is the app's).
+        let jsMs = walk.map { UiTreeQueryReactWalkMs($0) } ?? 0
         let uiStart = CACurrentMediaTime()
         // The screenshot goes first: after the snapshot has read every view, drawHierarchy without a
         // screen update draws black.
@@ -156,7 +147,7 @@ final class UiTreeQueryClient: NSObject {
         // While a trace records, stamp this read into it: drops it causes are the tool's, not the app's.
         if tracing { UiTreeQueryTraceToolRead(cmd, (CACurrentMediaTime() - uiStart) * 1000, jsMs) }
         DispatchQueue.global(qos: .userInitiated).async {
-          guard let out = UiTreeQueryBuild(cmd, paramsJson, nativeJson, react ?? "null", error ?? "") else { return }
+          guard let out = UiTreeQueryBuildWalk(cmd, paramsJson, nativeJson, walk, error ?? "") else { return }
           let body = String(cString: out)
           UiTreeQueryFree(out)
           let result = shot.map { Self.withField(body, "screenshot", $0) } ?? body
@@ -205,7 +196,7 @@ final class UiTreeQueryClient: NSObject {
     case "tap", "scroll", "route":
       params["action"] = cmd
       params.removeValue(forKey: "cmd")
-      runScript(actionsSource, "ui-tree-query-actions.js", arg: Self.json(params) ?? "{}") { [weak self] result, error in
+      reactAction(Self.json(params) ?? "{}") { [weak self] result, error in
         let body = result ?? "{\"ok\":false,\"error\":\(Self.json(error ?? "no result") ?? "null")}"
         self?.send(t, raw: "{\"type\":\"response\",\"id\":\(id),\"ok\":true,\"platform\":\"ios\",\"result\":\(body)}")
       }
@@ -214,15 +205,34 @@ final class UiTreeQueryClient: NSObject {
     }
   }
 
-  private func runWalker(done: @escaping (String?, String?) -> Void) {
-    runScript(walkerSource, "ui-tree-query-walker.js", arg: "", done: done)
+  /// The React side of a read: a native fiber walk on the JS thread (C++ through JSI, no script),
+  /// with the committed Fabric roots. `done` runs on main with the walk handle, which it must pass
+  /// to UiTreeQueryBuildWalk (a walk that arrives after the timeout is freed here).
+  private func reactWalk(_ cmd: String, done: @escaping (UnsafeMutableRawPointer?, String?) -> Void) {
+    guard let runtime = try? appContext?.runtime else { return done(nil, "JS runtime not available") }
+    var finished = false
+    let finish: (UnsafeMutableRawPointer?, String?) -> Void = { walk, e in
+      DispatchQueue.main.async {
+        if finished {
+          if let walk { UiTreeQueryReactWalkFree(walk) }
+          return
+        }
+        finished = true
+        done(walk, e)
+      }
+    }
+    DispatchQueue.main.asyncAfter(deadline: .now() + jsTimeout) {
+      finish(nil, "JS thread did not respond in \(Int(self.jsTimeout))s")
+    }
+    runtime.schedule {
+      let walk: UnsafeMutableRawPointer? = runtime.withUnsafePointee { UiTreeQueryReactWalk($0, cmd) }
+      finish(walk, walk == nil ? "walker-failed" : nil)
+    }
   }
 
-  /// Evaluates a bundled function expression as `(src)(arg)` on the JS thread; `done` runs on main.
-  private func runScript(_ source: String?, _ file: String, arg: String, done: @escaping (String?, String?) -> Void) {
-    guard let src = source else { return done(nil, "\(file) missing from bundle") }
+  /// tap (its direct onPress call), scroll and route, natively on the JS thread (C++ through JSI).
+  private func reactAction(_ params: String, done: @escaping (String?, String?) -> Void) {
     guard let runtime = try? appContext?.runtime else { return done(nil, "JS runtime not available") }
-
     var finished = false
     let finish: (String?, String?) -> Void = { text, e in
       DispatchQueue.main.async {
@@ -234,15 +244,11 @@ final class UiTreeQueryClient: NSObject {
     DispatchQueue.main.asyncAfter(deadline: .now() + jsTimeout) {
       finish(nil, "JS thread did not respond in \(Int(self.jsTimeout))s")
     }
-
-    let script = "(\(src))(\(arg))"
     runtime.schedule {
-      do {
-        let v = try runtime.eval(label: "ui-tree-query", script)
-        if v.isString() { finish(v.getString(), nil) } else { finish(nil, "\(file) returned non-string") }
-      } catch {
-        finish(nil, "\(error)")
-      }
+      let out: UnsafeMutablePointer<CChar>? = runtime.withUnsafePointee { UiTreeQueryReactAction($0, params) }
+      let text = out.map { String(cString: $0) }
+      if let out { UiTreeQueryFree(out) }
+      finish(text, text == nil ? "action failed" : nil)
     }
   }
 

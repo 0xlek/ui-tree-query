@@ -35,6 +35,7 @@ object GesturePlayer {
       return reply(error(e.message ?: "invalid gesture"))
     }
     running = true
+    val settleSpec = try { JSONObject(spec).optJSONObject("settle") } catch (_: Throwable) { null }
     val d = activity.resources.displayMetrics.density.takeIf { it > 0f } ?: 1f
     val state = State(activity, d)
     val choreographer = Choreographer.getInstance()
@@ -68,8 +69,7 @@ object GesturePlayer {
         }
         if (fromFrame) state.sampleStates()
         if (step.optBoolean("done")) {
-          finish(
-            JSONObject()
+          val result = JSONObject()
               .put("ok", true)
               .put("action", "gesture")
               .put("durationMs", now - state.start)
@@ -80,8 +80,15 @@ object GesturePlayer {
               .put("refreshHz", Math.round(refresh))
               .put("sampleHz", sampleHz)
               .put("window", state.root?.javaClass?.simpleName ?: JSONObject.NULL)
-              .toString()
-          )
+          val settle = settleSpec
+          if (settle == null) {
+            finish(result.toString())
+          } else {
+            // The fingers are up: wait natively, frame by frame, until nothing on screen moves.
+            handler.removeCallbacks(timed)
+            choreographer.removeFrameCallback(frameCallback)
+            Settle(activity, d, settle).run { r -> finish(result.put("settle", r).toString()) }
+          }
           return
         }
         val next = step.optDouble("next", -1.0)
@@ -255,3 +262,71 @@ object GesturePlayer {
 
   private fun error(msg: String) = JSONObject().put("ok", false).put("error", msg).toString()
 }
+
+/**
+ * After a gesture: waits until the screen holds still, by a cheap per-frame fingerprint of every
+ * view's geometry (position, size, translation, scale, rotation, alpha, scroll offset, child count)
+ * in the app's windows, so a fling, a pager snapping, a screen transition or a re-render are waited
+ * for. Quiet for `quietMs`, or `maxMs` at most. Also reads the scroll views asked for (`scroll`:
+ * tags) when the fingers lifted and when it settled.
+ */
+class Settle(private val activity: Activity, private val density: Float, spec: JSONObject) {
+  private val quietMs = spec.optLong("quietMs", 130).coerceIn(50, 1000)
+  private val maxMs = spec.optLong("maxMs", 3000).coerceIn(100, 10000)
+  private val tags = spec.optJSONArray("scroll")?.let { a -> (0 until a.length()).map { a.optInt(it) }.filter { it > 0 } } ?: emptyList()
+
+  private fun roots(): List<View> = NativeTree.rootViews(activity).filter { it.isShown }
+
+  private fun fingerprint(): Long {
+    var h = 1125899906842597L
+    fun mix(v: Long) { h = 31 * h + v }
+    fun f(x: Float) = mix(Math.round(x * 2).toLong())  // half-pixel steps
+    fun walk(v: View, depth: Int) {
+      if (depth > 120) return
+      mix(v.visibility.toLong())
+      f(v.left.toFloat()); f(v.top.toFloat()); f(v.width.toFloat()); f(v.height.toFloat())
+      f(v.translationX); f(v.translationY); f(v.scaleX * 100); f(v.scaleY * 100); f(v.rotation); f(v.alpha * 100)
+      f(v.scrollX.toFloat()); f(v.scrollY.toFloat())
+      if (v is android.view.ViewGroup) {
+        mix(v.childCount.toLong())
+        for (i in 0 until v.childCount) walk(v.getChildAt(i), depth + 1)
+      }
+    }
+    for (r in roots()) walk(r, 0)
+    return h
+  }
+
+  private fun offsets(): JSONArray {
+    val out = JSONArray()
+    if (tags.isEmpty()) return out
+    for (r in roots()) {
+      for (tag in tags) {
+        val v = r.findViewById<View>(tag) ?: continue
+        out.put(JSONObject().put("tag", tag).put("offset", JSONObject().put("x", Math.round(v.scrollX / density * 10) / 10.0).put("y", Math.round(v.scrollY / density * 10) / 10.0)))
+      }
+    }
+    return out
+  }
+
+  fun run(done: (JSONObject) -> Unit) {
+    val choreographer = Choreographer.getInstance()
+    val start = SystemClock.uptimeMillis()
+    val atRelease = offsets()
+    var last = fingerprint()
+    var quietSince = start
+    lateinit var cb: Choreographer.FrameCallback
+    cb = Choreographer.FrameCallback {
+      val now = SystemClock.uptimeMillis()
+      val fp = try { fingerprint() } catch (_: Throwable) { last }
+      if (fp != last) { last = fp; quietSince = now }
+      val still = now - quietSince >= quietMs
+      if (still || now - start >= maxMs) {
+        done(JSONObject().put("still", still).put("ms", now - start).put("scrollAtRelease", atRelease).put("scrollAfter", offsets()))
+      } else {
+        choreographer.postFrameCallback(cb)
+      }
+    }
+    choreographer.postFrameCallback(cb)
+  }
+}
+

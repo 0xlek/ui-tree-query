@@ -50,7 +50,7 @@ android {
   }
   packagingOptions {
     // react-android ships these too; keep one copy.
-    pickFirsts += ["**/libc++_shared.so", "**/libjsi.so"]
+    pickFirsts += ["**/libc++_shared.so", "**/libjsi.so", "**/libfbjni.so", "**/libreactnative.so"]
   }
   sourceSets {
     main {
@@ -58,7 +58,6 @@ android {
     }
     debug {
       java.srcDirs = ["src/main/java"]
-      assets.srcDirs += "${projectDir}/../js"
     }
     release {
       java.srcDirs = ["src/noop/java"]

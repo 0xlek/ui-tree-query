@@ -2,6 +2,7 @@
 #include "Glob.hpp"
 #include "Json.hpp"
 #include "Layers.hpp"
+#include "Query.hpp"
 namespace layers = uitq::layers;
 #include "Styles.hpp"
 
@@ -172,6 +173,8 @@ double overlap(const Rect &a, const Rect &b) {
 std::string statusOf(const Json *n, bool hasTag, const std::optional<Rect> &keyboard = std::nullopt, const Json *rn = nullptr) {
   if (!n) return !hasTag ? "not-mounted" : rn && truthy(rn->get("detached")) ? "detached" : "flattened";
   if (isHidden(*n)) return "hidden";
+  // Inside a transparent ancestor (a screen fading in): not drawn, though in view.
+  if (num(n->get("effectiveAlpha"), 1) < 0.01) return "hidden";
   auto vis = Rect::from(n->get("visibleRect"));
   if (!vis) {
     // Out of view where the keyboard is (a scroll view that shrank for it): the keyboard is what hides it.
@@ -1010,6 +1013,20 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
         if (has(*it, "onStartShouldSetResponderCapture") && !(ty && ty->find("ScrollView") != std::string::npos)) mayCapture.push(who(*it));
       }
       if (!mayCapture.a.empty()) t.set("mayCapture", std::move(mayCapture));
+      // With the keyboard up, a ScrollView whose keyboardShouldPersistTaps is "never" (the default)
+      // takes the first tap inside it to dismiss the keyboard: the element under it gets nothing.
+      if (keyboard) {
+        for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+          auto ty = str(reactNodes[*it].get("type"));
+          if (!ty || ty->find("ScrollView") == std::string::npos) continue;
+          const Json *kp = at(reactNodes[*it], "props", "keyboardShouldPersistTaps");
+          bool persists = kp && ((kp->isStr() && (kp->s == "always" || kp->s == "handled")) || (kp->t == Json::T::Bool && kp->b));
+          if (!persists) {
+            t.set("keyboardDismiss", who(*it));
+            break;
+          }
+        }
+      }
       // A ScrollView answers onStartShouldSetResponder only while it is scrolling (or to dismiss the
       // keyboard): it is the responder for a press only when nothing else on the way is.
       auto isScroll = [&](size_t h) {
@@ -2161,6 +2178,10 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
 }
 
 } // namespace
+
+uitq::Json uitq::buildQuery(const std::string &cmd, const Json &params, Json native, const Json &raw, const std::string &error) {
+  return build(cmd, params, std::move(native), raw, error);
+}
 
 extern "C" char *UiTreeQueryBuild(const char *cmd, const char *params, const char *native, const char *react, const char *error) {
   std::string result = build(cmd ? cmd : "",

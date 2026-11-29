@@ -850,6 +850,17 @@ TEST(touchmap_lists_continuous_gestures_with_their_offsets) {
   CHECK_EQ(str(d.get("inScrollView")), "budgets-scroll");
 }
 
+TEST(an_element_inside_a_transparent_parent_is_hidden_not_offscreen) {
+  // A screen fading in from opacity 0: its children have no visible rect yet, but they are in view.
+  std::string native = screenAt(3, nv(1, 0, 0, 400, 800, "", nv(10, 0, 0, 400, 800, "", nv(11, 300, 140, 40, 40, R"(,"effectiveAlpha":0,"visibleRect":null)"))));
+  std::string r = react({fiber(-1, 3, nullptr, 0, "null"),
+                         fiber(0, 5, "RCTView", 10, R"({"testID":"content"})", arr4(0, 0, 400, 800)),
+                         fiber(1, 5, "RCTView", 11, R"({"testID":"month-next"})", arr4(300, 140, 40, 40))});
+  Json m = query("measure", R"({"visibleOnly":false})", native, r);
+  auto n = find(*m.get("joined"), "month-next");
+  CHECK(n && str(n->get("status")) == "hidden");
+}
+
 TEST(a_pan_hit_slop_that_leaves_out_the_edge_takes_no_drag_there) {
   // The budgets month pan has hitSlop {left: -24}: an edge swipe from x=2 never reaches it.
   std::string gest = R"(,"gestures":[{"kind":"pan","tag":3,"enabled":true,"continuous":true,"hitSlop":{"left":-24},"offsets":{"activeOffsetXStart":-12,"activeOffsetXEnd":12}}])";

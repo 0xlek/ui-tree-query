@@ -81,6 +81,9 @@ final class TraceSampler {
     // id before the view is in its window), or as a fallback while some pattern has no view yet.
     // One frame after a change: a pushed screen's views are in the window by then, and waiting longer
     // loses the start of their transition.
+    // A watched view that just left the window is handed to its sliding screen first: resolve()
+    // below drops views it no longer finds, and keeps only entries already following their screen.
+    if v == version { handOver() }
     if v != version || (dirty && framesSinceResolve >= 1) || (entries.count < patternCount && framesSinceResolve >= 10) {
       // A new watch set (a recording started): views of earlier recordings did not unmount.
       if v != version { entries = [] }
@@ -91,15 +94,7 @@ final class TraceSampler {
     guard !entries.isEmpty else { return }
     for i in entries.indices {
       guard let view = entries[i].view, view.window != nil else {
-        if !entries[i].gone {
-          entries[i].gone = true
-          UiTreeQueryTraceUnmounted(entries[i].index)
-          dirty = true
-          if let st = entries[i].stand, st.window != nil, entries[i].props & P.frame.rawValue != 0 {
-            entries[i].following = true
-            UiTreeQueryTraceNativeEvent(entries[i].index, "drawn-by-screen", "{\"container\":\"\(NSStringFromClass(type(of: st)))\"}")
-          }
-        }
+        leave(i)
         if entries[i].following {
           if let st = entries[i].stand, st.window != nil { sampleStand(entries[i], st) } else { entries[i].following = false }
         }
@@ -112,6 +107,25 @@ final class TraceSampler {
       }
       entries[i].skip = 0
       sample(&entries[i], view)
+    }
+  }
+
+  /// Reports a watched view that left the window once, and starts following its screen view when
+  /// that is still drawn (a pop slides the screen with a snapshot inside it).
+  private func leave(_ i: Int) {
+    guard !entries[i].gone else { return }
+    entries[i].gone = true
+    UiTreeQueryTraceUnmounted(entries[i].index)
+    dirty = true
+    if let st = entries[i].stand, st.window != nil, entries[i].props & P.frame.rawValue != 0 {
+      entries[i].following = true
+      UiTreeQueryTraceNativeEvent(entries[i].index, "drawn-by-screen", "{\"container\":\"\(NSStringFromClass(type(of: st)))\"}")
+    }
+  }
+
+  private func handOver() {
+    for i in entries.indices where !entries[i].gone {
+      if entries[i].view?.window == nil { leave(i) }
     }
   }
 

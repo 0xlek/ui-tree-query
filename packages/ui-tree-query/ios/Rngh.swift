@@ -24,18 +24,41 @@ enum Rngh {
 
   /// Where a handler takes touches, relative to its view (pt): left, top, right, bottom widen it
   /// (negative shrinks it), width / height fix its size. RNGestureHandler keeps it in a C struct
-  /// ivar (six CGFloats, NaN when unset), read only when its type encoding is that struct.
+  /// ivar `_hitSlop` of CGFloats (NaN when unset), read only when its type encoding is that struct.
   static func hitSlop(_ h: NSObject) -> [String: Any]? {
-    guard let ivar = class_getInstanceVariable(type(of: h), "_hitSlop"),
-          let enc = ivar_getTypeEncoding(ivar), String(cString: enc).hasPrefix("{RNGHHitSlop=dddddd}") else { return nil }
-    let base = Unmanaged.passUnretained(h).toOpaque().advanced(by: ivar_getOffset(ivar))
-    let v = base.assumingMemoryBound(to: Double.self)
-    // Struct order: top, left, bottom, right, width, height.
+    guard let ivar = class_getInstanceVariable(type(of: h), "_hitSlop"), let enc = ivar_getTypeEncoding(ivar),
+          let names = hitSlopFields(String(cString: enc)) else { return nil }
+    let v = Unmanaged.passUnretained(h).toOpaque().advanced(by: ivar_getOffset(ivar)).assumingMemoryBound(to: Double.self)
     var out: [String: Any] = [:]
-    for (i, k) in ["top", "left", "bottom", "right", "width", "height"].enumerated() where v[i].isFinite {
-      out[k] = v[i]
-    }
+    for (i, k) in names.enumerated() where v[i].isFinite { out[k] = v[i] }
     return out.isEmpty ? nil : out
+  }
+
+  /// The struct's field names in memory order, from an ivar encoding such as
+  /// {RNGHHitSlop="top"d"left"d"bottom"d"right"d"width"d"height"d} (the runtime keeps the names, unlike
+  /// @encode). nil unless it is RNGHHitSlop with exactly the six expected doubles.
+  static func hitSlopFields(_ enc: String) -> [String]? {
+    guard enc.hasPrefix("{RNGHHitSlop="), enc.hasSuffix("}") else { return nil }
+    let body = enc.dropFirst("{RNGHHitSlop=".count).dropLast()
+    var names: [String] = []
+    var rest = Substring(body)
+    while !rest.isEmpty {
+      var name = "\(names.count)"
+      if rest.first == "\"" {
+        rest = rest.dropFirst()
+        guard let q = rest.firstIndex(of: "\"") else { return nil }
+        name = String(rest[..<q])
+        rest = rest[rest.index(after: q)...]
+      }
+      guard rest.first == "d" else { return nil }
+      rest = rest.dropFirst()
+      names.append(name)
+    }
+    let expected: Set<String> = ["top", "left", "bottom", "right", "width", "height"]
+    if names.count != 6 { return nil }
+    // Unnamed (plain @encode): RNGestureHandler.mm's order.
+    if names.allSatisfy({ Int($0) != nil }) { return ["top", "left", "bottom", "right", "width", "height"] }
+    return Set(names) == expected ? names : nil
   }
 
   static func entry(_ h: NSObject, _ r: UIGestureRecognizer?) -> [String: Any] {
