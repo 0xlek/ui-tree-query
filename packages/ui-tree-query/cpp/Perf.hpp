@@ -33,9 +33,11 @@ double nowMs();  // steady clock, shared by every source
 /// React Native's own components (View, Text, ScrollView, ...) and contexts / providers: not what an
 /// app can change, so renders are attributed to the app component around them.
 bool isBuiltinComponent(const std::string &name);
-/// Components of navigation libraries (react-navigation, expo-router, react-native-screens): their
+/// Components of libraries (react-navigation, expo-router, react-native-screens, gesture handler, svg): their
 /// renders are real, but an app cannot change them, so they are never a finding's subject.
 bool isLibraryComponent(const std::string &name);
+/// A component name without a route file suffix (expo-router's "BudgetsScreen(./budgets.tsx)").
+std::string componentName(const std::string &name);
 
 enum Cause : uint8_t { CMount = 1, CProps = 2, CState = 4, CContext = 8, CParent = 16 };
 

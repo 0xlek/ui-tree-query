@@ -96,6 +96,7 @@ test('stop ends a session whose app is closed: by device or by session id, incom
       session = m.params.session;
       return ok({ ok: true, action: 'start', session, renders: true, commits: true });
     }
+    if (m.cmd === 'perf' && m.params.action === 'stop') return ok({ ok: true, action: 'stop', wasRecording: false });  // as the app answers when not recording
     return ok({});
   };
   let app = await fakeApp(port, hello(), handler);
@@ -119,9 +120,28 @@ test('stop ends a session whose app is closed: by device or by session id, incom
   app = await fakeApp(port, hello(), handler);
   t.after(() => app.close());
   await connectedCount(server, 1);
+  const pending = await server.request(undefined, 'perf', { action: 'dump', session });
+  assert.equal(pending.result.pendingOnDevice, true);  // the same answer as the stop gave
+  assert.equal(pending.result.running, false);
+  // What the old process left is stored; the relaunched process (it resumed on launch) is not.
+  app.send(JSON.stringify({ type: 'perfChunk', chunk: chunk(session, 0, 1) }));
   app.send(JSON.stringify({ type: 'perfChunk', chunk: chunk(session, 1, 0, { begins: 'restart' }) }));
   await new Promise((r) => setTimeout(r, 50));
   assert.equal(acks.at(-1).stop, true);
+  assert.equal(server.sessions.has(session, 0, 1), true);
+  assert.equal(server.sessions.has(session, 1, 0), false);
+  const after = await server.request(undefined, 'perf', { action: 'dump', session });
+  assert.equal(after.result.pendingOnDevice, false);
+  assert.equal(after.result.endedWithoutApp, true);
+  assert.equal(after.result.incomplete, false);
+  // The app is there but no longer records the server's session: stopped at once, nothing pending.
+  const lost = server.sessions.create({ tag: 'y', device });
+  const t0 = Date.now();
+  const ended = await server.request(device, 'perf', { action: 'stop' });
+  assert.ok(Date.now() - t0 < 3000);
+  assert.equal(ended.result.session, lost.id);
+  assert.equal(ended.result.pendingOnDevice, false);
+  assert.equal(server.sessions.read(lost.id).state, 'stopped');
   // By session id, with no app at all: a second recording, stopped by its id.
   const other = server.sessions.create({ tag: 'x', device: 'android-gone' });
   const byId = await server.request(undefined, 'perf', { action: 'stop', session: other.id });

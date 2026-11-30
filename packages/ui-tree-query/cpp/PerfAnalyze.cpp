@@ -46,8 +46,24 @@ bool isLibraryComponent(const std::string &o) {
       // react-native-screens
       "ScreenStackHeaderConfig", "ScreenStackHeaderSubview", "ScreenStackHeaderBackButtonImage", "ScreenStackHeaderRightView",
       "ScreenStackHeaderLeftView", "ScreenStackHeaderCenterView", "ScreenStackHeaderSearchBarView", "SearchBar",
-      "FullWindowOverlay", "ScreensRefsProvider", "Freeze", "DelayedFreeze", "Suspender"};
-  return kLibrary.count(o) > 0;
+      "FullWindowOverlay", "ScreensRefsProvider", "Freeze", "DelayedFreeze", "Suspender",
+      // react-native-svg's elements: the app's component around them is what can change
+      "Svg", "G", "Path", "Circle", "Rect", "Line", "Polyline", "Polygon", "Ellipse", "TSpan", "TextPath", "Defs", "LinearGradient",
+      "RadialGradient", "Stop", "ClipPath", "Mask", "Use", "Symbol", "Pattern", "Marker", "ForeignObject", "SvgImage", "SvgText"};
+  if (kLibrary.count(o)) return true;
+  // Navigator internals by naming: react-navigation's NavigationX / XNavigator / XNavigatorContent,
+  // react-native-screens' ScreenStackX, Gesture Handler's RNGestureHandlerX.
+  auto ends = [&](const char *suffix) {
+    size_t n = std::char_traits<char>::length(suffix);
+    return o.size() > n && o.compare(o.size() - n, n, suffix) == 0;
+  };
+  return o.rfind("Navigation", 0) == 0 || ends("Navigator") || ends("NavigatorContent") || o.rfind("ScreenStack", 0) == 0 ||
+         o.rfind("RNGestureHandler", 0) == 0;
+}
+
+std::string componentName(const std::string &o) {
+  size_t at = o.find("(./");
+  return at != std::string::npos && at > 0 && !o.empty() && o.back() == ')' ? o.substr(0, at) : o;
 }
 
 void attributeToolTime(Session &s) {
@@ -253,9 +269,11 @@ Json analyze(const Session &s) {
   for (size_t i = 0; i < s.renders.size(); i++) evs.push_back({s.renders[i].t, false, i});
   std::sort(evs.begin(), evs.end(), [](const Ev &a, const Ev &b) { return a.t < b.t; });
   enum Kind { None, Own, Animation, Frame };
+  // By where the update started (even when no recorded component rendered: an animation wrapper
+  // pushing values into React records only React Native's own components).
   auto renderKind = [&](const RenderCommit &rc) {
-    if (rc.renders.empty()) return None;
-    bool animation = !rc.origins.empty();
+    if (rc.origins.empty()) return rc.renders.empty() ? None : Own;
+    bool animation = true;
     for (auto &o : rc.origins) animation = animation && isAnimationComponent(o);
     return animation ? Animation : Own;
   };
@@ -286,26 +304,105 @@ Json analyze(const Session &s) {
     }
     kinds[k] = kind;
   }
+  std::vector<Kind> commitKind(s.commits.size(), Own);
+  for (size_t k = 0; k < evs.size(); k++) {
+    if (evs[k].commit) commitKind[evs[k].index] = kinds[k];
+  }
   std::vector<size_t> commitWindow(s.commits.size()), renderWindow(s.renders.size());
   {
-    double prevT = -1e18;
-    size_t cur = 0;
+    // Animation commits (native frames, or React commits an animation wrapper started) continue an
+    // earlier interaction while its animation is running: within 50 ms of the last such commit,
+    // which was within 50 ms of the one before. Started after the mark, a lone one (an animation's
+    // late push of its final values) is still the earlier interaction's, but a new run of them (three
+    // or more within 100 ms: a gesture driving an animation) is the new action's own. A render record
+    // belongs where the React commit just before it went.
+    auto frameLike = [&](size_t j) { return evs[j].commit && (kinds[j] == Frame || kinds[j] == Animation); };
+    auto runAhead = [&](size_t k) {
+      int n = 1;
+      for (size_t j = k + 1; j < evs.size() && evs[j].t - evs[k].t < 100; j++) n += evs[j].commit && kinds[j] == kinds[k];  // the same kind of commits
+      return n >= 3;
+    };
+    double prevT = -1e18, lastFrameT = -1e18, frameBeforeT = -1e18, lastReactT = -1e18;
+    size_t cur = 0, lastReactAt = 0;
+    // The views the current interaction's animation commits updated, and when: a running animation
+    // keeps updating the same views; another action's animation running at the same time does not.
+    std::unordered_map<int, double> animated, before;  // the current interaction's, the one before's
+    size_t beforeAt = 0;
+    double beforeLastT = -1e18, beforePrevT = -1e18;  // its last two animation commits
+    auto touches = [](const std::unordered_map<int, double> &views, const Commit &c, double t) {
+      for (auto &m : c.mutations) {
+        auto it = views.find(m.tag);
+        if (it != views.end() && t - it->second < 200) return true;
+      }
+      return false;
+    };
+    auto sameViews = [&](const Commit &c, double t) {
+      if (animated.empty() || c.mutations.empty()) return true;  // nothing to compare with
+      return touches(animated, c, t);
+    };
     for (size_t k = 0; k < evs.size(); k++) {
       const Ev &e = evs[k];
       Kind kind = kinds[k];
       size_t w = timeWindow(e.t);
       size_t at = cur;
-      if (w > cur) {
+      if (!e.commit && e.t - lastReactT < 50) {
+        at = lastReactAt;
+      } else if (w == cur && cur > 0 && frameLike(k) && beforeAt < cur && e.t - beforeLastT < 50 && beforeLastT - beforePrevT < 50 &&
+                 touches(before, s.commits[e.index], e.t) && !touches(animated, s.commits[e.index], e.t)) {
+        at = beforeAt;  // the earlier interaction's animation, still running beside the new action's
+      } else if (w > cur) {
         bool hard = false;
         for (size_t i = cur + 1; i <= w; i++) hard = hard || windows[i].hard;
-        bool continues = !hard && (kind == Animation || ((kind == Frame || kind == None) && e.t - prevT < 50));
+        bool running = e.t - lastFrameT < 50 && lastFrameT - frameBeforeT < 50;
+        bool continues = false;
+        if (!hard) {
+          if (kind == Frame) continues = running && sameViews(s.commits[e.index], e.t);
+          else if (kind == Animation) continues = (running && sameViews(s.commits[e.index], e.t)) || !runAhead(k);
+          else if (kind == None) continues = e.t - prevT < 50;
+        }
         if (!continues) {
           at = w;
-          if (kind != None) cur = w;
+          if (kind != None && cur != w) {
+            before = std::move(animated);
+            beforeAt = cur;
+            beforeLastT = lastFrameT;
+            beforePrevT = frameBeforeT;
+            lastFrameT = frameBeforeT = -1e18;
+            animated.clear();
+            cur = w;
+          }
         }
       }
       (e.commit ? commitWindow : renderWindow)[e.index] = at;
       if (kind != None) prevT = e.t;
+      if (frameLike(k)) {
+        // A running animation is a run of the same interaction's frames: another one's frames in
+        // between do not keep it going.
+        if (at == cur) {
+          frameBeforeT = lastFrameT;
+          lastFrameT = e.t;
+        }
+        for (auto &m : s.commits[e.index].mutations) (at == cur ? animated : before)[m.tag] = e.t;
+        if (at != cur && at == beforeAt) {
+          beforePrevT = beforeLastT;
+          beforeLastT = e.t;
+        }
+      }
+      if (e.commit && s.commits[e.index].source == 1) {
+        lastReactT = e.t;
+        lastReactAt = at;
+      }
+    }
+  }
+
+  // The component around each host view React reported (an app component over a library one).
+  std::unordered_map<int, std::string> hostOwner;
+  for (auto &rc : s.renders) {
+    for (auto &r : rc.renders) {
+      for (int h : r.hosts) {
+        auto it = hostOwner.find(h);
+        if (it == hostOwner.end() || (isLibraryComponent(it->second) && !isLibraryComponent(r.type))) hostOwner[h] = r.type;
+      }
     }
   }
 
@@ -430,7 +527,11 @@ Json analyze(const Session &s) {
       std::map<std::string, std::pair<int, std::set<std::string>>> given;  // "owner|type" -> renders, keys
       for (auto *rc : rcs) {
         for (auto &r : rc->renders) {
-          if (!isLibraryComponent(r.type) || !(r.cause & CProps) || (r.cause & CMount) || r.keys.empty() || r.owner.empty()) continue;
+          // Only what apps write themselves (the libraries' public components): internals hand each
+          // other new objects all the time, and no app can change that.
+          static const std::set<std::string> kPublic = {"StackScreen", "Screen", "TabsScreen", "DrawerScreen", "GestureDetector", "Stack",
+                                                        "Tabs", "Drawer", "Slot", "NavigationContainer", "Link", "Redirect"};
+          if (!kPublic.count(r.type) || !(r.cause & CProps) || (r.cause & CMount) || r.keys.empty() || r.owner.empty()) continue;
           if (isLibraryComponent(r.owner) || isBuiltinComponent(r.owner)) continue;
           std::set<std::string> ks;
           for (auto &k : r.keys) {
@@ -448,9 +549,16 @@ Json analyze(const Session &s) {
         ev.set("subject", Json::string(owner + " > " + type));
         ev.set("renders", Json::number(kv.second.first));
         ev.set("props", Json::string(joinKeys(kv.second.second)));
+        // What a new identity costs, by the prop.
+        std::set<std::string> plain;
+        for (auto &k : kv.second.second) plain.insert(k.size() > 2 && k[1] == ':' ? k.substr(2) : k);
+        std::string cost;
+        if (plain.count("gesture")) cost = "the gesture is configured and attached to its view again";
+        else if (plain.count("options") || plain.count("screenOptions")) cost = "the screen options are set again, which renders the navigator once more";
+        else cost = type + " renders again, and whatever depends on " + std::string(plain.size() > 1 ? "those props" : "that prop") + " runs again";
         push(finding("unstable-prop", "info",
                      owner + " gives " + type + " a new " + joinKeys(kv.second.second) + " each time it renders (" + std::to_string(kv.second.first) +
-                         " during " + w.label + "): " + type + " cannot tell it is the same and does its work again (options set again, which renders the navigator once more; handlers attached again). Create it once: outside the component, or with useMemo / useCallback.",
+                         " during " + w.label + "): " + type + " cannot tell it is the same, so " + cost + ". Create it once: outside the component, or with useMemo / useCallback.",
                      std::move(ev)),
              wi);
       }
@@ -519,6 +627,51 @@ Json analyze(const Session &s) {
       }
     }
 
+    // Rendered only because its parent did (the same props: React.memo would skip it), with
+    // components inside it, and nothing it shows changed.
+    {
+      struct Memo { int renders = 0, inside = 0; size_t views = 0; std::string owner; std::set<std::string> kids; };
+      std::map<std::string, Memo> memo;
+      for (auto *rc : rcs) {
+        const auto &rs = rc->renders;
+        for (size_t i = 0; i < rs.size(); i++) {
+          const Render &r = rs[i];
+          if (r.cause != CParent || r.memo || r.hosts.empty() || isLibraryComponent(r.type) || explained.count(r.type) || wastedDone.count(r.type)) continue;
+          bool did = false;
+          for (int h : r.hosts) did = did || changed.count(h);
+          if (did) continue;
+          Memo &m = memo[r.type];
+          m.renders++;
+          m.views += r.hosts.size();
+          if (m.owner.empty()) m.owner = r.owner;
+          for (size_t j = i + 1; j < rs.size(); j++) {
+            for (int p = rs[j].parent, guard = 0; p >= 0 && guard < 500; p = rs[size_t(p)].parent, guard++) {
+              if (size_t(p) == i) {
+                m.inside++;
+                m.kids.insert(rs[j].type);
+                break;
+              }
+            }
+          }
+        }
+      }
+      for (auto &kv : memo) {
+        const Memo &m = kv.second;
+        if (m.renders < 2 || m.renders + m.inside < 6) continue;
+        Json ev = Json::object();
+        ev.set("subject", Json::string(kv.first));
+        ev.set("renders", Json::number(m.renders));
+        ev.set("inside", Json::number(m.inside));
+        push(finding("memo-candidate", "info",
+                     kv.first + " rendered " + std::to_string(m.renders) + " times during " + w.label + " with the same props, only because " +
+                         (m.owner.empty() ? std::string("its parent") : m.owner) + " rendered" +
+                         (m.inside ? ", with " + std::to_string(m.inside) + " components inside it (" + joinKeys(m.kids, 3) + ")" : std::string()) +
+                         ", and none of its " + std::to_string(m.views) + " views changed: React.memo(" + kv.first + ") would skip all of it.",
+                     std::move(ev)),
+             wi);
+      }
+    }
+
     // One context change that rendered many consumers, few of which changed anything.
     for (auto *rc : rcs) {
       int ctx = 0, useful = 0;
@@ -566,21 +719,29 @@ Json analyze(const Session &s) {
         std::unordered_set<int> propTags;
         std::map<std::string, int> propViews;
         for (auto &m : c->mutations) {
-          if (m.type == 16 && (m.what & 1) && propTags.insert(m.tag).second) propViews[m.component]++;
+          if (m.type != 16 || !(m.what & 1) || !propTags.insert(m.tag).second) continue;
+          auto ho = hostOwner.find(m.tag);
+          propViews[ho != hostOwner.end() ? ho->second + "'s " + m.component : m.component]++;
         }
-        std::set<std::string> names;
-        for (auto &kv : propViews) names.insert(kv.first + " ×" + std::to_string(kv.second));
+        // Animated: a native commit, or a React commit an animation wrapper started (Reanimated on Fabric).
+        bool animated = c->source != 1 || commitKind[size_t(c - s.commits.data())] == Animation;
+        std::vector<std::pair<int, std::string>> byCount;
+        for (auto &kv : propViews) byCount.push_back({-kv.second, kv.first});
+        std::sort(byCount.begin(), byCount.end());
+        std::string listed;
+        for (size_t i = 0; i < byCount.size() && i < 4; i++) listed += (i ? ", " : "") + byCount[i].second + " ×" + std::to_string(-byCount[i].first);
+        if (byCount.size() > 4) listed += ", …";
         Json ev = Json::object();
         ev.set("layoutNodes", Json::number(double(c->affected)));
         ev.set("propsChanged", Json::number(double(propTags.size())));
-        if (c->source != 1) ev.set("fromAnimation", Json::boolean(true));
+        if (animated) ev.set("fromAnimation", Json::boolean(true));
         std::string why;
         if (propTags.empty()) why = "a size change high in the tree (text, images or a container without a fixed size).";
-        else if (c->source != 1)
-          why = "an animation (not React) changed the props of " + std::to_string(propTags.size()) + " views (" + joinKeys(names, 4) +
+        else if (animated)
+          why = "an animation changed the props of " + std::to_string(propTags.size()) + " views (" + listed +
                 ") in it: animating a size or position that takes part in layout (width, height, margin, padding, flex, top / left) lays the tree out again on every frame; animate a transform (scaleX, translateX) instead.";
         else
-          why = "React changed the props of " + std::to_string(propTags.size()) + " views (" + joinKeys(names, 4) +
+          why = "React changed the props of " + std::to_string(propTags.size()) + " views (" + listed +
                 ") in it, and their new size moved the layout around them (text, images, or a container without a fixed size).";
         push(finding("layout-thrash", "info",
                      "one commit during " + w.label + " laid out " + std::to_string(c->affected) + " existing nodes again: " + why,
@@ -640,11 +801,27 @@ Json analyze(const Session &s) {
           which.insert(names[kv.first]);
         }
       }
-      if (flapping >= 3) {
+      // Views created here and destroyed by a commit that mostly destroyed views older than them
+      // (a screen leaving) were added to a screen on its way out, not swapped for content.
+      int leaving = 0;
+      for (auto *c : commits) {
+        int briefGone = 0, oldGone = 0, made = 0;
+        for (auto &m : c->mutations) {
+          if (m.type == 1) made++;
+          if (m.type != 2) continue;
+          auto f = first.find(m.tag);
+          if (f != first.end() && f->second == 1) briefGone++;
+          else oldGone++;
+        }
+        if (briefGone && oldGone >= 10 && made * 4 <= oldGone) leaving += briefGone;
+      }
+      if (flapping >= 3 && !w.hard) {  // a new runtime reuses the old one's view tags
         Json ev = Json::object();
         ev.set("views", Json::number(flapping));
         ev.set("shownBriefly", Json::number(shortLived));
-        std::string why = shortLived * 2 > flapping
+        std::string why = leaving * 2 > shortLived && shortLived * 2 > flapping
+                              ? ": they were added to a screen that was already leaving and went with it: work started on that screen (a timer, a request, an effect) finished after it began to close. Cancel it in the effect's cleanup, or skip it when the screen loses focus."
+                          : shortLived * 2 > flapping
                               ? ": shown only briefly, like a loading placeholder replaced by the content. What both show (a header, a title) is built twice: render it once, outside the condition."
                               : ": views that were there already were destroyed and created again: a remount (a changing key, or a different component type at the same place) or a prop that toggles view flattening (opacity, a handler, overflow).";
         push(finding("views-recreated", "info",

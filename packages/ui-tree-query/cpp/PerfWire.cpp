@@ -68,8 +68,8 @@ Json renderJson(const Render &r) {
 
 Render renderOf(const Json &o) {
   Render r;
-  r.type = getStr(o, "y");
-  r.owner = getStr(o, "o");
+  r.type = componentName(getStr(o, "y"));
+  r.owner = componentName(getStr(o, "o"));
   r.kind = int(getNum(o, "k"));
   r.cause = uint8_t(getNum(o, "c"));
   for (auto &k : getArr(o, "p")) {
@@ -314,9 +314,9 @@ Session assemble(std::vector<Chunk> chunks, uint64_t *gaps) {
     const Commit *teardown = nullptr;
     for (auto &c : s.commits) {
       if (c.t0 < resumed - 60000 || c.t0 > resumed + 5000 || c.mutations.size() < 10) continue;
-      bool removes = true;
-      for (auto &m : c.mutations) removes = removes && (m.type == 2 || m.type == 8);
-      if (!removes) continue;
+      size_t removes = 0;  // a teardown deletes and removes (iOS adds an update of the root)
+      for (auto &m : c.mutations) removes += m.type == 2 || m.type == 8;
+      if (removes * 10 < c.mutations.size() * 9) continue;
       if (c.t0 < resumed) {
         // The old JS still rendered well after it: not the teardown (its own unmount follows at once).
         bool rendered = false;

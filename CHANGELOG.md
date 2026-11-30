@@ -3,6 +3,41 @@
 User-visible changes of @0xlek/ui-tree-query and @0xlek/ui-tree-query-cli, newest first. IDs refer to
 the canary.21 audit (A = bug, B = feature, C = gestures).
 
+## 0.1.0-canary.28
+
+Fixes from the canary.27 drive.
+
+### perf
+- Interactions: a React commit an animation wrapper started counts as the animation's even when no
+  recorded component rendered (Reanimated pushing values on iOS). Native commits continue an earlier
+  interaction only while its frames are running, so a new native-only action (a swipe, a drag) keeps
+  its own frames after an animation's lone late push. A run of animation commits that starts after
+  a new action (a gesture driving a Reanimated animation through React) is that action's. Two
+  animations running at once (a tap's row animation and the next swipe's drag) are told apart by
+  the views each one updates.
+- `perf stop` when the app is there but no longer records the session ends it at once, with nothing
+  said to be left on the device (it waited 10 s, then reported the session as incomplete forever).
+- `perf nodes`: react-native-svg elements count toward the app component around them, and route
+  components are named without the route file suffix.
+- Reload: the teardown is found also when the platform updates the root in the same commit (iOS).
+  No views-recreated finding on a reload or restart (the new runtime reuses view tags).
+- `perf stop` with the app closed: the report no longer says "still recording"; stop and dump agree
+  (`pendingOnDevice`, `incomplete`). When the app comes back, what the old process left is stored,
+  and the relaunched process is not recorded into the stopped session; the report then says the
+  app's last moments before it closed (not yet written) are lost (`endedWithoutApp`).
+- unstable-prop only for library components apps write themselves (Stack.Screen, GestureDetector,
+  Tabs, ...), never between library internals; the cost it names follows the prop (a gesture is
+  attached again; screen options render the navigator again).
+- layout-thrash gives the transform advice for every animation commit, including React commits
+  Reanimated starts, and names the component around each changed view when known, most first.
+- New memo-candidate (info): a component rendered several times with the same props, only because
+  its parent rendered, with components inside it, changing nothing: React.memo would skip it.
+- views-recreated: views added to a screen that was already leaving (a load finishing during back)
+  are said to be that, with the fix (cancel in the effect's cleanup, or skip when unfocused).
+- react-native-svg elements and react-navigation names (NavigationX, XNavigator, XNavigatorContent,
+  ScreenStackX) count as library components. Route components are named without expo-router's
+  route file suffix ("BudgetsScreen", not "BudgetsScreen(./budgets.tsx)").
+
 ## 0.1.0-canary.27
 
 Fixes from the canary.26 drive.

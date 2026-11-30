@@ -113,6 +113,14 @@ class SessionStore {
     if (!Number.isInteger(chunk.proc) || chunk.proc < 0 || !Number.isInteger(chunk.seq) || chunk.seq < 0) throw new Error('perf chunk without proc / seq');
     let meta = this.read(id);
     if (!meta) meta = this.write({ v: 1, id, tag: chunk.tag || 'perf', device, app, platform, state: 'adopted', startedAt: this.now().toISOString() });
+    // Ended here while the app was gone: a process started after that (it resumed the recording on
+    // launch) is not part of it. Its chunks come after everything the old process left (the app sends
+    // oldest first), so from now on nothing more of the recording is on the device.
+    if (meta.state === 'stopped' && !meta.final && Number.isInteger(meta.stoppedProc) && chunk.proc > meta.stoppedProc) {
+      if (!meta.drained) meta = this.update(id, { drained: true });
+      for (const w of this.waiters) w(id, chunk);
+      return { stored: false, duplicate: false, ignored: true, meta };
+    }
     const file = path.join(this.dir(id), 'chunks', chunkName(chunk.proc, chunk.seq));
     const duplicate = fs.existsSync(file);
     if (!duplicate) writeAtomic(file, JSON.stringify(chunk));
@@ -139,6 +147,20 @@ class SessionStore {
       }
     }
     return { text: lines.join('\n') + '\n', count: lines.length };
+  }
+
+  /** The highest app process number among the stored chunks (0 when none). */
+  maxProc(id) {
+    let max = 0;
+    try {
+      for (const n of fs.readdirSync(path.join(this.dir(id), 'chunks'))) {
+        const m = /^p(\d{6})-s\d{10}\.json$/.exec(n);
+        if (m) max = Math.max(max, Number(m[1]));
+      }
+    } catch {
+      // No chunks yet.
+    }
+    return max;
   }
 
   has(id, proc, seq) {

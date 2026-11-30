@@ -428,6 +428,13 @@ function createServer({ port = 8347, host = '127.0.0.1', timeoutMs = 10000, log 
     const { text, count } = sessions.chunksText(meta.id);
     const r = count ? await analyze(text) : { ok: true, tag: meta.tag, durationMs: 0, running: meta.state === 'recording', interactions: [], findings: [], commits: 0, reactCommits: 0, renders: 0 };
     const out = { restarts: [], missingChunks: 0, ...r, ok: true, session: meta.id, state: meta.state, chunks: count, pendingOnDevice: false, ...extra };
+    if (meta.state === 'stopped' || meta.state === 'stopping') out.running = false;
+    // Ended here without the app's last chunk: until the app is back, some may still be on the device;
+    // once it is, what it recorded just before it closed (not yet written) is known to be lost.
+    if (meta.state === 'stopped' && !meta.final && !meta.appEnded) {
+      if (meta.drained) out.endedWithoutApp = true;
+      else out.pendingOnDevice = true;
+    }
     out.incomplete = !!(out.missingChunks || out.pendingOnDevice);
     return out;
   }
@@ -522,13 +529,16 @@ function createServer({ port = 8347, host = '127.0.0.1', timeoutMs = 10000, log 
       return res ? { ...res, result: { ...r, ...result } } : perfReply(device, result, started);
     }
     let finalArrived = !!meta.final;
-    if (!finalArrived && reached) {
+    // The app is there but no longer records it (it ended on the app's side): no final chunk will come,
+    // and nothing is left on the device (its sender keeps sending what it stored).
+    const appEnded = reached && r.wasRecording === false;
+    if (!finalArrived && reached && !appEnded) {
       if (meta.state === 'recording') sessions.update(meta.id, { state: 'stopping' });
       finalArrived = await sessions.waitFor((sid, chunk) => sid === meta.id && chunk.final, PERF_STOP_WAIT_MS);
     }
     // Ended here even when the app's last chunks are still on the device: they arrive later.
-    if (!finalArrived) sessions.update(meta.id, { state: 'stopped', stoppedAt: new Date().toISOString() });
-    const rep = await report(sessions.read(meta.id), finalArrived ? {} : { pendingOnDevice: true });
+    if (!finalArrived) sessions.update(meta.id, { state: 'stopped', stoppedAt: new Date().toISOString(), stoppedProc: sessions.maxProc(meta.id), ...(appEnded ? { appEnded: true } : {}) });
+    const rep = await report(sessions.read(meta.id));
     const result = { ...rep, action: 'stop', wasRecording: reached ? r.wasRecording !== false : true };
     return res ? { ...res, result } : perfReply(device, { ...result, device: device ? device.id : meta.device }, started);
   }

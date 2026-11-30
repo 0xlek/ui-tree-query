@@ -1308,6 +1308,7 @@ TEST(perf_chunks_round_trip_and_assemble_across_restarts) {
   pf::Commit td;
   td.t0 = 1650; td.t1 = 1651; td.mountT = 1660; td.source = 0;
   for (int k = 0; k < 12; k++) td.mutations.push_back({uint8_t(k % 2 ? 2 : 8), 100 + k, -1, "View", 0});
+  td.mutations.push_back({16, 1, -1, "RootView", 2});  // iOS updates the root in the same commit
   f.commits = {td};
   pf::Chunk g = chunk(0, 3, 1700, 2400, 51100);
   g.begins = "reload";
@@ -1543,6 +1544,143 @@ TEST(perf_attribution_ends_an_animation_at_the_next_actions_own_work) {
     CHECK_EQ(num(iv->a[1].get("renders")), 2);                  // the month card and the late ring render
     CHECK_EQ(num(iv->a[2].get("commits")), 0);                  // nothing is the idle mark's
   }
+}
+
+TEST(perf_attribution_late_pushes_and_native_only_actions) {
+  namespace pf = uitq::perf;
+  pf::Session s;
+  s.start = 0;
+  s.stop = 3000;
+  s.marks = {{100, "swipe", 1}, {1000, "scroll", 2}, {1500, "swipe again", 3}};
+  auto frame = [&](double t) {
+    pf::Commit c;
+    c.t0 = t; c.t1 = t + 1; c.mountT = t + 8; c.source = 0;
+    c.mutations = {{16, 9, -1, "View", 1}};
+    s.commits.push_back(c);
+  };
+  for (double t = 110; t <= 600; t += 16) frame(t);
+  // Reanimated pushes the swipe's values into React after the scroll began: only React Native's own
+  // components rendered, so the render record is empty, but its origins say who started it.
+  pf::Commit push;
+  push.t0 = 1480; push.t1 = 1481; push.mountT = 1490; push.source = 1;
+  push.mutations = {{16, 300, -1, "RNSVGCircle", 1}};
+  s.commits.push_back(push);
+  pf::RenderCommit pr;
+  pr.t = 1482; pr.origins = {"AnimatedComponent(View)", "AnimatedComponent(TextInput)"};
+  s.renders.push_back(pr);
+  // The next swipe's own native gesture frames start 30 ms after that lone push.
+  for (double t = 1510; t <= 1800; t += 16) frame(t);
+  // A drag on another view after "swipe again": the gesture drives its animation through React
+  // (an animation wrapper's commits every 16 ms from 2100): a run, the new action's own.
+  s.marks.push_back({2050, "drag", 4});
+  for (double t = 2100; t <= 2300; t += 16) {
+    pf::Commit c;
+    c.t0 = t; c.t1 = t + 1; c.mountT = t + 8; c.source = 1;
+    c.mutations = {{16, 400, -1, "View", 1}};
+    s.commits.push_back(c);
+    pf::RenderCommit r;
+    r.t = t + 2; r.origins = {"AnimatedComponent(View)"};
+    s.renders.push_back(r);
+  }
+  std::sort(s.commits.begin(), s.commits.end(), [](const pf::Commit &a, const pf::Commit &b) { return a.t0 < b.t0; });
+  std::sort(s.renders.begin(), s.renders.end(), [](const pf::RenderCommit &a, const pf::RenderCommit &b) { return a.t < b.t; });
+  Json a = pf::analyze(s);
+  const Json *iv = a.get("interactions");
+  CHECK(iv && iv->a.size() == 4);
+  if (iv && iv->a.size() == 4) {
+    CHECK_EQ(num(iv->a[3].get("commits")), 13);      // the drag's animation run
+    CHECK_EQ(num(iv->a[0].get("commits")), 31 + 1);  // its frames and the late push
+    CHECK_EQ(num(iv->a[1].get("commits")), 0);
+    CHECK_EQ(num(iv->a[2].get("commits")), 19);      // all of its own frames
+  }
+}
+
+TEST(perf_attribution_splits_two_animations_running_at_once_by_their_views) {
+  namespace pf = uitq::perf;
+  pf::Session s;
+  s.start = 0;
+  s.stop = 2000;
+  s.marks = {{100, "tap", 1}, {500, "swipe", 2}};
+  auto frame = [&](double t, int tag) {
+    pf::Commit c;
+    c.t0 = t; c.t1 = t + 1; c.mountT = t + 8; c.source = 0;
+    c.mutations = {{16, tag, -1, "View", 1}};
+    s.commits.push_back(c);
+  };
+  for (double t = 110; t <= 900; t += 16) frame(t, 7);     // the tap's row animation, past the swipe's mark
+  for (double t = 540; t <= 900; t += 16) frame(t + 3, 9); // the swipe's gesture frames, between them
+  std::sort(s.commits.begin(), s.commits.end(), [](const pf::Commit &a, const pf::Commit &b) { return a.t0 < b.t0; });
+  Json a = pf::analyze(s);
+  const Json *iv = a.get("interactions");
+  CHECK(iv && iv->a.size() == 2);
+  if (iv && iv->a.size() == 2) {
+    CHECK_EQ(num(iv->a[0].get("commits")), 50);  // all of the row animation's frames
+    CHECK_EQ(num(iv->a[1].get("commits")), 23);  // all of the swipe's
+  }
+}
+
+TEST(perf_findings_skip_library_internals_and_name_memo_candidates_and_leaving_screens) {
+  namespace pf = uitq::perf;
+  CHECK_EQ(pf::componentName("BudgetsScreen(./budgets.tsx)"), "BudgetsScreen");
+  CHECK_EQ(pf::componentName("Animated(View)"), "Animated(View)");
+  CHECK(pf::isLibraryComponent("NativeStackNavigatorContent") && pf::isLibraryComponent("Path") && !pf::isLibraryComponent("Chevron"));
+  pf::Session s;
+  s.start = 0;
+  s.stop = 2000;
+  s.marks = {{100, "swipe", 1}, {1000, "back", 2}};
+  pf::RenderCommit rc;
+  rc.t = 150;
+  rc.origins = {"BudgetsScreen"};
+  pf::Render screen;
+  screen.type = "BudgetsScreen"; screen.cause = pf::CState; screen.hosts = {1};
+  rc.renders.push_back(screen);
+  // Library internals handing each other new objects: not the app's.
+  pf::Render internal;
+  internal.type = "SceneView"; internal.owner = "Content"; internal.cause = pf::CProps; internal.keys = {"o:options", "f:clearOptions"}; internal.parent = 0;
+  rc.renders.push_back(internal);
+  // The app's gesture built in render.
+  pf::Render gd;
+  gd.type = "GestureDetector"; gd.owner = "BudgetsScreen"; gd.cause = pf::CProps; gd.keys = {"o:gesture"}; gd.parent = 0; gd.hosts = {2};
+  rc.renders.push_back(gd);
+  // Two Chevrons rendered with the same props, each with an Svg and a Path inside, nothing changed
+  // (few enough that BudgetsScreen's state change is not state-too-high, which would explain them).
+  for (int k = 0; k < 2; k++) {
+    pf::Render ch;
+    ch.type = "Chevron"; ch.owner = "BudgetsScreen"; ch.cause = pf::CParent; ch.parent = 0; ch.hosts = {10 + k};
+    rc.renders.push_back(ch);
+    int at = int(rc.renders.size()) - 1;
+    pf::Render svg;
+    svg.type = "Svg"; svg.owner = "Chevron"; svg.cause = pf::CParent; svg.parent = at; svg.hosts = {10 + k};
+    rc.renders.push_back(svg);
+    pf::Render path;
+    path.type = "Path"; path.owner = "Chevron"; path.cause = pf::CParent; path.parent = int(rc.renders.size()) - 1; path.hosts = {20 + k};
+    rc.renders.push_back(path);
+  }
+  s.renders.push_back(rc);
+  // Back: a load finished on the leaving screen (20 views created), then the pop destroyed them
+  // with the screen's 30 older views.
+  pf::Commit load;
+  load.t0 = 1100; load.t1 = 1101; load.mountT = 1110; load.source = 1;
+  for (int k = 0; k < 20; k++) load.mutations.push_back({1, 600 + k, -1, "Paragraph", 0});
+  pf::Commit pop;
+  pop.t0 = 1300; pop.t1 = 1301; pop.mountT = 1310; pop.source = 1;
+  for (int k = 0; k < 20; k++) pop.mutations.push_back({2, 600 + k, -1, "Paragraph", 0});
+  for (int k = 0; k < 30; k++) pop.mutations.push_back({2, 700 + k, -1, "View", 0});
+  s.commits = {load, pop};
+  Json a = pf::analyze(s);
+  bool gesture = false, memo = false, leaving = false;
+  for (auto &f : a.get("findings")->a) {
+    std::string rule = str(f.get("rule")), msg = str(f.get("message"));
+    CHECK(msg.find("SceneView") == std::string::npos);
+    CHECK(!(rule == "memo-candidate" && (msg.rfind("Svg", 0) == 0 || msg.rfind("Path", 0) == 0)));
+    if (rule == "unstable-prop") gesture = msg.find("BudgetsScreen gives GestureDetector a new gesture") != std::string::npos &&
+                                          msg.find("attached to its view again") != std::string::npos && msg.find("navigator") == std::string::npos;
+    if (rule == "memo-candidate") memo = msg.find("React.memo(Chevron)") != std::string::npos && msg.find("4 components inside it") != std::string::npos;
+    if (rule == "views-recreated") leaving = msg.find("screen that was already leaving") != std::string::npos;
+  }
+  CHECK(gesture);
+  CHECK(memo);
+  CHECK(leaving);
 }
 
 TEST(perf_findings_name_the_app_cause_and_the_fix) {

@@ -75,7 +75,7 @@ class Recorder {
       jsi::Value v = read(t, *k);
       if (v.isString()) {
         std::string s = v.getString(rt_).utf8(rt_);
-        if (!s.empty()) return s.substr(0, 120);
+        if (!s.empty()) return componentName(s.substr(0, 120));
       }
     }
     jsi::Value r = read(t, n_.render);
@@ -233,7 +233,11 @@ class Recorder {
         // component's state, a navigator's, or an animation wrapper pushing values to React).
         if (!work && alt.isObject() && (num(read(f, n_.flags), 0) & 1)) {
           work = true;
-          if (rc.origins.size() < 8 && std::find(rc.origins.begin(), rc.origins.end(), type) == rc.origins.end()) rc.origins.push_back(type);
+          if (std::find(rc.origins.begin(), rc.origins.end(), type) == rc.origins.end()) {
+            // Capped; "…" (not an animation wrapper) says there were more, so the commit is not taken for an animation's.
+            if (rc.origins.size() < 8) rc.origins.push_back(type);
+            else if (rc.origins.back() != "…") rc.origins.push_back("…");
+          }
         }
       }
       if (composite) {

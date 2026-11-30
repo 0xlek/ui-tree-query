@@ -1313,7 +1313,7 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
       for (long h = (long)i, guard = 0; h >= 0 && guard < 400; h = hostParent[(size_t)h], guard++) {
         for (size_t k = owners[(size_t)h].size(); k-- > 0;) {
           const std::string &o = owners[(size_t)h][k];
-          if (!uitq::perf::isBuiltinComponent(o) && !uitq::perf::isLibraryComponent(o)) return o;
+          if (!uitq::perf::isBuiltinComponent(o) && !uitq::perf::isLibraryComponent(o)) return uitq::perf::componentName(o);
         }
       }
       return "(root)";
