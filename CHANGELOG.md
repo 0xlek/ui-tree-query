@@ -3,6 +3,31 @@
 User-visible changes of @0xlek/ui-tree-query and @0xlek/ui-tree-query-cli, newest first. IDs refer to
 the canary.21 audit (A = bug, B = feature, C = gestures).
 
+## 0.1.0-canary.27
+
+Fixes from the canary.26 drive.
+
+### perf
+- Interactions: an animation still running from an earlier action stays with that action only until
+  the new action's own work begins (a React commit not started by an animation wrapper). React
+  commits that Reanimated or Animated start (an animation's final values pushed to React, also late)
+  stay with the animation's interaction. A restart or reload ends everything before it. The app
+  records which components started each React commit (`origins`).
+- `perf stop` works with the app closed or unreachable, and `perf stop <session>` stops a session by
+  id: the session ends on the server (incomplete, exit 2), and the app ends its recording when it
+  sends what it still holds.
+- A reload starts at the old screen's teardown (its deletes belong to the reload), and its downtime is
+  the time until the new JS rendered. After a restart, times include the time the app was gone.
+- The report JSON always has `restarts`, `missingChunks`, `pendingOnDevice` and `incomplete`.
+- Navigation library internals (react-navigation, react-native-screens, react-freeze) are never a
+  wasted-render subject. New unstable-prop case: an app component giving a library component a new
+  object or function on each render (inline `Stack.Screen options`, a gesture built in render).
+- Advice: layout-thrash names the views whose props changed and, for animation commits, says to
+  animate a transform; views-recreated tells a placeholder replaced by content from a remount;
+  state-too-high names the props the component creates anew (memo alone would not help).
+- `perf nodes`: the host and native-view totals leave out screens not shown, like the View counts;
+  the `--json` testID-only list is complete (the text shows 30, all with `--all`).
+
 ## 0.1.0-canary.26
 
 Fixes from the canary.25 drive.

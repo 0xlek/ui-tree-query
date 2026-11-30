@@ -18,7 +18,8 @@ function report(res, c, { all = false } = {}) {
   if (r.truncated) lines.push(c.yellow('  the recording reached a limit (events, or fibers in one commit): some renders were not kept'));
   if (r.session) lines.push(c.dim(`  session ${r.session} (${r.state}, stored by the server: uitq perf dump ${r.session})`));
   for (const x of r.restarts || []) {
-    const down = n(x.downMs) > 0 ? ` (nothing recorded for ${n(x.downMs) >= 1000 ? `${Math.round(n(x.downMs) / 100) / 10} s` : ms(x.downMs)})` : '';
+    const span = n(x.downMs) >= 1000 ? `${Math.round(n(x.downMs) / 100) / 10} s` : ms(x.downMs);
+    const down = n(x.downMs) > 0 ? (x.reason === 'reload' ? ` (no React renders for ${span}, from the old screen's teardown to the new JS's first render)` : ` (nothing recorded for ${span}; the times after it include that gap)`) : '';
     lines.push(c.yellow(`  ${x.reason === 'reload' ? 'the app reloaded' : 'the app restarted'} at +${ms(x.atMs)}${down}; recording resumed`));
   }
   if (r.pendingOnDevice) lines.push(c.yellow('  some of the recording is still on the device (not sent yet): it arrives when the app connects; run uitq perf dump again then'));
@@ -48,7 +49,7 @@ function report(res, c, { all = false } = {}) {
 }
 
 /** `uitq perf nodes`. */
-function nodes(res, c) {
+function nodes(res, c, { all = false } = {}) {
   const r = (res && res.result) || {};
   const lines = [];
   lines.push(`${res.device} · perf nodes · ${n(r.hosts)} host elements (shadow nodes) → ${n(r.nativeViews)} native views · Views: ${n(r.views)}, ${n(r.viewsFlattened)} flattened by Fabric`);
@@ -57,7 +58,8 @@ function nodes(res, c) {
   if (reasons.length) lines.push('', c.bold('Why the native Views are native (Fabric\'s rule; a View can have several reasons)'), `  ${reasons.map((x) => `${x.reason} ${n(x.views)}`).join(' · ')}`);
   if (n(r.viewsForTestIDOnly)) {
     const ids = r.testIDOnly || [];
-    lines.push(c.dim(`  ${n(r.viewsForTestIDOnly)} Views are native only because they have a testID (a build without test ids flattens them)${ids.length ? `: ${ids.join(', ')}${n(r.viewsForTestIDOnly) > ids.length ? ', …' : ''}` : ''}`));
+    const shown = all ? ids : ids.slice(0, 30);
+    lines.push(c.dim(`  ${n(r.viewsForTestIDOnly)} Views are native only because they have a testID (a build without test ids flattens them)${shown.length ? `: ${shown.join(', ')}${n(r.viewsForTestIDOnly) > shown.length ? ', … (--all)' : ''}` : ''}`));
   }
   const rm = r.removable || [];
   if (rm.length) {

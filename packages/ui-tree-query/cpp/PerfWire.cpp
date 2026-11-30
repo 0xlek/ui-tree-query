@@ -147,6 +147,7 @@ Json toJson(const Chunk &c) {
   o.set("t1", num(c.t1));
   o.set("wall", num(c.wall));
   if (!c.begins.empty()) o.set("begins", Json::string(c.begins));
+  if (!c.begins.empty() && c.beganT >= 0) o.set("began", num(c.beganT));
   if (c.final) {
     o.set("final", Json::boolean(true));
     o.set("stopT", num(c.stopT));
@@ -172,6 +173,11 @@ Json toJson(const Chunk &c) {
     e.set("sf", num(rc.surface));
     e.set("w", num(rc.walkMs));
     if (rc.truncated) e.set("x", Json::boolean(true));
+    if (!rc.origins.empty()) {
+      Json og = Json::array();
+      for (auto &x : rc.origins) og.push(Json::string(x));
+      e.set("o", std::move(og));
+    }
     Json list = Json::array();
     for (auto &r : rc.renders) list.push(renderJson(r));
     e.set("r", std::move(list));
@@ -198,6 +204,7 @@ Chunk chunkFromJson(const Json &o) {
   c.t1 = getNum(o, "t1");
   c.wall = getNum(o, "wall");
   c.begins = getStr(o, "begins");
+  c.beganT = getNum(o, "began", -1);
   c.final = getBool(o, "final");
   c.stopT = getNum(o, "stopT", -1);
   c.truncated = getBool(o, "truncated");
@@ -216,6 +223,9 @@ Chunk chunkFromJson(const Json &o) {
     rc.surface = int(getNum(e, "sf", -1));
     rc.walkMs = getNum(e, "w");
     rc.truncated = getBool(e, "x");
+    for (auto &x : getArr(e, "o")) {
+      if (x.isStr()) rc.origins.push_back(x.s);
+    }
     for (auto &r : getArr(e, "r")) {
       if (r.isObj()) rc.renders.push_back(renderOf(r));
     }
@@ -246,12 +256,14 @@ Session assemble(std::vector<Chunk> chunks, uint64_t *gaps) {
   bool first = true, final = false;
   long lastProc = -1;
   uint64_t expect = 0;
+  std::vector<double> reloads;  // when each reload resumed recording (shifted)
   for (auto &c : chunks) {
     if (long(c.proc) != lastProc) {
       // A new process: its clock restarts; its times follow the previous process's.
       if (!first) {
-        shift = endShifted + 1 - c.t0;
+        // The wall clock says how long the app was gone: the new process's times follow after it.
         double downMs = std::max(0.0, (c.wall - (c.t1 - c.t0)) - endWall);
+        shift = endShifted + std::max(1.0, downMs) - c.t0;
         s.restarts.push_back({c.t0 + shift, downMs, "restart"});
         s.marks.push_back({c.t0 + shift, "app restarted, recording resumed", 0});
       } else {
@@ -263,10 +275,7 @@ Session assemble(std::vector<Chunk> chunks, uint64_t *gaps) {
     } else {
       if (c.seq > expect) missing += c.seq - expect;
       expect = c.seq + 1;
-      if (c.begins == "reload") {
-        s.restarts.push_back({c.t0 + shift, std::max(0.0, c.t0 - (endShifted - shift)), "reload"});
-        s.marks.push_back({c.t0 + shift, "app reloaded, recording resumed", 0});
-      }
+      if (c.begins == "reload") reloads.push_back((c.beganT >= 0 ? c.beganT : c.t0) + shift);
     }
     missing += c.dropped;
     first = false;
@@ -298,6 +307,36 @@ Session assemble(std::vector<Chunk> chunks, uint64_t *gaps) {
   if (!final) s.stop = endShifted;
   std::sort(s.commits.begin(), s.commits.end(), [](const Commit &a, const Commit &b) { return a.t0 < b.t0; });
   std::sort(s.renders.begin(), s.renders.end(), [](const RenderCommit &a, const RenderCommit &b) { return a.t < b.t; });
+  // A reload starts where the old tree was torn down (one commit deleting a whole surface, before or
+  // just after the new runtime resumed recording); until the new JS renders, nothing React does is seen.
+  for (double resumed : reloads) {
+    double at = resumed;
+    const Commit *teardown = nullptr;
+    for (auto &c : s.commits) {
+      if (c.t0 < resumed - 60000 || c.t0 > resumed + 5000 || c.mutations.size() < 10) continue;
+      bool removes = true;
+      for (auto &m : c.mutations) removes = removes && (m.type == 2 || m.type == 8);
+      if (!removes) continue;
+      if (c.t0 < resumed) {
+        // The old JS still rendered well after it: not the teardown (its own unmount follows at once).
+        bool rendered = false;
+        for (auto &rc : s.renders) rendered = rendered || (rc.t > c.t1 + 100 && rc.t < resumed && !rc.renders.empty());
+        if (rendered) continue;
+      }
+      if (!teardown || std::abs(c.t0 - resumed) < std::abs(teardown->t0 - resumed)) teardown = &c;
+    }
+    if (teardown) at = std::min(at, teardown->t0 - 0.01);
+    double back = resumed;
+    for (auto &rc : s.renders) {
+      if (rc.t >= resumed && !rc.renders.empty()) {  // the new JS's first render
+        back = std::max(rc.t, at);
+        break;
+      }
+    }
+    s.restarts.push_back({at, std::max(0.0, back - at), "reload"});
+    s.marks.push_back({at, "app reloaded, recording resumed", 0});
+  }
+  std::sort(s.restarts.begin(), s.restarts.end(), [](const Restart &a, const Restart &b) { return a.t < b.t; });
   if (gaps) *gaps = missing;
   return s;
 }

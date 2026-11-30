@@ -58,6 +58,7 @@ struct RenderCommit {
   double walkMs = 0;  // what recording this commit cost on the JS thread
   bool truncated = false;  // the walk stopped at its cap
   std::vector<Render> renders;
+  std::vector<std::string> origins;  // the outermost components that rendered (recorded or not): where the update started
 };
 
 struct Mutation {

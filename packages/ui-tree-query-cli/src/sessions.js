@@ -116,7 +116,7 @@ class SessionStore {
     const file = path.join(this.dir(id), 'chunks', chunkName(chunk.proc, chunk.seq));
     const duplicate = fs.existsSync(file);
     if (!duplicate) writeAtomic(file, JSON.stringify(chunk));
-    if (chunk.final && meta.state !== 'stopped') meta = this.update(id, { state: 'stopped', stoppedAt: meta.stoppedAt || this.now().toISOString() });
+    if (chunk.final && !meta.final) meta = this.update(id, { state: 'stopped', final: true, stoppedAt: meta.stoppedAt || this.now().toISOString() });
     for (const w of this.waiters) w(id, chunk);
     return { stored: !duplicate, duplicate, meta };
   }

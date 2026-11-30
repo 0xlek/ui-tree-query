@@ -1436,7 +1436,7 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
       }
       if (hasTestId && reasons.size() == 1) {
         testIdOnly++;
-        if (testIdOnlyList.a.size() < 30) testIdOnlyList.push(*reactNodes[i].get("testID"));
+        if (testIdOnlyList.a.size() < 1000) testIdOnlyList.push(*reactNodes[i].get("testID"));
       }
       // A wrapper (one child, paints nothing) kept as a native view only by a prop it may not need.
       // Only props that are about the native view itself: accessibility props and nativeID are
@@ -1496,7 +1496,7 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
       o.set("nativeViews", Json::number(owners2[k].second.second));
       top.push(std::move(o));
     }
-    out.set("hosts", Json::number(double(hosts.size())));
+    out.set("hosts", Json::number(double(hosts.size() - notShown)));  // the shown screen's, like every count here
     out.set("nativeViews", Json::number(double(natives)));
     out.set("views", Json::number(double(views)));
     out.set("viewsFlattened", Json::number(double(views - viewsFormed)));

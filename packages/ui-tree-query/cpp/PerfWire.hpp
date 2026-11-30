@@ -14,6 +14,7 @@ struct Chunk {
   double t0 = 0, t1 = 0;  // what it covers, on this process's steady clock
   double wall = 0;        // wall clock (ms since the epoch) at t1
   std::string begins;     // "start" (the recording's first chunk), "restart" (a new process), "reload"
+  double beganT = -1;     // when it resumed (restart, reload), on this process's clock
   double stopT = -1;      // the final chunk: when the recording stopped
   bool final = false;
   bool truncated = false;

@@ -1282,7 +1282,7 @@ TEST(perf_chunks_round_trip_and_assemble_across_restarts) {
   CHECK_EQ(s.start, 1000);
   CHECK(s.restarts.size() == 1 && s.restarts[0].reason == "restart");
   if (!s.restarts.empty()) {
-    CHECK(s.restarts[0].t > 1600);                                     // after process 0's end
+    CHECK(s.restarts[0].t >= 1600 + 3050);                             // after process 0's end and the time it was gone
     CHECK(std::fabs(s.restarts[0].downMs - (53700 - 350 - 50300)) < 1);  // wall clock between them
   }
   std::vector<std::string> labels;
@@ -1302,6 +1302,33 @@ TEST(perf_chunks_round_trip_and_assemble_across_restarts) {
   e.begins = "reload";
   pf::Session rl = pf::assemble({a, b, e});
   CHECK(rl.restarts.size() == 1 && rl.restarts[0].reason == "reload" && rl.restarts[0].t == 1700);
+  // A reload whose old tree was torn down before the new runtime resumed: it starts at the teardown,
+  // and the JS was down until the new JS rendered.
+  pf::Chunk f = chunk(0, 2, 1600, 1700, 50400);
+  pf::Commit td;
+  td.t0 = 1650; td.t1 = 1651; td.mountT = 1660; td.source = 0;
+  for (int k = 0; k < 12; k++) td.mutations.push_back({uint8_t(k % 2 ? 2 : 8), 100 + k, -1, "View", 0});
+  f.commits = {td};
+  pf::Chunk g = chunk(0, 3, 1700, 2400, 51100);
+  g.begins = "reload";
+  g.beganT = 1900;
+  pf::RenderCommit nr;
+  nr.t = 2300;
+  pf::Render nrr;
+  nrr.type = "Home"; nrr.cause = pf::CMount;
+  nr.renders = {nrr};
+  g.renders = {nr};
+  pf::RenderCommit unmount;  // the old JS's own unmount, right after the teardown
+  unmount.t = 1660;
+  unmount.renders = {nrr};
+  f.renders = {unmount};
+  pf::Session tr = pf::assemble({a, b, f, g});
+  CHECK(tr.restarts.size() == 1);
+  if (!tr.restarts.empty()) {
+    CHECK(tr.restarts[0].t < 1650 && tr.restarts[0].t > 1649);
+    CHECK(std::fabs(tr.restarts[0].downMs - 650) < 1);
+  }
+  CHECK(pf::chunkFromJson(Json::parse(pf::toJson(g).dump())).beganT == 1900);
 }
 
 TEST(perf_spool_writes_sends_oldest_first_and_deletes_on_ack) {
@@ -1442,10 +1469,10 @@ TEST(perf_analysis_keeps_an_animations_tail_with_its_interaction_and_skips_libra
   s.start = 0;
   s.stop = 2000;
   s.marks = {{100, "swipe month", 1}, {500, "scroll list", 2}};
-  // The swipe's animation commits every 16 ms until 520 ms, past the scroll's mark.
+  // The swipe's animation commits (native, not React) every 16 ms until 520 ms, past the scroll's mark.
   for (double t = 120; t <= 520; t += 16) {
     pf::Commit c;
-    c.t0 = t; c.t1 = t + 1; c.mountT = t + 20; c.source = 1;  // 20 ms to screen: under two frames
+    c.t0 = t; c.t1 = t + 1; c.mountT = t + 20; c.source = 0;
     c.mutations = {{16, 9, -1, "View", 1}};
     s.commits.push_back(c);
   }
@@ -1472,6 +1499,108 @@ TEST(perf_analysis_keeps_an_animations_tail_with_its_interaction_and_skips_libra
     CHECK(str(f.get("rule")) != "slow-commit");     // 21 ms to screen is not slow
     CHECK(str(f.get("message")).find("SceneView") == std::string::npos);  // not the app's to change
   }
+}
+
+TEST(perf_attribution_ends_an_animation_at_the_next_actions_own_work) {
+  namespace pf = uitq::perf;
+  pf::Session s;
+  s.start = 0;
+  s.stop = 3000;
+  s.marks = {{100, "tap details", 1}, {1000, "swipe month", 2}, {2000, "idle", 3}};
+  // The tap's row animations run until 1300 (native commits every 16 ms), past the swipe's mark.
+  for (double t = 120; t <= 1300; t += 16) {
+    pf::Commit c;
+    c.t0 = t; c.t1 = t + 1; c.mountT = t + 10; c.source = 0;
+    c.mutations = {{16, 9, -1, "View", 1}};
+    s.commits.push_back(c);
+  }
+  auto react = [&](double t, std::vector<std::string> origins, pf::Render r, std::vector<pf::Mutation> muts) {
+    pf::Commit c;
+    c.t0 = t; c.t1 = t + 2; c.mountT = t + 10; c.source = 1; c.mutations = std::move(muts);
+    s.commits.push_back(c);
+    pf::RenderCommit rc;
+    rc.t = t + 3; rc.origins = std::move(origins); rc.renders = {std::move(r)};
+    s.renders.push_back(rc);
+  };
+  // The swipe's own month swap, 5 ms after an animation frame of the tap.
+  pf::Render month;
+  month.type = "MonthCard"; month.cause = pf::CMount;
+  std::vector<pf::Mutation> creates;
+  for (int k = 0; k < 5; k++) creates.push_back({1, 200 + k, -1, "View", 0});
+  react(1013, {"BudgetsScreen"}, month, creates);
+  // The swipe's ring pushes its final values back to React 0.5 s after its animation, past "idle".
+  pf::Render circle;
+  circle.type = "Circle"; circle.cause = pf::CProps; circle.keys = {"p:strokeDasharray"}; circle.hosts = {300};
+  react(2400, {"AnimatedComponent(Circle)"}, circle, {{16, 300, -1, "RNSVGCircle", 1}});
+  std::sort(s.commits.begin(), s.commits.end(), [](const pf::Commit &a, const pf::Commit &b) { return a.t0 < b.t0; });
+  Json a = pf::analyze(s);
+  const Json *iv = a.get("interactions");
+  CHECK(iv && iv->a.size() == 3);
+  if (iv && iv->a.size() == 3) {
+    const Json *swipe = iv->a[1].get("mutations");
+    CHECK(swipe && num(swipe->get("create")) == 5);           // the swap is the swipe's
+    CHECK(!iv->a[0].get("mutations")->get("create"));
+    CHECK_EQ(num(iv->a[1].get("renders")), 2);                  // the month card and the late ring render
+    CHECK_EQ(num(iv->a[2].get("commits")), 0);                  // nothing is the idle mark's
+  }
+}
+
+TEST(perf_findings_name_the_app_cause_and_the_fix) {
+  namespace pf = uitq::perf;
+  pf::Session s;
+  s.start = 0;
+  s.stop = 1000;
+  s.marks = {{100, "tap sheet-cancel", 1}};
+  pf::RenderCommit rc;
+  rc.t = 150;
+  rc.origins = {"BudgetsScreen"};
+  // BudgetsScreen's state renders 12 icons that change nothing; it creates their d and the screen options anew.
+  pf::Render screen;
+  screen.type = "BudgetsScreen"; screen.cause = pf::CState; screen.hosts = {1};
+  rc.renders.push_back(screen);
+  for (int k = 0; k < 12; k++) {
+    pf::Render r;
+    r.type = "StrokeIcon"; r.owner = "BudgetsScreen"; r.cause = pf::CProps; r.keys = {"o:d"}; r.parent = 0; r.hosts = {50 + k};
+    rc.renders.push_back(r);
+  }
+  pf::Render opts;
+  opts.type = "StackScreen"; opts.owner = "BudgetsScreen"; opts.cause = pf::CProps; opts.keys = {"o:options"}; opts.parent = 0;
+  rc.renders.push_back(opts);
+  for (int k = 0; k < 3; k++) {  // a react-navigation internal rendering 3 times: never a subject
+    pf::Render nav;
+    nav.type = "PreventRemovalProvider"; nav.cause = pf::CParent; nav.hosts = {90};
+    pf::RenderCommit more;
+    more.t = 160 + k;
+    more.renders = {nav};
+    s.renders.push_back(more);
+  }
+  s.renders.insert(s.renders.begin(), rc);
+  // A row width animation: a native commit updating 12 views' props, laying out 150 nodes.
+  pf::Commit anim;
+  anim.t0 = 300; anim.t1 = 301; anim.mountT = 310; anim.source = 0; anim.affected = 150;
+  for (int k = 0; k < 12; k++) anim.mutations.push_back({16, 400 + k, -1, "View", 1});
+  // A placeholder replaced by the content: created, then destroyed.
+  pf::Commit sk;
+  sk.t0 = 200; sk.t1 = 201; sk.mountT = 210; sk.source = 1;
+  for (int k = 0; k < 4; k++) sk.mutations.push_back({1, 500 + k, -1, "Paragraph", 0});
+  pf::Commit content;
+  content.t0 = 400; content.t1 = 401; content.mountT = 410; content.source = 1;
+  for (int k = 0; k < 4; k++) content.mutations.push_back({2, 500 + k, -1, "Paragraph", 0});
+  s.commits = {sk, anim, content};
+  Json a = pf::analyze(s);
+  bool state = false, given = false, thrash = false, brief = false;
+  for (auto &f : a.get("findings")->a) {
+    std::string rule = str(f.get("rule")), msg = str(f.get("message"));
+    CHECK(msg.find("PreventRemovalProvider") == std::string::npos);
+    if (rule == "state-too-high") state = msg.find("Memoizing alone will not help: BudgetsScreen creates ") != std::string::npos && msg.find("StrokeIcon's d") != std::string::npos;
+    if (rule == "unstable-prop") given = msg.find("BudgetsScreen gives StackScreen a new options") != std::string::npos;
+    if (rule == "layout-thrash") thrash = msg.find("animate a transform") != std::string::npos && msg.find("View ×12") != std::string::npos;
+    if (rule == "views-recreated") brief = msg.find("loading placeholder") != std::string::npos;
+  }
+  CHECK(state);
+  CHECK(given);
+  CHECK(thrash);
+  CHECK(brief);
 }
 
 TEST(perf_nodes_follows_fabrics_rule_and_advises_only_safe_removals) {

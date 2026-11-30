@@ -363,6 +363,8 @@ static void perfRecordsWhyComponentsRendered() {
   CHECK(themed && (themed->cause & uitq::perf::CContext));
   CHECK(fresh && fresh->cause == uitq::perf::CMount && fresh->hosts.size() == 1 && fresh->hosts[0] == 70);
   CHECK(!find("Still") && !find("Inner") && !find("App"));  // not rendered / bailed out
+  // Where the update started: the outermost components that rendered (App did not).
+  CHECK((s.renders[0].origins == std::vector<std::string>{"Row", "Counter", "Themed"}));
   // Off: nothing is recorded, and a throwing recorder never reaches React.
   uitq::perf::setOn(*e.rt, false);
   e.eval("hook.onCommitFiberRoot(1, fiberRoot);");

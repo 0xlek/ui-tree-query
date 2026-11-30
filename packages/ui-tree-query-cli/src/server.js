@@ -427,8 +427,8 @@ function createServer({ port = 8347, host = '127.0.0.1', timeoutMs = 10000, log 
   async function report(meta, extra = {}) {
     const { text, count } = sessions.chunksText(meta.id);
     const r = count ? await analyze(text) : { ok: true, tag: meta.tag, durationMs: 0, running: meta.state === 'recording', interactions: [], findings: [], commits: 0, reactCommits: 0, renders: 0 };
-    const out = { ...r, ok: true, session: meta.id, state: meta.state, chunks: count, ...extra };
-    if (out.missingChunks || extra.pendingOnDevice) out.incomplete = true;
+    const out = { restarts: [], missingChunks: 0, ...r, ok: true, session: meta.id, state: meta.state, chunks: count, pendingOnDevice: false, ...extra };
+    out.incomplete = !!(out.missingChunks || out.pendingOnDevice);
     return out;
   }
 
@@ -462,6 +462,7 @@ function createServer({ port = 8347, host = '127.0.0.1', timeoutMs = 10000, log 
       if (meta.state === 'recording' && connected(app)) extra = await flush(app, meta.id);
       return perfReply(app || null, await report(sessions.read(meta.id) || meta, extra), started);
     }
+    if (action === 'stop') return perfStop(selector, p, started);
     const device = registry.resolve(selector);
     if (action === 'start') {
       const prev = sessions.active(device.id);
@@ -479,29 +480,57 @@ function createServer({ port = 8347, host = '127.0.0.1', timeoutMs = 10000, log 
       }
       return { ...res, result: { ...r, session: meta.id } };
     }
-    if (action === 'stop') {
-      const res = await send(device, 'perf', { action: 'stop' });
-      const r = res.result || {};
-      if (r.ok === false) return res;
-      const id = r.session || (sessions.active(device.id) || {}).id;
-      const meta = id && sessions.read(id);
-      if (!meta) return { ...res, result: { ...r, ok: true, action: 'stop', wasRecording: false } };
-      let finalArrived = meta.state === 'stopped';
-      if (!finalArrived) {
-        if (meta.state === 'recording') sessions.update(meta.id, { state: 'stopping' });
-        finalArrived = await sessions.waitFor((sid, chunk) => sid === meta.id && chunk.final, PERF_STOP_WAIT_MS);
-      }
-      // Ended here even when the app's last chunks are still on the device: they arrive later.
-      if (!finalArrived) sessions.update(meta.id, { state: 'stopped', stoppedAt: new Date().toISOString() });
-      const rep = await report(sessions.read(meta.id), finalArrived ? {} : { pendingOnDevice: true });
-      return { ...res, result: { ...rep, action: 'stop', wasRecording: r.wasRecording !== false } };
-    }
     if (action === 'status') {
       const res = await send(device, 'perf', { action: 'status' });
       const meta = sessions.active(device.id);
       return { ...res, result: { ...(res.result || {}), ...(meta ? { session: meta.id, state: meta.state } : {}) } };
     }
     return send(device, 'perf', p);  // mark
+  }
+
+  /**
+   * Stops a recording: the device's (by selector) or a session's (by id). The session is ended here even
+   * when the app is closed or unreachable: what it still holds arrives when it connects again, and the
+   * app then ends its recording (the acknowledgement says the session stopped).
+   */
+  async function perfStop(selector, p, started) {
+    let meta = p.session ? sessions.find(p.session) : null;
+    if (p.session && !meta) throw httpError(404, `No perf session "${p.session}"`);
+    const device = meta ? registry.records.get(meta.device) || null : deviceOf(selector);
+    if (!meta && device) meta = sessions.active(device.id);
+    if (!meta && !device) {
+      const open = sessions.list().filter((x) => x.state === 'recording' || x.state === 'stopping');
+      if (open.length === 1) meta = open[0];
+    }
+    let r = {};
+    let res = null;
+    let reached = false;
+    if (connected(device)) {
+      try {
+        res = await send(device, 'perf', { action: 'stop' });
+        r = res.result || {};
+        reached = true;
+      } catch {
+        // Gone meanwhile: ended here, like a closed app.
+      }
+      if (reached && r.ok === false) return res;
+      if (reached && r.session && (!meta || r.session === meta.id || !p.session)) meta = sessions.read(r.session) || meta;
+    }
+    if (!meta || !['recording', 'stopping', 'adopted', 'stopped'].includes(meta.state) || (meta.state === 'stopped' && !reached)) {
+      if (!device && !meta) throw httpError(404, 'No perf session is recording');
+      const result = { ok: true, action: 'stop', wasRecording: false, ...(device ? {} : { device: meta && meta.device }) };
+      return res ? { ...res, result: { ...r, ...result } } : perfReply(device, result, started);
+    }
+    let finalArrived = !!meta.final;
+    if (!finalArrived && reached) {
+      if (meta.state === 'recording') sessions.update(meta.id, { state: 'stopping' });
+      finalArrived = await sessions.waitFor((sid, chunk) => sid === meta.id && chunk.final, PERF_STOP_WAIT_MS);
+    }
+    // Ended here even when the app's last chunks are still on the device: they arrive later.
+    if (!finalArrived) sessions.update(meta.id, { state: 'stopped', stoppedAt: new Date().toISOString() });
+    const rep = await report(sessions.read(meta.id), finalArrived ? {} : { pendingOnDevice: true });
+    const result = { ...rep, action: 'stop', wasRecording: reached ? r.wasRecording !== false : true };
+    return res ? { ...res, result } : perfReply(device, { ...result, device: device ? device.id : meta.device }, started);
   }
 
   /** Asks the app to write what it recorded so far, then waits until that chunk is stored here. */

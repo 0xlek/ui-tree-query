@@ -43,7 +43,7 @@ async function query({ port, device, cmd, params, waitMs }) {
   await server.listen();
   try {
     // Stored perf sessions are read without an app.
-    if (cmd === 'perf' && params && ['list', 'dump', 'rm'].includes(params.action)) return await server.request(device, cmd, params);
+    if (cmd === 'perf' && params && (['list', 'dump', 'rm'].includes(params.action) || (params.action === 'stop' && params.session))) return await server.request(device, cmd, params);
     const id = await server.waitForDevice(device, waitMs);
     return await server.request(id, cmd, params);
   } finally {

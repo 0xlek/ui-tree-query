@@ -165,6 +165,7 @@ uint32_t gProc = 0;
 uint64_t gSeq = 0;
 double gChunkT0 = 0;
 std::string gBegins;      // what the next chunk opens: "start", "restart", "reload"
+double gBeganT = -1;      // when that happened
 double gStopT = -1;       // stop was asked: the next chunk is the final one
 uint64_t gFlushAsked = 0, gFlushDone = 0;
 std::string gLast;        // the last chunk written: {"session","proc","seq"}
@@ -256,6 +257,7 @@ void drainOnce() {
     c.tag = gTag;
     c.proc = gProc;
     c.begins = gBegins;
+    c.beganT = gBeganT;
     final = gStopT >= 0;
     c.final = final;
     c.stopT = gStopT;
@@ -279,6 +281,7 @@ void drainOnce() {
     c.seq = gSeq++;
     gChunkT0 = now;
     gBegins.clear();
+    gBeganT = -1;
   }
   spool().write(c);
   std::lock_guard<std::mutex> lock(gMu);
@@ -347,6 +350,7 @@ Json beginLocked(jsi::Runtime &rt, const std::string &session, const std::string
   gProc = proc;
   gSeq = 0;
   gBegins = begins;
+  gBeganT = pf::nowMs();
   gStopT = -1;
   gChunkT0 = pf::nowMs();
   pf::setProc(proc);
@@ -423,6 +427,7 @@ extern "C" char *UiTreeQueryPerfCommand(void *runtime, const char *params) {
         recorder().reloaded();
         unregisterLocked();
         gBegins = "reload";
+        gBeganT = pf::nowMs();
         auto [renders, fabric] = installLocked(rt);
         out.set("resumed", Json::string("reload"));
         out.set("session", Json::string(gSession));

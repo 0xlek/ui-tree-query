@@ -7,6 +7,7 @@
 #include "PerfJsi.hpp"
 #include "Perf.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <optional>
 #include <string>
@@ -195,10 +196,10 @@ class Recorder {
       int tag = ci.isNumber() ? num(ci) : num(read(ci, n_.containerTag));
       if (tag >= 0) rc.surface = tag;
     }
-    struct Entry { jsi::Value fiber; std::string owner; int parent; bool memo; };
+    struct Entry { jsi::Value fiber; std::string owner; int parent; bool memo; bool work; };
     std::vector<Entry> stack;
     jsi::Value top = read(fiberRoot, n_.current);
-    if (top.isObject()) stack.push_back({std::move(top), "", -1, false});
+    if (top.isObject()) stack.push_back({std::move(top), "", -1, false, false});
     size_t visited = 0;
     while (!stack.empty()) {
       if (visited++ >= kMaxFibers) {
@@ -214,6 +215,7 @@ class Recorder {
       int parent = e.parent;
       bool memo = false;  // what this fiber passes to its child
       bool composite = isComposite(kind);
+      bool work = e.work;  // a component around it rendered in this commit
       // React.memo with a compare function or around forwardRef is its own fiber (14) that renders
       // the inner component: the inner fiber is the render; it is marked as inside memo.
       if (kind == 14) {
@@ -227,6 +229,12 @@ class Recorder {
         // React Native's own components are passed through: their renders belong to the app's
         // component around them (which is what rendered them).
         composite = !isBuiltinComponent(type);
+        // The outermost component that rendered: where this commit's update started (an app
+        // component's state, a navigator's, or an animation wrapper pushing values to React).
+        if (!work && alt.isObject() && (num(read(f, n_.flags), 0) & 1)) {
+          work = true;
+          if (rc.origins.size() < 8 && std::find(rc.origins.begin(), rc.origins.end(), type) == rc.origins.end()) rc.origins.push_back(type);
+        }
       }
       if (composite) {
         if (!alt.isObject()) {
@@ -287,7 +295,7 @@ class Recorder {
         kids.push_back(std::move(child));
         child = std::move(sib);
       }
-      for (size_t i = kids.size(); i-- > 0;) stack.push_back({std::move(kids[i]), owner, parent, memo});
+      for (size_t i = kids.size(); i-- > 0;) stack.push_back({std::move(kids[i]), owner, parent, memo, work});
     }
     rc.walkMs = nowMs() - t0;
     // Kept even when nothing rendered: its JS-thread time sits inside that commit's span to the screen.

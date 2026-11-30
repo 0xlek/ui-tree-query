@@ -58,7 +58,9 @@ test('chunks are acknowledged after they are stored; a stop whose final chunk ne
   setTimeout(() => send(chunk(session, 0, 1)), 100);
   const dump = await dumping;
   assert.equal(dump.result.chunks, 2);
-  assert.equal(dump.result.incomplete, undefined);
+  assert.equal(dump.result.incomplete, false);
+  assert.deepEqual(dump.result.restarts, []);
+  assert.equal(dump.result.missingChunks, 0);
   await new Promise((r) => setTimeout(r, 50));
   assert.deepEqual(acks.map((a) => a.seq), [0, 0, 1]);
   assert.ok(acks.every((a) => !a.stop));
@@ -80,4 +82,50 @@ test('chunks are acknowledged after they are stored; a stop whose final chunk ne
   const offline = await server.request(undefined, 'perf', { action: 'dump', session: session.slice(0, 12) });
   assert.equal(offline.result.chunks, 3);
   await assert.rejects(server.request(undefined, 'perf', { action: 'dump', session: 'p-1999' }), /No perf session/);
+});
+
+test('stop ends a session whose app is closed: by device or by session id, incomplete, and the app ends it when it is back', async (t) => {
+  const { server, port } = await startServer({ analyze: async () => ({ ok: true, tag: 't', interactions: [], findings: [] }) });
+  t.after(() => server.close());
+  let session;
+  const acks = [];
+  const handler = (m) => {
+    if (m.type === 'perfAck') return void acks.push(m);
+    const ok = (result) => ({ type: 'response', id: m.id, ok: true, result });
+    if (m.cmd === 'perf' && m.params.action === 'start') {
+      session = m.params.session;
+      return ok({ ok: true, action: 'start', session, renders: true, commits: true });
+    }
+    return ok({});
+  };
+  let app = await fakeApp(port, hello(), handler);
+  await connectedCount(server, 1);
+  const device = (await server.request(undefined, 'perf', { action: 'start' })).device;
+  app.send(JSON.stringify({ type: 'perfChunk', chunk: chunk(session, 0, 0) }));
+  await new Promise((r) => setTimeout(r, 50));
+  app.close();
+  await connectedCount(server, 0);
+  // By device: the app is gone, the session ends here at once.
+  const stop = await server.request(device, 'perf', { action: 'stop' });
+  assert.equal(stop.result.wasRecording, true);
+  assert.equal(stop.result.incomplete, true);
+  assert.equal(stop.result.pendingOnDevice, true);
+  assert.equal(stop.result.session, session);
+  assert.equal(server.sessions.read(session).state, 'stopped');
+  // Again: nothing is recording any more.
+  const again = await server.request(device, 'perf', { action: 'stop' });
+  assert.equal(again.result.wasRecording, false);
+  // The app comes back and sends what it held (a restart): it is told to end its recording.
+  app = await fakeApp(port, hello(), handler);
+  t.after(() => app.close());
+  await connectedCount(server, 1);
+  app.send(JSON.stringify({ type: 'perfChunk', chunk: chunk(session, 1, 0, { begins: 'restart' }) }));
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(acks.at(-1).stop, true);
+  // By session id, with no app at all: a second recording, stopped by its id.
+  const other = server.sessions.create({ tag: 'x', device: 'android-gone' });
+  const byId = await server.request(undefined, 'perf', { action: 'stop', session: other.id });
+  assert.equal(byId.result.session, other.id);
+  assert.equal(byId.result.incomplete, true);
+  assert.equal(server.sessions.read(other.id).state, 'stopped');
 });

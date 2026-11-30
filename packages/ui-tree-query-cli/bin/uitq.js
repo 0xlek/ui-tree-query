@@ -146,8 +146,9 @@ Commands
                 uitq perf start [tag]     record React renders (which components, why: mounted, props,
                                           state, context, parent) and Fabric commits / mounts natively
                 uitq tap|press|swipe|...  each action is an interaction in the report
-                uitq perf stop            stop and print the report (exit 1 with warnings, 2 when
-                                          part of the recording is still on the device)
+                uitq perf stop [session]  stop and print the report (exit 1 with warnings, 2 when
+                                          part of the recording is still on the device); works with
+                                          the app closed: what it still holds arrives when it connects
                 uitq perf dump [session] [--all] [--json]   the report so far (while recording too);
                                           works with the app closed: sessions are stored by the server
                                           (UITQ_HOME/perf), streamed by the app as it records, and
@@ -398,7 +399,7 @@ async function main() {
       const res = await query({ port, device, cmd: 'perfnodes', params: { visibleOnly: false }, waitMs });
       if (o.json) return console.log(JSON.stringify(res, null, 2));
       if (res.ok === false || (res.result && res.result.error)) throw new Error(res.error || res.result.error);
-      return console.log(perfFmt.nodes(res, format.c));
+      return console.log(perfFmt.nodes(res, format.c, { all: o.all }));
     }
     if (action === 'mark') {
       const st = await query({ port, device, cmd: 'perf', params: { action: 'status' }, waitMs });
@@ -406,7 +407,7 @@ async function main() {
     }
     const params = { action };
     if (action === 'start' && positionals[2]) params.tag = positionals[2];
-    if ((action === 'dump' || action === 'rm') && positionals[2]) params.session = positionals[2];
+    if ((action === 'dump' || action === 'rm' || action === 'stop') && positionals[2]) params.session = positionals[2];
     if (action === 'rm' && !params.session) throw new Error('Usage: uitq perf rm <session>');
     if (action === 'start' && o.force) params.force = true;
     if (action === 'mark') {
