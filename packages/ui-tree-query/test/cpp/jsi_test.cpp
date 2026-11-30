@@ -349,7 +349,7 @@ static void perfRecordsWhyComponentsRendered() {
   uitq::perf::setOn(*e.rt, true);
   e.eval("hook.onCommitFiberRoot(1, fiberRoot);");
   CHECK(e.num("calls") == 1);  // the app's own callback still runs
-  uitq::perf::Session s = uitq::perf::snapshot();
+  uitq::perf::Batch s = uitq::perf::takeBatch();
   CHECK(s.renders.size() == 1);
   if (s.renders.size() != 1) return;
   auto find = [&](const char *type) -> const uitq::perf::Render * {
@@ -366,7 +366,7 @@ static void perfRecordsWhyComponentsRendered() {
   // Off: nothing is recorded, and a throwing recorder never reaches React.
   uitq::perf::setOn(*e.rt, false);
   e.eval("hook.onCommitFiberRoot(1, fiberRoot);");
-  CHECK(uitq::perf::snapshot().renders.size() == 1);
+  CHECK(uitq::perf::takeBatch().renders.empty());
   uitq::perf::setOn(*e.rt, true);
   e.eval("hook.onCommitFiberRoot(1, { get current() { throw new Error('x'); } });");
   CHECK(e.num("calls") == 3);
@@ -393,7 +393,7 @@ static void perfMemoIsOneRender() {
   CHECK(uitq::perf::installJsi(*e.rt));
   uitq::perf::setOn(*e.rt, true);
   e.eval("hook.onCommitFiberRoot(1, fiberRoot);");
-  auto s = uitq::perf::snapshot();
+  auto s = uitq::perf::takeBatch();
   CHECK(s.renders.size() == 1 && s.renders[0].renders.size() == 1);
   if (s.renders.size() == 1 && s.renders[0].renders.size() == 1) {
     auto &r = s.renders[0].renders[0];

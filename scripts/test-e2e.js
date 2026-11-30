@@ -19,6 +19,7 @@ const gestures = require(path.join(__dirname, '../packages/ui-tree-query-cli/src
 const PORT = Number(process.env.PORT || 8347);
 // Other apps with the module may be connected too; select by app name and platform together.
 const APP = 'ui-tree-query-example';
+const BUNDLE = 'expo.modules.uitreequery.example';
 const platforms = process.argv.slice(2).length ? process.argv.slice(2) : ['ios', 'android'];
 
 // Verdicts that do not depend on screen size.
@@ -975,6 +976,80 @@ async function main() {
         assert.ok(f1 - f0 > 100, `the swipe itself moved ${f1 - f0}`);
         assert.ok(f2 - f1 > 30, `after release it moved ${f2 - f1}`);
       });
+
+      // perf across an app restart: the server holds the session; the restarted app resumes it.
+      // Needs the device to restart the app on: IOS_UDID (simulator) / ANDROID_SERIAL (emulator).
+      const target = platform === 'ios' ? process.env.IOS_UDID : process.env.ANDROID_SERIAL;
+      if (target) {
+        const { execFileSync: x } = require('child_process');
+        const restart = () => {
+          if (platform === 'ios') {
+            x('xcrun', ['simctl', 'terminate', target, BUNDLE], { stdio: 'ignore' });
+            x('xcrun', ['simctl', 'launch', target, BUNDLE], { stdio: 'ignore' });
+          } else {
+            x('adb', ['-s', target, 'shell', 'am', 'force-stop', BUNDLE], { stdio: 'ignore' });
+            x('adb', ['-s', target, 'shell', 'am', 'start', '-n', `${BUNDLE}/.MainActivity`], { stdio: 'ignore' });
+          }
+        };
+        const waitForJs = async () => {
+          for (let i = 0; i < 60; i++) {
+            await sleep(500);
+            try {
+              const r = await run(platform, 'testids', {});
+              if (r.ok && r.result && !r.result.error && JSON.stringify(r.result).includes('"main"')) return true;
+            } catch {
+              // Not connected again yet.
+            }
+          }
+          return false;
+        };
+        // press-direct into view, from the top of the list (the app starts there after a restart).
+        const showButton = async () => {
+          await run(platform, 'scroll', { testID: 'main', to: 'start' });
+          await sleep(400);
+          const b = (await run(platform, 'measure', { visibleOnly: false, match: { testID: 'press-direct' } })).result.joined[0];
+          const m = await mainOf();
+          await run(platform, 'scroll', { testID: 'main', y: Math.max(0, b.native.screenFrame.y - m.native.screenFrame.y - 120) });
+          await sleep(400);
+        };
+        await showButton();
+        const rStart = cli('perf', 'start', 'restart');
+        const session = (rStart.out.match(/session (p-[0-9a-f-]+)/) || [])[1];
+        const tap1 = cli('tap', 'press-direct');
+        await sleep(500);
+        restart();
+        const back = await waitForJs();
+        await sleep(1500);
+        await showButton();
+        const tap2 = cli('tap', 'press-direct');
+        await sleep(500);
+        const rStop = cli('perf', 'stop', '--json');
+        const rDump = cli('perf', 'dump', session || 'none', '--json');
+        await run(platform, 'scroll', { testID: 'main', to: 'start' });
+        check(`${platform}: perf goes on after the app restarts: one session on the server, both taps, the restart said`, () => {
+          assert.equal(rStart.code, 0, rStart.out);
+          assert.ok(session, rStart.out);
+          assert.ok(back, 'the app did not come back');
+          assert.equal(tap1.code, 0, tap1.out);
+          assert.equal(tap2.code, 0, tap2.out);
+          const rep = JSON.parse(rStop.out).result;
+          assert.equal(rep.session, session, rStop.out.slice(0, 300));
+          assert.ok(!rep.incomplete, JSON.stringify({ pending: rep.pendingOnDevice, missing: rep.missingChunks }));
+          const labels = rep.interactions.map((i) => i.label);
+          assert.equal(labels.filter((l) => l === 'tap press-direct').length, 2, JSON.stringify(labels));
+          assert.ok(labels.indexOf('app restarted, recording resumed') > labels.indexOf('tap press-direct'), JSON.stringify(labels));
+          assert.equal((rep.restarts || []).length, 1, JSON.stringify(rep.restarts));
+          assert.ok(rep.restarts[0].downMs > 0, JSON.stringify(rep.restarts));
+          const after = rep.interactions.filter((i) => i.label === 'tap press-direct').pop();
+          assert.ok(after.reactCommits >= 1 && (after.mutations.update || 0) >= 1, JSON.stringify(after));
+          // React renders are recorded after the restart too (the recorder is installed once React is).
+          assert.ok(after.renders >= 1 && after.components.some((c) => c.causes.state), JSON.stringify(after.components));
+          const again = JSON.parse(rDump.out).result;  // the stored session, read again
+          assert.equal(again.interactions.length, rep.interactions.length);
+        });
+      } else {
+        console.log(`skip  ${platform}: perf across an app restart (set ${platform === 'ios' ? 'IOS_UDID' : 'ANDROID_SERIAL'})`);
+      }
     }
     if (results.ios && results.android) {
       check('ios and android agree on every platform-independent verdict', () => {

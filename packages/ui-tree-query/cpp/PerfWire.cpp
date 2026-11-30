@@ -1,0 +1,305 @@
+#include "PerfWire.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <set>
+#include <stdexcept>
+#include <unordered_set>
+
+namespace uitq::perf {
+
+namespace {
+
+Json num(double v) { return Json::number(v); }
+
+double getNum(const Json &o, const char *k, double d = 0) {
+  const Json *v = o.get(k);
+  return v && v->isNum() && std::isfinite(v->n) ? v->n : d;
+}
+
+std::string getStr(const Json &o, const char *k) {
+  const Json *v = o.get(k);
+  return v && v->isStr() ? v->s : std::string();
+}
+
+bool getBool(const Json &o, const char *k) {
+  const Json *v = o.get(k);
+  return v && v->t == Json::T::Bool && v->b;
+}
+
+const std::vector<Json> &getArr(const Json &o, const char *k) {
+  static const std::vector<Json> none;
+  const Json *v = o.get(k);
+  return v && v->isArr() ? v->a : none;
+}
+
+Json ints(const std::vector<int> &v) {
+  Json a = Json::array();
+  for (int x : v) a.push(num(x));
+  return a;
+}
+
+std::vector<int> intsOf(const std::vector<Json> &a) {
+  std::vector<int> out;
+  for (auto &x : a) {
+    if (x.isNum() && std::isfinite(x.n)) out.push_back(int(x.n));
+  }
+  return out;
+}
+
+Json renderJson(const Render &r) {
+  Json o = Json::object();
+  o.set("y", Json::string(r.type));
+  if (!r.owner.empty()) o.set("o", Json::string(r.owner));
+  o.set("k", num(r.kind));
+  o.set("c", num(r.cause));
+  if (!r.keys.empty()) {
+    Json k = Json::array();
+    for (auto &x : r.keys) k.push(Json::string(x));
+    o.set("p", std::move(k));
+  }
+  if (!r.hosts.empty()) o.set("h", ints(r.hosts));
+  if (r.actualMs >= 0) o.set("a", num(r.actualMs));
+  if (r.selfMs >= 0) o.set("s", num(r.selfMs));
+  if (r.parent >= 0) o.set("u", num(r.parent));
+  if (r.memo) o.set("m", Json::boolean(true));
+  return o;
+}
+
+Render renderOf(const Json &o) {
+  Render r;
+  r.type = getStr(o, "y");
+  r.owner = getStr(o, "o");
+  r.kind = int(getNum(o, "k"));
+  r.cause = uint8_t(getNum(o, "c"));
+  for (auto &k : getArr(o, "p")) {
+    if (k.isStr()) r.keys.push_back(k.s);
+  }
+  r.hosts = intsOf(getArr(o, "h"));
+  r.actualMs = getNum(o, "a", -1);
+  r.selfMs = getNum(o, "s", -1);
+  r.parent = int(getNum(o, "u", -1));
+  r.memo = getBool(o, "m");
+  return r;
+}
+
+Json commitJson(const Commit &c) {
+  Json o = Json::object();
+  o.set("t0", num(c.t0));
+  o.set("t1", num(c.t1));
+  o.set("mt", num(c.mountT));
+  o.set("sf", num(c.surface));
+  o.set("src", num(c.source));
+  o.set("af", num(double(c.affected)));
+  o.set("cl", num(double(c.cloned)));
+  o.set("n", num(double(c.nodes)));
+  Json ms = Json::array();
+  for (auto &m : c.mutations) {
+    Json e = Json::array();
+    e.push(num(m.type));
+    e.push(num(m.tag));
+    e.push(num(m.parent));
+    e.push(Json::string(m.component));
+    e.push(num(m.what));
+    ms.push(std::move(e));
+  }
+  o.set("m", std::move(ms));
+  o.set("tc", ints(c.touched));
+  o.set("tq", ints(c.touchedContent));
+  return o;
+}
+
+Commit commitOf(const Json &o) {
+  Commit c;
+  c.t0 = getNum(o, "t0");
+  c.t1 = getNum(o, "t1");
+  c.mountT = getNum(o, "mt", -1);
+  c.surface = int(getNum(o, "sf"));
+  c.source = int(getNum(o, "src"));
+  c.affected = size_t(std::max(0.0, getNum(o, "af")));
+  c.cloned = size_t(std::max(0.0, getNum(o, "cl")));
+  c.nodes = size_t(std::max(0.0, getNum(o, "n")));
+  for (auto &e : getArr(o, "m")) {
+    if (!e.isArr() || e.a.size() < 5) continue;
+    Mutation m;
+    m.type = uint8_t(e.a[0].isNum() ? e.a[0].n : 0);
+    m.tag = int(e.a[1].isNum() ? e.a[1].n : 0);
+    m.parent = int(e.a[2].isNum() ? e.a[2].n : -1);
+    m.component = e.a[3].isStr() ? e.a[3].s : "";
+    m.what = uint8_t(e.a[4].isNum() ? e.a[4].n : 0);
+    c.mutations.push_back(std::move(m));
+  }
+  c.touched = intsOf(getArr(o, "tc"));
+  c.touchedContent = intsOf(getArr(o, "tq"));
+  return c;
+}
+
+} // namespace
+
+Json toJson(const Chunk &c) {
+  Json o = Json::object();
+  o.set("v", num(1));
+  o.set("session", Json::string(c.session));
+  o.set("tag", Json::string(c.tag));
+  o.set("proc", num(c.proc));
+  o.set("seq", num(double(c.seq)));
+  o.set("t0", num(c.t0));
+  o.set("t1", num(c.t1));
+  o.set("wall", num(c.wall));
+  if (!c.begins.empty()) o.set("begins", Json::string(c.begins));
+  if (c.final) {
+    o.set("final", Json::boolean(true));
+    o.set("stopT", num(c.stopT));
+  }
+  if (c.truncated) o.set("truncated", Json::boolean(true));
+  if (c.dropped) o.set("dropped", num(double(c.dropped)));
+  Json marks = Json::array();
+  for (auto &m : c.marks) {
+    Json e = Json::array();
+    e.push(num(m.t));
+    e.push(Json::string(m.what));
+    e.push(num(double(m.id)));
+    marks.push(std::move(e));
+  }
+  o.set("marks", std::move(marks));
+  Json un = Json::array();
+  for (auto id : c.unmarks) un.push(num(double(id)));
+  o.set("unmarks", std::move(un));
+  Json rs = Json::array();
+  for (auto &rc : c.renders) {
+    Json e = Json::object();
+    e.set("t", num(rc.t));
+    e.set("sf", num(rc.surface));
+    e.set("w", num(rc.walkMs));
+    if (rc.truncated) e.set("x", Json::boolean(true));
+    Json list = Json::array();
+    for (auto &r : rc.renders) list.push(renderJson(r));
+    e.set("r", std::move(list));
+    rs.push(std::move(e));
+  }
+  o.set("renders", std::move(rs));
+  Json cs = Json::array();
+  for (auto &cm : c.commits) cs.push(commitJson(cm));
+  o.set("commits", std::move(cs));
+  return o;
+}
+
+Chunk chunkFromJson(const Json &o) {
+  if (!o.isObj() || getNum(o, "v") != 1) throw std::runtime_error("not a perf chunk (v1)");
+  Chunk c;
+  c.session = getStr(o, "session");
+  if (c.session.empty()) throw std::runtime_error("perf chunk without a session");
+  c.tag = getStr(o, "tag");
+  double proc = getNum(o, "proc", -1), seq = getNum(o, "seq", -1);
+  if (proc < 0 || seq < 0 || proc > 1e6 || seq > 1e12) throw std::runtime_error("perf chunk without proc / seq");
+  c.proc = uint32_t(proc);
+  c.seq = uint64_t(seq);
+  c.t0 = getNum(o, "t0");
+  c.t1 = getNum(o, "t1");
+  c.wall = getNum(o, "wall");
+  c.begins = getStr(o, "begins");
+  c.final = getBool(o, "final");
+  c.stopT = getNum(o, "stopT", -1);
+  c.truncated = getBool(o, "truncated");
+  c.dropped = uint64_t(std::max(0.0, getNum(o, "dropped")));
+  for (auto &e : getArr(o, "marks")) {
+    if (!e.isArr() || e.a.size() < 3 || !e.a[0].isNum() || !e.a[1].isStr() || !e.a[2].isNum()) continue;
+    c.marks.push_back({e.a[0].n, e.a[1].s, uint64_t(std::max(0.0, e.a[2].n))});
+  }
+  for (auto &e : getArr(o, "unmarks")) {
+    if (e.isNum() && e.n >= 0) c.unmarks.push_back(uint64_t(e.n));
+  }
+  for (auto &e : getArr(o, "renders")) {
+    if (!e.isObj()) continue;
+    RenderCommit rc;
+    rc.t = getNum(e, "t");
+    rc.surface = int(getNum(e, "sf", -1));
+    rc.walkMs = getNum(e, "w");
+    rc.truncated = getBool(e, "x");
+    for (auto &r : getArr(e, "r")) {
+      if (r.isObj()) rc.renders.push_back(renderOf(r));
+    }
+    c.renders.push_back(std::move(rc));
+  }
+  for (auto &e : getArr(o, "commits")) {
+    if (e.isObj()) c.commits.push_back(commitOf(e));
+  }
+  return c;
+}
+
+Session assemble(std::vector<Chunk> chunks, uint64_t *gaps) {
+  std::sort(chunks.begin(), chunks.end(), [](const Chunk &a, const Chunk &b) { return a.proc != b.proc ? a.proc < b.proc : a.seq < b.seq; });
+  chunks.erase(std::unique(chunks.begin(), chunks.end(), [](const Chunk &a, const Chunk &b) { return a.proc == b.proc && a.seq == b.seq; }), chunks.end());
+  Session s;
+  uint64_t missing = 0;
+  if (chunks.empty()) {
+    if (gaps) *gaps = 0;
+    return s;
+  }
+  s.tag = chunks.front().tag;
+  std::unordered_set<uint64_t> unmarked;
+  for (auto &c : chunks) {
+    for (auto id : c.unmarks) unmarked.insert(id);
+  }
+  double shift = 0;
+  double endShifted = 0, endWall = 0;
+  bool first = true, final = false;
+  long lastProc = -1;
+  uint64_t expect = 0;
+  for (auto &c : chunks) {
+    if (long(c.proc) != lastProc) {
+      // A new process: its clock restarts; its times follow the previous process's.
+      if (!first) {
+        shift = endShifted + 1 - c.t0;
+        double downMs = std::max(0.0, (c.wall - (c.t1 - c.t0)) - endWall);
+        s.restarts.push_back({c.t0 + shift, downMs, "restart"});
+        s.marks.push_back({c.t0 + shift, "app restarted, recording resumed", 0});
+      } else {
+        s.start = c.t0;
+      }
+      if (c.seq != 0) missing += c.seq;
+      lastProc = long(c.proc);
+      expect = c.seq + 1;
+    } else {
+      if (c.seq > expect) missing += c.seq - expect;
+      expect = c.seq + 1;
+      if (c.begins == "reload") {
+        s.restarts.push_back({c.t0 + shift, std::max(0.0, c.t0 - (endShifted - shift)), "reload"});
+        s.marks.push_back({c.t0 + shift, "app reloaded, recording resumed", 0});
+      }
+    }
+    missing += c.dropped;
+    first = false;
+    if (c.truncated) s.truncated = true;
+    for (auto &m : c.marks) {
+      if (!unmarked.count(m.id)) s.marks.push_back({m.t + shift, m.what, m.id});
+    }
+    for (auto &rc : c.renders) {
+      RenderCommit r = rc;
+      r.t += shift;
+      if (r.truncated) s.truncated = true;
+      s.renders.push_back(std::move(r));
+    }
+    for (auto &cm : c.commits) {
+      Commit k = cm;
+      k.t0 += shift;
+      k.t1 += shift;
+      if (k.mountT >= 0) k.mountT += shift;
+      s.commits.push_back(std::move(k));
+    }
+    endShifted = std::max(endShifted, c.t1 + shift);
+    endWall = c.wall;
+    if (c.final) {
+      final = true;
+      s.stop = (c.stopT >= 0 ? c.stopT : c.t1) + shift;
+    }
+  }
+  s.running = !final;
+  if (!final) s.stop = endShifted;
+  std::sort(s.commits.begin(), s.commits.end(), [](const Commit &a, const Commit &b) { return a.t0 < b.t0; });
+  std::sort(s.renders.begin(), s.renders.end(), [](const RenderCommit &a, const RenderCommit &b) { return a.t < b.t; });
+  if (gaps) *gaps = missing;
+  return s;
+}
+
+} // namespace uitq::perf

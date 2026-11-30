@@ -29,6 +29,9 @@ add_library(uitreequery SHARED
   ../cpp/ReactWalk.cpp
   ../cpp/FiberWalk.cpp
   ../cpp/Perf.cpp
+  ../cpp/PerfAnalyze.cpp
+  ../cpp/PerfWire.cpp
+  ../cpp/PerfSpool.cpp
   ../cpp/PerfJsi.cpp
   ../cpp/PerfFabric.cpp
   src/main/cpp/UiTreeQueryJni.cpp

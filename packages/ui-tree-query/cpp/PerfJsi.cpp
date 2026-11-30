@@ -24,7 +24,7 @@ constexpr size_t kMaxKeys = 12;
 
 struct Ids {
   jsi::PropNameID tag, child, sibling, alternate, flags, memoizedProps, memoizedState, next, queue, dependencies, firstContext,
-      memoizedValue, type, displayName, name, render, stateNode, canonical, nativeTag, actualDuration, current, debugOwner, containerInfo,
+      memoizedValue, type, displayName, name, render, stateNode, canonical, nativeTag, actualDuration, selfBaseDuration, current, debugOwner, containerInfo,
       containerTag;
   explicit Ids(jsi::Runtime &rt)
       : tag(jsi::PropNameID::forAscii(rt, "tag")), child(jsi::PropNameID::forAscii(rt, "child")),
@@ -37,6 +37,7 @@ struct Ids {
         name(jsi::PropNameID::forAscii(rt, "name")), render(jsi::PropNameID::forAscii(rt, "render")),
         stateNode(jsi::PropNameID::forAscii(rt, "stateNode")), canonical(jsi::PropNameID::forAscii(rt, "canonical")),
         nativeTag(jsi::PropNameID::forAscii(rt, "nativeTag")), actualDuration(jsi::PropNameID::forAscii(rt, "actualDuration")),
+        selfBaseDuration(jsi::PropNameID::forAscii(rt, "selfBaseDuration")),
         current(jsi::PropNameID::forAscii(rt, "current")), debugOwner(jsi::PropNameID::forAscii(rt, "_debugOwner")),
         containerInfo(jsi::PropNameID::forAscii(rt, "containerInfo")), containerTag(jsi::PropNameID::forAscii(rt, "containerTag")) {}
 };
@@ -258,6 +259,8 @@ class Recorder {
           if (!r.cause) r.cause = CParent;
           jsi::Value ad = read(f, n_.actualDuration);
           if (ad.isNumber() && std::isfinite(ad.getNumber()) && ad.getNumber() >= 0) r.actualMs = ad.getNumber();
+          jsi::Value sd = read(f, n_.selfBaseDuration);
+          if (sd.isNumber() && std::isfinite(sd.getNumber()) && sd.getNumber() >= 0) r.selfMs = sd.getNumber();
           r.hosts = hosts(f);
           r.parent = e.parent;
           r.memo = e.memo || kind == 15;

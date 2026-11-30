@@ -60,6 +60,7 @@ final class UiTreeQueryClient: NSObject {
       guard !self.started else { return }
       self.started = true
       TextInputs.startTracking()
+      self.startPerf()
       self.connect()
     }
   }
@@ -69,7 +70,72 @@ final class UiTreeQueryClient: NSObject {
     task = t
     t.resume()
     send(t, object: helloMessage())
+    UiTreeQueryPerfResend()
+    senderLock.lock()
+    senderTask = t
+    senderLock.unlock()
     receive(t)
+    resumePerf()
+  }
+
+  // ---- uitq perf: the C++ core writes chunks to app storage; this thread sends them, one at a time.
+  private var senderTask: URLSessionWebSocketTask?
+  private let senderLock = NSLock()
+
+  private func startPerf() {
+    let fm = FileManager.default
+    guard let support = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else { return }
+    var root = support.appendingPathComponent("uitq", isDirectory: true)
+    let dir = root.appendingPathComponent("perf", isDirectory: true)
+    try? fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication])
+    var values = URLResourceValues()
+    values.isExcludedFromBackup = true
+    try? root.setResourceValues(values)
+    UiTreeQueryPerfConfigure(dir.path)
+    let thread = Thread { [weak self] in
+      while true {
+        guard let self else { return }
+        self.senderLock.lock()
+        let live = self.senderTask
+        self.senderLock.unlock()
+        guard live != nil else {
+          Thread.sleep(forTimeInterval: 0.25)
+          continue
+        }
+        guard let out = UiTreeQueryPerfNextChunk(500) else { continue }
+        let body = String(cString: out)
+        UiTreeQueryFree(out)
+        self.senderLock.lock()
+        let t = self.senderTask
+        self.senderLock.unlock()
+        guard let t else {
+          UiTreeQueryPerfResend()
+          continue
+        }
+        t.send(.string("{\"type\":\"perfChunk\",\"chunk\":\(body)}")) { error in
+          if error != nil { UiTreeQueryPerfResend() }
+        }
+      }
+    }
+    thread.name = "uitq-perf-send"
+    thread.qualityOfService = .utility
+    thread.start()
+  }
+
+  /// start / stop / status / resume: on the JS thread (the render recorder lives in the JS runtime).
+  private func runPerf(_ json: String, done: @escaping (String) -> Void) {
+    guard let runtime = try? appContext?.runtime else { return done("{\"ok\":false,\"error\":\"JS runtime not available\"}") }
+    runtime.schedule {
+      let out: UnsafeMutablePointer<CChar>? = runtime.withUnsafePointee { UiTreeQueryPerfCommand($0, json) }
+      let body = out.map { String(cString: $0) } ?? "{\"ok\":false}"
+      if let out { UiTreeQueryFree(out) }
+      DispatchQueue.main.async { done(body) }
+    }
+  }
+
+  /// A recording stored before a restart or a JS reload goes on (does nothing otherwise).
+  func resumePerf() {
+    DispatchQueue.main.async { self.runPerf("{\"action\":\"resume\"}") { _ in } }
   }
 
   private func receive(_ t: URLSessionWebSocketTask) {
@@ -87,6 +153,9 @@ final class UiTreeQueryClient: NSObject {
           self.receive(t)
         case .failure:
           self.task = nil
+          self.senderLock.lock()
+          if self.senderTask === t { self.senderTask = nil }
+          self.senderLock.unlock()
           t.cancel()
           DispatchQueue.main.asyncAfter(deadline: .now() + 2) { self.connect() }
         }
@@ -98,6 +167,15 @@ final class UiTreeQueryClient: NSObject {
     guard let t = task,
           let data = text.data(using: .utf8),
           let req = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return }
+    if req["type"] as? String == "perfAck" {
+      // The server stored a chunk: deleted here. A recording the server ended meanwhile is stopped.
+      DispatchQueue.global(qos: .utility).async {
+        if UiTreeQueryPerfAck(text) == 1 {
+          DispatchQueue.main.async { self.runPerf("{\"action\":\"stop\"}") { _ in } }
+        }
+      }
+      return
+    }
     let id = Self.json(req["id"] ?? NSNull()) ?? "null"
     let cmd = req["cmd"] as? String ?? ""
     var params = req["params"] as? [String: Any] ?? [:]
@@ -210,33 +288,24 @@ final class UiTreeQueryClient: NSObject {
     case "screens":
       let result = Self.json(["ok": true, "screens": NativeTree.screens()]) ?? "{\"ok\":false}"
       send(t, raw: "{\"type\":\"response\",\"id\":\(id),\"ok\":true,\"platform\":\"ios\",\"result\":\(result)}")
+    case "perfflush":
+      // Writes what is recorded so far as a chunk (the drain thread's work): never on main or JS.
+      DispatchQueue.global(qos: .userInitiated).async {
+        let out = UiTreeQueryPerfFlush(2000)
+        let body = out.map { String(cString: $0) } ?? "{\"ok\":false}"
+        if let out { UiTreeQueryFree(out) }
+        self.send(t, raw: "{\"type\":\"response\",\"id\":\(id),\"ok\":true,\"platform\":\"ios\",\"result\":\(body)}")
+      }
     case "perf":
       params.removeValue(forKey: "cmd")
-      let action = params["action"] as? String ?? ""
       let reply: (String) -> Void = { [weak self] body in
         self?.send(t, raw: "{\"type\":\"response\",\"id\":\(id),\"ok\":true,\"platform\":\"ios\",\"result\":\(body)}")
       }
-      if action == "dump" {
-        // Diffing the recorded trees is real work: never on the JS or main thread.
-        DispatchQueue.global(qos: .userInitiated).async {
-          let out = UiTreeQueryPerfDump(Self.json(params) ?? "{}")
-          let body = out.map { String(cString: $0) } ?? "{\"ok\":false}"
-          if let out { UiTreeQueryFree(out) }
-          reply(body)
-        }
-      } else if action == "mark" {
+      if params["action"] as? String == "mark" {
         UiTreeQueryPerfMark((params["label"] as? String) ?? "mark")
         reply("{\"ok\":true,\"action\":\"mark\"}")
       } else {
-        // start / stop / status: on the JS thread (the render recorder lives in the JS runtime).
-        guard let runtime = try? appContext?.runtime else { return reply("{\"ok\":false,\"error\":\"JS runtime not available\"}") }
-        let json = Self.json(params) ?? "{}"
-        runtime.schedule {
-          let out: UnsafeMutablePointer<CChar>? = runtime.withUnsafePointee { UiTreeQueryPerfCommand($0, json) }
-          let body = out.map { String(cString: $0) } ?? "{\"ok\":false}"
-          if let out { UiTreeQueryFree(out) }
-          DispatchQueue.main.async { reply(body) }
-        }
+        runPerf(Self.json(params) ?? "{}", done: reply)
       }
     case "tap", "scroll", "route":
       params["action"] = cmd

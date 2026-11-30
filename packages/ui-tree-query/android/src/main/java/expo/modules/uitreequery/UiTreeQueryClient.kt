@@ -52,7 +52,58 @@ object UiTreeQueryClient {
       override fun onActivityDestroyed(a: Activity) {}
     })
     FpsMeter.activityProvider = { currentActivity() }
+    startPerf(application)
     connect()
+  }
+
+  // ---- uitq perf: the C++ core writes chunks to app storage; this thread sends them, one at a time.
+  @Volatile private var liveSocket: WebSocket? = null
+  private val ackExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
+
+  private fun startPerf(application: Application) {
+    try {
+      val dir = java.io.File(application.noBackupFilesDir, "uitq/perf")
+      dir.mkdirs()
+      UiTreeQueryCore.perfConfigure(dir.absolutePath)
+    } catch (_: Throwable) {
+      return
+    }
+    Thread({
+      while (true) {
+        if (liveSocket == null) {
+          try { Thread.sleep(250) } catch (_: InterruptedException) {}
+          continue
+        }
+        val body = try { UiTreeQueryCore.perfNextChunk(500) } catch (_: Throwable) { null } ?: continue
+        val socket = liveSocket
+        if (socket == null || !socket.send("{\"type\":\"perfChunk\",\"chunk\":$body}")) UiTreeQueryCore.perfResend()
+      }
+    }, "uitq-perf-send").apply { isDaemon = true; start() }
+  }
+
+  /** start / stop / status / resume: on the JS thread (the render recorder lives in the JS runtime). */
+  private fun runPerf(params: String, done: (String) -> Unit) {
+    val app = appContext.get()
+    val runtime = app?.runtime
+    if (runtime == null) return done("{\"ok\":false,\"error\":\"JS runtime not available\"}")
+    try {
+      runtime.schedule {
+        val body = try {
+          val ptr = (app.reactContext as? com.facebook.react.bridge.ReactContext)?.javaScriptContextHolder?.get() ?: 0L
+          if (ptr == 0L) "{\"ok\":false,\"error\":\"JS runtime not available\"}" else UiTreeQueryCore.perfCommand(ptr, params) ?: "{\"ok\":false}"
+        } catch (t: Throwable) {
+          "{\"ok\":false,\"error\":${JSONObject.quote(t.message ?: t.toString())}}"
+        }
+        main.post { done(body) }
+      }
+    } catch (t: Throwable) {
+      done("{\"ok\":false,\"error\":${JSONObject.quote(t.message ?: t.toString())}}")
+    }
+  }
+
+  /** A recording stored before a restart or a JS reload goes on (does nothing otherwise). */
+  fun resumePerf() {
+    main.post { runPerf("{\"action\":\"resume\"}") {} }
   }
 
   private fun metaData(key: String, a: Application? = app): String? {
@@ -116,6 +167,9 @@ object UiTreeQueryClient {
     ws = http.newWebSocket(req, object : WebSocketListener() {
       override fun onOpen(webSocket: WebSocket, response: Response) {
         webSocket.send(helloMessage().toString())
+        try { UiTreeQueryCore.perfResend() } catch (_: Throwable) {}
+        liveSocket = webSocket
+        resumePerf()
       }
 
       override fun onMessage(webSocket: WebSocket, text: String) {
@@ -129,6 +183,7 @@ object UiTreeQueryClient {
   }
 
   private fun retry(socket: WebSocket) {
+    if (liveSocket === socket) liveSocket = null
     main.post {
       if (ws !== socket) return@post
       ws = null
@@ -157,6 +212,14 @@ object UiTreeQueryClient {
   private fun handle(webSocket: WebSocket, text: String) {
     val socket = Replies(webSocket)
     val req = try { JSONObject(text) } catch (_: Throwable) { return }
+    if (req.optString("type") == "perfAck") {
+      // The server stored a chunk: deleted here. A recording the server ended meanwhile is stopped.
+      ackExecutor.execute {
+        val stop = try { UiTreeQueryCore.perfAck(text) } catch (_: Throwable) { 0 }
+        if (stop == 1) main.post { runPerf("{\"action\":\"stop\"}") {} }
+      }
+      return
+    }
     val id = JSONObject.wrap(req.opt("id"))?.let { if (it is String) JSONObject.quote(it) else it.toString() } ?: "null"
     val cmd = req.optString("cmd")
     val params = req.optJSONObject("params") ?: JSONObject()
@@ -312,39 +375,19 @@ object UiTreeQueryClient {
         val list = if (a == null) org.json.JSONArray() else NativeTree.screens(a)
         socket.send("{\"type\":\"response\",\"id\":$id,\"ok\":true,\"platform\":\"android\",\"result\":${JSONObject().put("ok", true).put("screens", list)}}")
       }
+      "perfflush" -> joinExecutor.execute {
+        // Writes what is recorded so far as a chunk (the drain thread's work): never on main or JS.
+        val body = try { UiTreeQueryCore.perfFlush(2000) } catch (_: Throwable) { null } ?: "{\"ok\":false}"
+        main.post { socket.send("{\"type\":\"response\",\"id\":$id,\"ok\":true,\"platform\":\"android\",\"result\":$body}") }
+      }
       "perf" -> {
         params.remove("cmd")
-        val action = params.optString("action")
         val reply = { body: String -> socket.send("{\"type\":\"response\",\"id\":$id,\"ok\":true,\"platform\":\"android\",\"result\":$body}") }
-        when (action) {
-          // Diffing the recorded trees is real work: never on the JS or main thread.
-          "dump" -> joinExecutor.execute {
-            val body = UiTreeQueryCore.perfDump(params.toString()) ?: "{\"ok\":false}"
-            main.post { reply(body) }
-          }
-          "mark" -> {
-            UiTreeQueryCore.perfMark(params.optString("label", "mark"))
-            reply("{\"ok\":true,\"action\":\"mark\"}")
-          }
-          else -> {
-            // start / stop / status: on the JS thread (the render recorder lives in the JS runtime).
-            val app = appContext.get()
-            val runtime = app?.runtime
-            if (runtime == null) reply("{\"ok\":false,\"error\":\"JS runtime not available\"}")
-            else try {
-              runtime.schedule {
-                val body = try {
-                  val ptr = (app.reactContext as? com.facebook.react.bridge.ReactContext)?.javaScriptContextHolder?.get() ?: 0L
-                  if (ptr == 0L) "{\"ok\":false,\"error\":\"JS runtime not available\"}" else UiTreeQueryCore.perfCommand(ptr, params.toString()) ?: "{\"ok\":false}"
-                } catch (t: Throwable) {
-                  "{\"ok\":false,\"error\":${JSONObject.quote(t.message ?: t.toString())}}"
-                }
-                main.post { reply(body) }
-              }
-            } catch (t: Throwable) {
-              reply("{\"ok\":false,\"error\":${JSONObject.quote(t.message ?: t.toString())}}")
-            }
-          }
+        if (params.optString("action") == "mark") {
+          UiTreeQueryCore.perfMark(params.optString("label", "mark"))
+          reply("{\"ok\":true,\"action\":\"mark\"}")
+        } else {
+          runPerf(params.toString()) { reply(it) }
         }
       }
       "tap", "scroll", "route" -> {

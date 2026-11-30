@@ -7,8 +7,13 @@
 // - Fabric commits and mounts (PerfFabric.cpp, from UIManager commit / mount hooks): timing, layout
 //   nodes affected, nodes cloned and the mutations the platform executed (computed when dumped);
 // - marks (the native touch and gesture players, the tap action): which interaction is which.
-// Recording copies a few values per event; the joins and the rules run when the recording is dumped.
-// This file and Perf.cpp are pure C++ (unit-tested); the JSI and Fabric parts live beside them.
+// Recording copies a few values per event. A background thread in the app converts each commit to
+// plain data once it reached the screen and writes what was recorded, every few hundred ms, as a
+// chunk to the app's storage (PerfSpool); the client sends chunks to the server, which stores them
+// and deletes nothing until acknowledged. The rules (PerfAnalyze.cpp) run on the server, in its
+// analyzer program, over the stored chunks (PerfWire.cpp assembles them into one Session).
+// This file, Perf.cpp, PerfAnalyze.cpp, PerfWire.cpp and PerfSpool.cpp are pure C++ (unit-tested);
+// the JSI and Fabric parts live beside them.
 #include "Json.hpp"
 
 #include <cstdint>
@@ -28,6 +33,9 @@ double nowMs();  // steady clock, shared by every source
 /// React Native's own components (View, Text, ScrollView, ...) and contexts / providers: not what an
 /// app can change, so renders are attributed to the app component around them.
 bool isBuiltinComponent(const std::string &name);
+/// Components of navigation libraries (react-navigation, expo-router, react-native-screens): their
+/// renders are real, but an app cannot change them, so they are never a finding's subject.
+bool isLibraryComponent(const std::string &name);
 
 enum Cause : uint8_t { CMount = 1, CProps = 2, CState = 4, CContext = 8, CParent = 16 };
 
@@ -38,7 +46,8 @@ struct Render {
   uint8_t cause = 0;  // Cause bits
   std::vector<std::string> keys;  // changed prop keys, each prefixed with its value type: f function, o object, p other
   std::vector<int> hosts;         // native tags of the host views it renders (nearest ones, capped)
-  double actualMs = -1;           // React's actualDuration when the build profiles
+  double actualMs = -1;           // React's actualDuration: this render including its children's
+  double selfMs = -1;             // React's selfBaseDuration: this component alone
   int parent = -1;                // index (in the same RenderCommit) of the nearest recorded component around it
   bool memo = false;              // inside React.memo: props are compared before rendering
 };
@@ -67,6 +76,7 @@ struct Commit {
   double toolMs = 0;  // uitq's own JS-thread time inside this commit's commit-to-screen span
   std::vector<Mutation> mutations;
   std::vector<int> touched;  // tags of views that changed or have a changed view inside them
+  std::vector<int> touchedContent;  // the same, leaving out updates that only moved a view (layout only)
 };
 
 struct Mark {
@@ -75,35 +85,53 @@ struct Mark {
   uint64_t id = 0;
 };
 
+/// The app restarted (a new process) or its JS reloaded while recording: recording resumed at `t`.
+struct Restart {
+  double t = 0;
+  double downMs = 0;  // how long nothing was recorded (the app was not running, or reloading)
+  std::string reason;  // "restart" or "reload"
+};
+
 struct Session {
   std::string tag;
   double start = 0, stop = -1;
+  bool running = false;
   std::vector<Mark> marks;
   std::vector<RenderCommit> renders;
   std::vector<Commit> commits;
+  std::vector<Restart> restarts;
   bool truncated = false;
-  bool reloaded = false;  // the app's JS runtime was replaced while recording
+  bool reloaded = false;  // recording could not resume after the app's JS runtime was replaced
 };
 
 /// Recording state (thread-safe). begin() clears the previous recording.
 bool active();
 void begin(const std::string &tag);
 void end();
+/// Mark ids carry the app process's number in a recording (`proc`), so ids stay unique across restarts.
+void setProc(uint32_t proc);
 /// Marks an interaction; returns its id (0 when not recording).
 uint64_t mark(const std::string &what);
-/// Takes back a mark (its action then failed).
+/// Takes back a mark (its action then failed). A mark already taken by takeBatch is taken back in
+/// the next batch (its chunk then carries the id in `unmarks`).
 void unmark(uint64_t id);
-/// The app's JS runtime was replaced while recording (kept in the recording's report).
-void setReloaded();
 void addRenders(RenderCommit &&rc);
-/// A copy of the marks and renders recorded so far (commits are added by the Fabric side at dump).
-Session snapshot();
+
+/// What was recorded since the previous call: the next chunk's marks and renders.
+struct Batch {
+  std::vector<Mark> marks;
+  std::vector<uint64_t> unmarks;
+  std::vector<RenderCommit> renders;
+  bool truncated = false;
+  bool empty() const { return marks.empty() && unmarks.empty() && renders.empty() && !truncated; }
+};
+Batch takeBatch();
 void reset();
 
 // ---- Pure helpers of the Fabric side (unit-tested) ----
 
-/// Will-commit / did-commit pairs: both run on the committing thread, so a pending commit is kept
-/// per (thread, surface). A will-commit with no did-commit (a commit that failed) stays unmatched.
+/// Will-commit / did-commit pairs: both run on the committing thread, so a pending commit (its id) is
+/// kept per (thread, surface). A will-commit with no did-commit (a commit that failed) stays unmatched.
 class CommitPairing {
  public:
   void will(uint64_t thread, int surface, size_t index) { pending_[{thread, surface}] = index; }
@@ -125,77 +153,65 @@ class CommitPairing {
 /// tag). An insert or remove also changes the view it went into or out of.
 std::vector<int> touchedTags(const std::unordered_map<int, int> &parentOf, const std::vector<Mutation> &mutations);
 
-/// Joins commits to the mount that put them on screen: a mount shows one root; commits whose own
-/// root was never mounted (coalesced into a later one) take the mount of the next commit on the
-/// same surface that was. rootIds[i] is commit i's root identity; mounts are (surface, root id, t).
-struct MountRecord {
-  int surface;
-  uintptr_t root;
-  double t;
-};
-void joinMounts(std::vector<Commit> &commits, const std::vector<uintptr_t> &rootIds, const std::vector<MountRecord> &mounts);
-
 /// uitq's own JS-thread time inside each commit's commit-to-screen span: the render recorder runs in
 /// the JS task that committed, before the mount, so only the first walk after the commit counts.
 void attributeToolTime(Session &s);
 
 /// The Fabric side's recording, without Fabric types (unit-tested): commits with their old and new
-/// trees (opaque here), mounts, the will / did pairing, and the recording's lifecycle. At stop the
-/// trees are converted to plain data by `convert` on `executor` (a background thread in the app)
-/// and released, unless the app's runtime is gone (`runtimeAlive` false) or it reloaded while
-/// recording: then they are kept (never released), since they hold handles of that runtime.
+/// trees (opaque here) and the will / did pairing. A commit is settled when the mount that put it on
+/// screen arrives (a mount shows one root: earlier commits of the surface not yet mounted were
+/// coalesced into it), or after kSettleMs without one (a commit that changed nothing on screen).
+/// drain() converts settled commits to plain data and releases their trees, unless the app's
+/// runtime is gone (`runtimeAlive` false) or the commit was recorded before a reload: those trees
+/// hold handles of a dead runtime, so they are kept (read, never released).
 using Tree = std::shared_ptr<const void>;
 
 struct RawCommit {
-  double t0 = 0, t1 = -1;
+  double t0 = 0, t1 = -1, mountT = -1;
   int surface = 0, source = 0;
   size_t affected = 0;
-  bool done = false;  // did-commit seen (a commit that failed never gets one)
+  bool done = false;     // did-commit seen (a commit that failed never gets one)
+  bool settled = false;  // its mount is known (or it never will be)
+  bool keep = false;     // recorded before a reload: never released
+  uint64_t id = 0;       // pairs the did-commit with its will-commit
   Tree oldRoot, newRoot;
 };
 
 class CommitRecorder {
  public:
-  using Convert = std::function<std::vector<Commit>(const std::vector<RawCommit> &, const std::vector<MountRecord> &)>;
-  using Executor = std::function<void(std::function<void()>)>;
-  static constexpr size_t kMaxCommits = 400;
+  using Convert = std::function<std::vector<Commit>(const std::vector<RawCommit> &)>;
+  static constexpr size_t kMaxPending = 400;  // commits waiting to settle
+  static constexpr double kSettleMs = 2000;
 
-  CommitRecorder(Convert convert, Executor executor) : convert_(std::move(convert)), executor_(std::move(executor)) {}
+  explicit CommitRecorder(Convert convert) : convert_(std::move(convert)) {}
 
   void willCommit(uint64_t thread, int surface, int source, Tree oldRoot, double t);
   void didCommit(uint64_t thread, int surface, Tree root, size_t affected, double t);
   void mounted(int surface, uintptr_t root, double t);
 
-  /// A new recording: the previous one's data is dropped (a conversion still running for it never
-  /// publishes); kept trees stay kept.
+  /// A new recording: what the previous one left unsettled is dropped (released).
   void start();
-  /// Ends the recording: converts and releases (on the executor), or keeps everything after a reload.
-  void stop(bool reloaded, std::function<bool()> runtimeAlive);
+  /// No more commits are recorded; the next drain settles and converts what is left.
+  void stop();
+  /// The app's JS runtime was replaced: what is recorded is settled now and its trees are kept.
+  void reloaded();
 
-  struct Result {
-    std::vector<Commit> commits;
-    bool truncated = false, converting = false;
-  };
-  /// The recording's commits: converted at stop, or converted now from what is recorded so far (or
-  /// from the trees kept after a reload, which are read, not released).
-  Result commits();
+  /// Settled commits (all of them once `all` or after stop), converted, removed from the recorder.
+  /// One caller at a time (the drain thread). `truncated` is set when commits were dropped at the cap.
+  std::vector<Commit> drain(double now, bool all, const std::function<bool()> &runtimeAlive, bool *truncated = nullptr);
+  size_t pendingCommits();
   size_t keptCommits();
 
  private:
   Convert convert_;
-  Executor executor_;
   std::mutex mu_;
   std::vector<RawCommit> raw_;
-  std::vector<MountRecord> mounts_;
   CommitPairing pairing_;
-  bool truncated_ = false, frozen_ = false, freezing_ = false;
+  bool truncated_ = false;
   bool recording_ = false;  // set by start, cleared by stop: a commit racing stop is not recorded
-  uint64_t generation_ = 0;
-  std::vector<Commit> frozenCommits_;
+  uint64_t generation_ = 0, nextId_ = 0;
   // Kept after a reload (or when the runtime died during a conversion): never released.
   std::shared_ptr<std::vector<RawCommit>> kept_ = std::make_shared<std::vector<RawCommit>>();
-  std::vector<RawCommit> lastAbandoned_;  // this recording's, kept: converted (read) for the report
-  std::vector<MountRecord> lastAbandonedMounts_;
 };
 
 /// The report: per interaction (between marks), what rendered and committed, how long the screen

@@ -144,6 +144,7 @@ object NativeTree {
       JSONObject().put("x", r1(it[0] / d)).put("y", r1(it[1] / d)).put("w", r1(it[2] / d)).put("h", r1(it[3] / d))
     }
     return JSONObject()
+      .put("platform", "android")
       .put("windows", windows)
       .put("keyboard", keyboard ?: JSONObject.NULL)
       .put("screen", JSONObject().put("w", r1(screenWidthPx / d)).put("h", r1(screenHeightPx / d)).put("scale", r1(d)))

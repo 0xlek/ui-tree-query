@@ -16,7 +16,13 @@ function report(res, c, { all = false } = {}) {
   const dur = n(r.durationMs) >= 1000 ? `${Math.round(n(r.durationMs) / 100) / 10} s` : ms(r.durationMs);
   lines.push(`${res.device} · perf "${r.tag}" · ${dur}${r.running ? c.dim(' (still recording)') : ''} · ${n(r.commits)} commits (${n(r.reactCommits)} from React) · ${n(r.renders)} component renders`);
   if (r.truncated) lines.push(c.yellow('  the recording reached a limit (events, or fibers in one commit): some renders were not kept'));
-  if (r.reloaded) lines.push(c.yellow('  the app reloaded while recording: nothing after the reload was recorded. Start a new recording.'));
+  if (r.session) lines.push(c.dim(`  session ${r.session} (${r.state}, stored by the server: uitq perf dump ${r.session})`));
+  for (const x of r.restarts || []) {
+    const down = n(x.downMs) > 0 ? ` (nothing recorded for ${n(x.downMs) >= 1000 ? `${Math.round(n(x.downMs) / 100) / 10} s` : ms(x.downMs)})` : '';
+    lines.push(c.yellow(`  ${x.reason === 'reload' ? 'the app reloaded' : 'the app restarted'} at +${ms(x.atMs)}${down}; recording resumed`));
+  }
+  if (r.pendingOnDevice) lines.push(c.yellow('  some of the recording is still on the device (not sent yet): it arrives when the app connects; run uitq perf dump again then'));
+  if (n(r.missingChunks)) lines.push(c.yellow(`  ${n(r.missingChunks)} chunks of the recording are missing (lost, or the app's storage was full)`));
   for (const iv of r.interactions || []) {
     const mut = Object.entries(iv.mutations || {}).map(([k, v]) => `${k} ${v}`).join(', ');
     const done = iv.screenDoneMs !== undefined ? ` · screen done ${ms(iv.screenDoneMs)} after it` : '';
@@ -26,7 +32,7 @@ function report(res, c, { all = false } = {}) {
     for (const k of comps.slice(0, all ? comps.length : 8)) {
       const updated = n(k.views) ? ` · ${n(k.viewsUpdated)} of ${n(k.views)} views updated` : '';
       const props = k.changedProps ? ` · props: ${k.changedProps}` : '';
-      const time = k.renderMs !== undefined ? ` · ${ms(k.renderMs)}` : '';
+      const time = k.renderMs !== undefined ? ` · ${ms(k.renderMs)} with children${k.selfMs !== undefined ? `, ${ms(k.selfMs)} itself` : ''}` : '';
       lines.push(`  ${c.cyan(k.type)}${k.owner ? c.dim(` (from ${k.owner})`) : ''} ×${n(k.renders)} (${causes(k.causes)})${props}${updated}${time}`);
     }
     if (!all && comps.length > 8) lines.push(c.dim(`  … ${comps.length - 8} more (--all)`));
@@ -46,7 +52,13 @@ function nodes(res, c) {
   const r = (res && res.result) || {};
   const lines = [];
   lines.push(`${res.device} · perf nodes · ${n(r.hosts)} host elements (shadow nodes) → ${n(r.nativeViews)} native views · Views: ${n(r.views)}, ${n(r.viewsFlattened)} flattened by Fabric`);
-  if (n(r.viewsForTestIDOnly)) lines.push(c.dim(`  ${n(r.viewsForTestIDOnly)} Views are native only because they have a testID (a build without test ids flattens them)`));
+  if (n(r.notShown)) lines.push(c.dim(`  ${n(r.notShown)} elements of screens not shown (under a pushed screen, inactive tabs) are left out`));
+  const reasons = r.reasons || [];
+  if (reasons.length) lines.push('', c.bold('Why the native Views are native (Fabric\'s rule; a View can have several reasons)'), `  ${reasons.map((x) => `${x.reason} ${n(x.views)}`).join(' · ')}`);
+  if (n(r.viewsForTestIDOnly)) {
+    const ids = r.testIDOnly || [];
+    lines.push(c.dim(`  ${n(r.viewsForTestIDOnly)} Views are native only because they have a testID (a build without test ids flattens them)${ids.length ? `: ${ids.join(', ')}${n(r.viewsForTestIDOnly) > ids.length ? ', …' : ''}` : ''}`));
+  }
   const rm = r.removable || [];
   if (rm.length) {
     lines.push('', c.bold('Wrappers native only because of collapsable={false} or removeClippedSubviews (one child, nothing drawn, no testID): without it Fabric can flatten them, if nothing relies on the native view'));

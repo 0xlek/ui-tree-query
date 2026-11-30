@@ -1,9 +1,13 @@
 // Fabric's side of `uitq perf`: UIManager commit and mount hooks feeding the CommitRecorder (Perf.cpp,
 // pure and unit-tested), which keeps each commit's old and new root (shared, immutable trees) with its
-// times, source, thread and the layout nodes it recomputed, and each mount's root identity. Nothing
-// else happens on the committing thread. This file supplies the conversion of the trees to plain data
-// (calculateShadowViewMutations, clones, changed views), run off the app's threads at stop.
+// times, source, thread and the layout nodes it recomputed, and settles it when its mount arrives.
+// Nothing else happens on the committing thread. One background thread (the drain) converts settled
+// commits to plain data (calculateShadowViewMutations, clones, changed views), takes what the render
+// recorder and the marks recorded, and writes it all as a chunk to the app's storage (PerfSpool) every
+// few hundred ms; the client sends the chunks to the server. The recording's state is stored too, so a
+// restarted app resumes recording the same session (action "resume").
 #include "Perf.hpp"
+#include "PerfSpool.hpp"
 #include "PerfJsi.hpp"
 #include "UiTreeQueryCore.h"
 
@@ -16,7 +20,9 @@
 #include <react/renderer/uimanager/UIManagerCommitHook.h>
 #include <react/renderer/uimanager/UIManagerMountHook.h>
 
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
@@ -46,15 +52,15 @@ uint8_t updateWhat(const fr::ShadowView &a, const fr::ShadowView &b) {
   return w;
 }
 
-// Raw commits to plain data: mutations, clones, changed views, mounts. Reads the trees only.
-std::vector<pf::Commit> convert(const std::vector<pf::RawCommit> &raw, const std::vector<pf::MountRecord> &mounts) {
+// Settled commits to plain data: mutations, clones, changed views. Reads the trees only.
+std::vector<pf::Commit> convert(const std::vector<pf::RawCommit> &raw) {
   std::vector<pf::Commit> out;
-  std::vector<uintptr_t> rootIds;
   for (auto &r : raw) {
     if (!r.done) continue;  // failed: never committed
     pf::Commit c;
     c.t0 = r.t0;
     c.t1 = r.t1;
+    c.mountT = r.mountT;
     c.surface = r.surface;
     c.source = r.source;
     c.affected = r.affected;
@@ -96,19 +102,29 @@ std::vector<pf::Commit> convert(const std::vector<pf::RawCommit> &raw, const std
         }
       }
       c.touched = pf::touchedTags(parentOf, c.mutations);
+      std::vector<pf::Mutation> content;
+      for (auto &m : c.mutations) {
+        if (!(m.type == 16 && m.what == 2)) content.push_back(m);
+      }
+      c.touchedContent = pf::touchedTags(parentOf, content);
     }
-    rootIds.push_back(reinterpret_cast<uintptr_t>(newRoot));
     out.push_back(std::move(c));
   }
-  pf::joinMounts(out, rootIds, mounts);
   return out;
 }
 
 pf::CommitRecorder &recorder() {
-  // Never destroyed: a conversion may still run when the app quits.
-  static auto *r = new pf::CommitRecorder(convert, [](std::function<void()> job) { std::thread(std::move(job)).detach(); });
+  // Never destroyed: the drain thread may still run when the app quits.
+  static auto *r = new pf::CommitRecorder(convert);
   return *r;
 }
+
+pf::Spool &spool() {
+  static auto *s = new pf::Spool();
+  return *s;
+}
+
+void installRendersLate();
 
 class Hooks : public fr::UIManagerCommitHook, public fr::UIManagerMountHook {
  public:
@@ -118,7 +134,12 @@ class Hooks : public fr::UIManagerCommitHook, public fr::UIManagerMountHook {
   fr::RootShadowNode::Unshared shadowTreeWillCommit(const fr::ShadowTree &tree, const fr::RootShadowNode::Shared &oldRoot,
                                                     const fr::RootShadowNode::Unshared &newRoot,
                                                     const fr::ShadowTreeCommitOptions &options) noexcept override {
-    if (pf::active()) recorder().willCommit(threadKey(), tree.getSurfaceId(), int(options.source), oldRoot, pf::nowMs());
+    if (pf::active()) {
+      recorder().willCommit(threadKey(), tree.getSurfaceId(), int(options.source), oldRoot, pf::nowMs());
+      // A React commit runs on the JS thread: the render recorder can be installed now if React's
+      // DevTools hook did not exist yet when recording started (resumed before the bundle ran).
+      if (options.source == fr::ShadowTreeCommitSource::React) installRendersLate();
+    }
     return newRoot;
   }
 
@@ -133,10 +154,28 @@ class Hooks : public fr::UIManagerCommitHook, public fr::UIManagerMountHook {
   }
 };
 
-std::mutex gMu;
+std::mutex gMu;  // the recording's state and the binding
 Hooks *gHooks = nullptr;  // never destroyed: a UIManager may still hold it
-std::weak_ptr<fr::UIManagerBinding> gBinding;
-bool gHadBinding = false;
+std::weak_ptr<fr::UIManagerBinding> gBinding;  // where the hooks are registered
+std::weak_ptr<fr::UIManagerBinding> gTrees;    // the runtime the recorded trees belong to
+
+// The recording this process writes chunks for (empty: none).
+std::string gSession, gTag;
+uint32_t gProc = 0;
+uint64_t gSeq = 0;
+double gChunkT0 = 0;
+std::string gBegins;      // what the next chunk opens: "start", "restart", "reload"
+double gStopT = -1;       // stop was asked: the next chunk is the final one
+uint64_t gFlushAsked = 0, gFlushDone = 0;
+std::string gLast;        // the last chunk written: {"session","proc","seq"}
+jsi::Runtime *gRuntime = nullptr;           // the runtime the hooks are registered for (valid while gBinding is)
+std::atomic<bool> gRendersPending{false};   // the render recorder is still to be installed in it
+std::condition_variable gCv;
+std::mutex gDrainMu;      // one chunk at a time (the drain thread, or start replacing a recording)
+
+double wallNow() {
+  return std::chrono::duration<double, std::milli>(std::chrono::system_clock::now().time_since_epoch()).count();
+}
 
 char *copyOut(const std::string &s) {
   char *buf = static_cast<char *>(std::malloc(s.size() + 1));
@@ -151,7 +190,8 @@ Json error(const std::string &msg) {
   return o;
 }
 
-void unregister() {
+void unregisterLocked() {
+  gRendersPending = false;
   if (!gHooks) return;
   if (auto b = gBinding.lock()) {
     try {
@@ -163,11 +203,174 @@ void unregister() {
   gBinding.reset();
 }
 
-bool reloadedSinceStart() { return gHadBinding && gBinding.expired(); }
+/// Installs the render recorder and the commit / mount hooks in this runtime: {renders, commits}.
+std::pair<bool, bool> installLocked(jsi::Runtime &rt) {
+  bool renders = false;
+  try {
+    renders = pf::installJsi(rt);
+    pf::setOn(rt, true);
+  } catch (...) {
+  }
+  bool fabric = false;
+  jsi::Value fum = rt.global().getProperty(rt, "nativeFabricUIManager");
+  if (fum.isObject() && fum.getObject(rt).isHostObject(rt)) {
+    if (auto b = fr::UIManagerBinding::getBinding(rt)) {
+      if (!gHooks) gHooks = new Hooks();
+      b->getUIManager().registerCommitHook(*gHooks);
+      b->getUIManager().registerMountHook(*gHooks);
+      gBinding = b;
+      gTrees = b;
+      fabric = true;
+    }
+  }
+  gRuntime = &rt;
+  gRendersPending = fabric && !renders;
+  return {renders, fabric};
+}
+
+void installRendersLate() {
+  if (!gRendersPending.load(std::memory_order_relaxed)) return;
+  std::lock_guard<std::mutex> lock(gMu);
+  // Only on the runtime of the UIManager the hooks are registered with (this commit's).
+  if (!gRendersPending || !gRuntime || gBinding.expired() || gSession.empty()) return;
+  try {
+    if (pf::installJsi(*gRuntime)) {
+      pf::setOn(*gRuntime, true);
+      gRendersPending = false;
+    }
+  } catch (...) {
+    gRendersPending = false;  // never again on a runtime that throws here
+  }
+}
+
+/// Writes what was recorded since the last chunk (the final chunk once stop was asked). Takes gDrainMu.
+void drainOnce() {
+  std::lock_guard<std::mutex> drain(gDrainMu);
+  pf::Chunk c;
+  bool final;
+  std::weak_ptr<fr::UIManagerBinding> trees;
+  {
+    std::lock_guard<std::mutex> lock(gMu);
+    if (gSession.empty()) return;
+    c.session = gSession;
+    c.tag = gTag;
+    c.proc = gProc;
+    c.begins = gBegins;
+    final = gStopT >= 0;
+    c.final = final;
+    c.stopT = gStopT;
+    c.t0 = gChunkT0;
+    trees = gTrees;
+  }
+  double now = pf::nowMs();
+  pf::Batch b = pf::takeBatch();
+  bool truncated = b.truncated;
+  c.commits = recorder().drain(now, final, [trees] { return !trees.expired(); }, &truncated);
+  if (b.empty() && c.commits.empty() && c.begins.empty() && !final && !truncated) return;
+  c.t1 = final ? std::max(now, c.stopT) : now;
+  c.wall = wallNow();
+  c.truncated = truncated;
+  c.marks = std::move(b.marks);
+  c.unmarks = std::move(b.unmarks);
+  c.renders = std::move(b.renders);
+  {
+    std::lock_guard<std::mutex> lock(gMu);
+    if (gSession != c.session) return;  // replaced meanwhile (start --force wrote the old one's end)
+    c.seq = gSeq++;
+    gChunkT0 = now;
+    gBegins.clear();
+  }
+  spool().write(c);
+  std::lock_guard<std::mutex> lock(gMu);
+  Json last = Json::object();
+  last.set("session", Json::string(c.session));
+  last.set("proc", Json::number(c.proc));
+  last.set("seq", Json::number(double(c.seq)));
+  gLast = last.dump();
+  if (final && gSession == c.session) {
+    spool().clearState();
+    gSession.clear();
+    gStopT = -1;
+  }
+}
+
+void drainLoop() {
+  for (;;) {
+    uint64_t asked;
+    {
+      std::unique_lock<std::mutex> lock(gMu);
+      gCv.wait_for(lock, std::chrono::milliseconds(300), [] { return gFlushAsked != gFlushDone || gStopT >= 0; });
+      asked = gFlushAsked;
+    }
+    try {
+      drainOnce();
+    } catch (...) {
+    }
+    {
+      std::lock_guard<std::mutex> lock(gMu);
+      if (gFlushDone < asked) gFlushDone = asked;
+    }
+    gCv.notify_all();
+  }
+}
+
+void startDrainThread() {
+  static std::once_flag once;
+  std::call_once(once, [] {
+    try {
+      std::thread(drainLoop).detach();
+    } catch (...) {
+    }
+  });
+}
+
+/// Ends the recording now (before replacing it): its final chunk is written on this thread.
+void finishLocked(std::unique_lock<std::mutex> &lock, jsi::Runtime &rt) {
+  pf::end();
+  try {
+    pf::setOn(rt, false);
+  } catch (...) {
+  }
+  unregisterLocked();
+  recorder().stop();
+  gStopT = pf::nowMs();
+  lock.unlock();
+  drainOnce();
+  lock.lock();
+}
+
+bool recordingHere() { return pf::active() && !gSession.empty() && !gBinding.expired(); }
+
+Json beginLocked(jsi::Runtime &rt, const std::string &session, const std::string &tag, uint32_t proc, const std::string &begins) {
+  gSession = session;
+  gTag = tag;
+  gProc = proc;
+  gSeq = 0;
+  gBegins = begins;
+  gStopT = -1;
+  gChunkT0 = pf::nowMs();
+  pf::setProc(proc);
+  pf::begin(tag);
+  recorder().start();
+  unregisterLocked();
+  auto [renders, fabric] = installLocked(rt);
+  Json out = Json::object();
+  out.set("ok", Json::boolean(true));
+  out.set("session", Json::string(session));
+  out.set("renders", Json::boolean(renders));
+  out.set("commits", Json::boolean(fabric));
+  return out;
+}
 
 } // namespace
 
-// JS thread: start / stop / status.
+extern "C" void UiTreeQueryPerfConfigure(const char *dir) {
+  if (!dir || !*dir) return;
+  spool().configure(dir);
+  startDrainThread();
+}
+
+// JS thread: start / stop / status / resume.
 extern "C" char *UiTreeQueryPerfCommand(void *runtime, const char *params) {
   Json p;
   try {
@@ -175,99 +378,160 @@ extern "C" char *UiTreeQueryPerfCommand(void *runtime, const char *params) {
   } catch (...) {
     return copyOut(error("params are not valid JSON").dump());
   }
-  const Json *a = p.get("action");
-  std::string action = a && a->isStr() ? a->s : "";
+  auto strOf = [&](const char *k) {
+    const Json *v = p.get(k);
+    return v && v->isStr() ? v->s : std::string();
+  };
+  std::string action = strOf("action");
   if (!runtime) return copyOut(error("JS runtime not available").dump());
   auto &rt = *static_cast<jsi::Runtime *>(runtime);
-  std::lock_guard<std::mutex> lock(gMu);
+  if (!spool().configured()) return copyOut(error("perf storage is not set up (UiTreeQueryPerfConfigure was not called)").dump());
+  std::unique_lock<std::mutex> lock(gMu);
   try {
     if (action == "start") {
-      const Json *t = p.get("tag");
-      // A recording still open from a runtime that reloaded: its trees are kept, not released.
-      if (pf::active() && reloadedSinceStart()) recorder().stop(true, nullptr);
-      unregister();
-      pf::begin(t && t->isStr() ? t->s : "perf");
-      recorder().start();
+      std::string session = strOf("session");
+      if (session.empty()) return copyOut(error("perf start needs the session the server registered").dump());
+      const Json *force = p.get("force");
+      bool forced = force && force->t == Json::T::Bool && force->b;
+      // A recording already running is not silently replaced.
+      if (recordingHere() && !forced) {
+        Json e = error("a recording is already running: stop it first (uitq perf stop), or start with --force to replace it");
+        e.set("running", Json::boolean(true));
+        e.set("session", Json::string(gSession));
+        return copyOut(e.dump());
+      }
+      std::string replaced = gSession;
+      if (!gSession.empty()) finishLocked(lock, rt);
+      std::string tag = strOf("tag").empty() ? "perf" : strOf("tag");
+      spool().writeState({session, tag, 0, 0});
+      Json out = beginLocked(rt, session, tag, 0, "start");
+      out.set("action", Json::string("start"));
+      if (!replaced.empty() && replaced != session) out.set("replaced", Json::string(replaced));
+      return copyOut(out.dump());
+    }
+    if (action == "resume") {
       Json out = Json::object();
       out.set("ok", Json::boolean(true));
-      out.set("action", Json::string("start"));
-      bool renders = false;
-      try {
-        renders = pf::installJsi(rt);
-        pf::setOn(rt, true);
-      } catch (...) {
-      }
-      out.set("renders", Json::boolean(renders));
-      bool fabric = false;
-      jsi::Value fum = rt.global().getProperty(rt, "nativeFabricUIManager");
-      if (fum.isObject() && fum.getObject(rt).isHostObject(rt)) {
-        if (auto b = fr::UIManagerBinding::getBinding(rt)) {
-          if (!gHooks) gHooks = new Hooks();
-          b->getUIManager().registerCommitHook(*gHooks);
-          b->getUIManager().registerMountHook(*gHooks);
-          gBinding = b;
-          gHadBinding = true;
-          fabric = true;
+      out.set("action", Json::string("resume"));
+      if (!gSession.empty() && gStopT < 0 && pf::active()) {
+        auto current = fr::UIManagerBinding::getBinding(rt);
+        if (!gBinding.expired() && current && gBinding.lock() == current) {
+          out.set("resumed", Json::boolean(false));  // recording here already
+          return copyOut(out.dump());
         }
+        // The JS runtime was replaced (a reload): the recorded trees are kept, recording goes on.
+        recorder().reloaded();
+        unregisterLocked();
+        gBegins = "reload";
+        auto [renders, fabric] = installLocked(rt);
+        out.set("resumed", Json::string("reload"));
+        out.set("session", Json::string(gSession));
+        out.set("renders", Json::boolean(renders));
+        out.set("commits", Json::boolean(fabric));
+        return copyOut(out.dump());
       }
-      out.set("commits", Json::boolean(fabric));
+      if (!gSession.empty()) {
+        out.set("resumed", Json::boolean(false));
+        return copyOut(out.dump());
+      }
+      auto st = spool().readState();
+      // A recording older than a day that no server confirmed: forgotten.
+      if (!st || (st->wall > 0 && wallNow() - st->wall > 24 * 3600 * 1000.0)) {
+        if (st) spool().clearState();
+        out.set("resumed", Json::boolean(false));
+        return copyOut(out.dump());
+      }
+      uint32_t proc = st->proc + 1;
+      spool().writeState({st->session, st->tag, proc, 0});
+      Json b = beginLocked(rt, st->session, st->tag, proc, "restart");
+      out.set("resumed", Json::string("restart"));
+      out.set("session", Json::string(st->session));
+      out.set("renders", *b.get("renders"));
+      out.set("commits", *b.get("commits"));
       return copyOut(out.dump());
     }
     if (action == "stop") {
-      bool was = pf::active();
-      bool reloaded = reloadedSinceStart();
-      pf::end();
-      if (reloaded) pf::setReloaded();
-      try {
-        pf::setOn(rt, false);
-      } catch (...) {
+      bool was = !gSession.empty() && gStopT < 0;
+      std::string session = gSession;
+      if (was) {
+        pf::end();
+        try {
+          pf::setOn(rt, false);
+        } catch (...) {
+        }
+        unregisterLocked();
+        recorder().stop();
+        gStopT = pf::nowMs();  // the drain thread writes the final chunk now
       }
-      // The runtime the trees belong to, watched while they are converted after stop.
-      std::weak_ptr<fr::UIManagerBinding> alive = gBinding;
-      unregister();
-      if (was) recorder().stop(reloaded, [alive] { return !alive.expired(); });
+      lock.unlock();
+      gCv.notify_all();
       Json out = Json::object();
       out.set("ok", Json::boolean(true));
       out.set("action", Json::string("stop"));
       out.set("wasRecording", Json::boolean(was));
+      if (was) out.set("session", Json::string(session));
       return copyOut(out.dump());
     }
     if (action == "status") {
       Json out = Json::object();
       out.set("ok", Json::boolean(true));
-      out.set("running", Json::boolean(pf::active()));
+      out.set("running", Json::boolean(!gSession.empty() && gStopT < 0 && pf::active()));
+      if (!gSession.empty()) out.set("session", Json::string(gSession));
+      out.set("pending", Json::number(double(spool().pending())));
       return copyOut(out.dump());
     }
   } catch (const std::exception &e) {
     return copyOut(error(std::string("perf failed: ") + e.what()).dump());
   }
-  return copyOut(error("perf needs action start, stop, status, mark or dump").dump());
+  return copyOut(error("perf needs action start, stop, status, resume or mark").dump());
 }
 
-// Any thread (not the JS or main thread: converting the recorded trees is real work): the report.
-extern "C" char *UiTreeQueryPerfDump(const char *params) {
-  (void)params;
-  try {
-    pf::Session s = pf::snapshot();
-    {
-      std::lock_guard<std::mutex> lock(gMu);
-      s.reloaded = s.reloaded || (pf::active() && reloadedSinceStart());
+// Any thread but JS and main: writes what is recorded now as a chunk and says what the last one is.
+extern "C" char *UiTreeQueryPerfFlush(int timeoutMs) {
+  std::unique_lock<std::mutex> lock(gMu);
+  uint64_t want = ++gFlushAsked;
+  gCv.notify_all();
+  gCv.wait_for(lock, std::chrono::milliseconds(timeoutMs > 0 ? timeoutMs : 2000), [want] { return gFlushDone >= want; });
+  Json out = Json::object();
+  out.set("ok", Json::boolean(true));
+  out.set("action", Json::string("flush"));
+  out.set("flushed", Json::boolean(gFlushDone >= want));
+  out.set("running", Json::boolean(!gSession.empty() && gStopT < 0 && pf::active()));
+  if (!gSession.empty()) out.set("session", Json::string(gSession));
+  if (!gLast.empty()) {
+    try {
+      out.set("last", Json::parse(gLast));
+    } catch (...) {
     }
-    // Just stopped: the conversion may still be running.
-    pf::CommitRecorder::Result r = recorder().commits();
-    for (int i = 0; i < 500 && r.converting; i++) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(10));
-      r = recorder().commits();
-    }
-    if (r.converting) return copyOut(error("still converting the recorded commits: try uitq perf dump again in a moment").dump());
-    s.commits = std::move(r.commits);
-    if (r.truncated) s.truncated = true;
-    pf::attributeToolTime(s);
-    Json out = pf::analyze(s);
-    out.set("ok", Json::boolean(true));
-    out.set("action", Json::string("dump"));
-    return copyOut(out.dump());
-  } catch (const std::exception &e) {
-    return copyOut(error(std::string("perf dump failed: ") + e.what()).dump());
   }
+  lock.unlock();
+  out.set("pending", Json::number(double(spool().pending())));
+  return copyOut(out.dump());
 }
+
+// The client's sender thread: the oldest chunk to send (malloc'd), waiting up to timeoutMs; NULL if none.
+extern "C" char *UiTreeQueryPerfNextChunk(int timeoutMs) {
+  std::string body;
+  if (!spool().next(timeoutMs, &body)) return nullptr;
+  return copyOut(body);
+}
+
+// The server's {"type":"perfAck", session, proc, seq, stop?}: the chunk is deleted. Returns 1 when the
+// server ended this recording (it was stopped while the app was away): the client then stops it.
+extern "C" int UiTreeQueryPerfAck(const char *message) {
+  try {
+    Json a = Json::parse(message ? message : "{}");
+    const Json *session = a.get("session"), *proc = a.get("proc"), *seq = a.get("seq"), *stop = a.get("stop");
+    if (!session || !session->isStr() || !proc || !proc->isNum() || !seq || !seq->isNum()) return 0;
+    spool().ack(session->s, uint32_t(proc->n), uint64_t(seq->n));
+    if (stop && stop->t == Json::T::Bool && stop->b) {
+      std::lock_guard<std::mutex> lock(gMu);
+      return gSession == session->s && gStopT < 0 ? 1 : 0;
+    }
+  } catch (...) {
+  }
+  return 0;
+}
+
+// The connection to the server was lost: the chunk in flight is sent again on the next one.
+extern "C" void UiTreeQueryPerfResend(void) { spool().resend(); }

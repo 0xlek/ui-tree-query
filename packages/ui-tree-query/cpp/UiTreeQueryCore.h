@@ -26,11 +26,27 @@ char *UiTreeQueryBuildWalk(const char *cmd, const char *params, const char *nati
 /// own command; route reads the navigation state. Returns malloc'd JSON (UiTreeQueryFree).
 char *UiTreeQueryReactAction(void *jsiRuntime, const char *params);
 
-/// `uitq perf` (Perf*.cpp). On the JS thread: {action: start (tag?) | stop | status}; start installs the
-/// render recorder and registers Fabric's commit / mount hooks. Returns malloc'd JSON.
+/// `uitq perf` (Perf*.cpp). Recording is written as chunks to the app's storage (a background thread,
+/// every few hundred ms) and sent to the server, which stores them and computes the report.
+/// Once at startup, any thread: the directory for the chunks and the running recording's state
+/// (excluded from backups; survives restarts). Starts the background thread.
+void UiTreeQueryPerfConfigure(const char *directory);
+/// On the JS thread: {action: start (session, tag?, force?) | stop | status | resume}. start installs the
+/// render recorder and registers Fabric's commit / mount hooks; resume continues a stored recording
+/// after a restart or a JS reload (call it when the module is created; it does nothing otherwise).
+/// Returns malloc'd JSON.
 char *UiTreeQueryPerfCommand(void *jsiRuntime, const char *params);
-/// Any thread (not the JS or main thread: it diffs the recorded trees): the report as malloc'd JSON.
-char *UiTreeQueryPerfDump(const char *params);
+/// Any thread but JS and main: writes what is recorded so far as a chunk now (waiting up to timeoutMs)
+/// and returns {ok, flushed, running, session?, last?: {session, proc, seq}, pending} as malloc'd JSON.
+char *UiTreeQueryPerfFlush(int timeoutMs);
+/// The sender's thread: the oldest chunk not yet sent, as malloc'd JSON to send as is, waiting up to
+/// timeoutMs; NULL when there is none. It stays in flight until acknowledged or UiTreeQueryPerfResend.
+char *UiTreeQueryPerfNextChunk(int timeoutMs);
+/// The server's {"type":"perfAck",...} message: deletes the stored chunk. Returns 1 when the server says
+/// this recording was stopped meanwhile: the client then runs {action: stop} on the JS thread.
+int UiTreeQueryPerfAck(const char *message);
+/// The connection was lost: the chunk in flight is sent again on the next connection.
+void UiTreeQueryPerfResend(void);
 /// Marks an interaction (a touch, a gesture, a tap) in the running perf recording, if any: its id (0 when
 /// not recording).
 unsigned long long UiTreeQueryPerfMark(const char *what);

@@ -1,0 +1,85 @@
+'use strict';
+
+// The `uitq perf` analyzer: the same C++ rules the module is built with (PerfAnalyze.cpp, PerfWire.cpp),
+// compiled on this machine into one small program the first time it is needed and cached under
+// UITQ_HOME/bin by the hash of its sources. Input: a session's chunks, one per line; output: the report.
+
+const crypto = require('crypto');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { execFile, spawn } = require('child_process');
+
+const SOURCES = ['Json.hpp', 'Json.cpp', 'Perf.hpp', 'PerfAnalyze.cpp', 'PerfWire.hpp', 'PerfWire.cpp'];
+
+/** Where the C++ sources are: the module's own (in this repository), else the copy shipped with the CLI. */
+function sourceDir() {
+  const repo = path.join(__dirname, '..', '..', 'ui-tree-query', 'cpp');
+  if (SOURCES.every((f) => fs.existsSync(path.join(repo, f)))) return repo;
+  return path.join(__dirname, '..', 'native', 'src');
+}
+
+function home() {
+  return process.env.UITQ_HOME || path.join(os.homedir(), '.uitq');
+}
+
+let building = null;
+
+/** The analyzer's path, compiling it when its sources changed. */
+function ensure({ cxx = process.env.CXX || 'c++', binDir = process.env.UITQ_BIN || path.join(home(), 'bin') } = {}) {
+  const dir = sourceDir();
+  const main = path.join(__dirname, '..', 'native', 'analyze_main.cpp');
+  const files = [...SOURCES.map((f) => path.join(dir, f)), main];
+  const hash = crypto.createHash('sha256');
+  for (const f of files) {
+    if (!fs.existsSync(f)) return Promise.reject(new Error(`the perf analyzer's source ${f} is missing`));
+    hash.update(fs.readFileSync(f));
+  }
+  const bin = path.join(binDir, `uitq-analyze-${hash.digest('hex').slice(0, 12)}`);
+  if (fs.existsSync(bin)) return Promise.resolve(bin);
+  if (building && building.bin === bin) return building.promise;
+  const promise = new Promise((resolve, reject) => {
+    fs.mkdirSync(binDir, { recursive: true });
+    const tmp = `${bin}.${process.pid}.tmp`;
+    const cpp = files.filter((f) => f.endsWith('.cpp'));
+    execFile(cxx, ['-std=c++20', '-O2', `-I${dir}`, ...cpp, '-o', tmp], { timeout: 180000 }, (err, _out, stderr) => {
+      building = null;
+      if (err) {
+        fs.rmSync(tmp, { force: true });
+        const missing = err.code === 'ENOENT';
+        return reject(new Error(missing
+          ? `no C++ compiler (${cxx}) to build the perf analyzer: install the Xcode command line tools (xcode-select --install) or set CXX`
+          : `building the perf analyzer failed: ${String(stderr).trim().split('\n').slice(-5).join('\n')}`));
+      }
+      fs.renameSync(tmp, bin);
+      resolve(bin);
+    });
+  });
+  building = { bin, promise };
+  return promise;
+}
+
+/** Runs the analyzer over a session's chunks (text, one chunk per line): the report object. */
+async function analyze(chunksText, opts) {
+  const bin = await ensure(opts);
+  return new Promise((resolve, reject) => {
+    const child = spawn(bin, [], { stdio: ['pipe', 'pipe', 'pipe'] });
+    const out = [];
+    const err = [];
+    child.stdout.on('data', (d) => out.push(d));
+    child.stderr.on('data', (d) => err.push(d));
+    child.on('error', reject);
+    child.on('close', (code) => {
+      if (code !== 0) return reject(new Error(`the perf analyzer failed (exit ${code}): ${Buffer.concat(err).toString().trim()}`));
+      try {
+        resolve(JSON.parse(Buffer.concat(out).toString()));
+      } catch {
+        reject(new Error('the perf analyzer printed no report'));
+      }
+    });
+    child.stdin.on('error', () => {});
+    child.stdin.end(chunksText);
+  });
+}
+
+module.exports = { ensure, analyze, sourceDir, SOURCES };

@@ -1,8 +1,12 @@
 'use strict';
 
+// One perf analyzer build for every test (cached by the hash of its sources).
+process.env.UITQ_BIN = process.env.UITQ_BIN || require('path').join(require('os').tmpdir(), 'uitq-test-bin');
+
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('path');
+const fs = require('fs');
 const { spawn } = require('child_process');
 const net = require('net');
 const fc = require('fast-check');
@@ -431,38 +435,75 @@ test('back on an iOS presented sheet pulls it down instead of the edge swipe; a 
   presentation = 'fullScreen';
   const f = await uitq(['back', '--port', String(port)]);
   assert.equal(f.code, 1, f.stdout + f.stderr);
-  assert.match(f.stderr, /presented fullScreen.*no system gesture closes it/);
+  assert.match(f.stderr, /presented by UIKit as fullScreen.*no system gesture closes it/);
 });
 
 test('perf start, stop prints the report (exit 1 with warnings), nodes prints why views are native', async (t) => {
   const port = await freePort();
-  const server = await serve(port, tmpDir());
+  const home = tmpDir();
+  const server = await serve(port, home);
   t.after(() => server.child.kill());
   const seen = [];
+  let session = null;
+  const acks = [];
+  // What the app records, as the chunks its C++ core writes: a tap, a row rendered three times by its
+  // parent with nothing changed, one commit that reached the screen 60 ms after the tap.
+  const chunk = (seq, extra) => ({ v: 1, session, tag: 'p', proc: 0, seq, t0: 0, t1: 200, wall: Date.now(), marks: [], unmarks: [], renders: [], commits: [], ...extra });
+  const first = () => chunk(0, {
+    begins: 'start',
+    marks: [[100, 'tap press-me', 1]],
+    renders: [110, 120, 130].map((t) => ({ t, sf: 1, w: 0.2, r: [{ y: 'Row', o: 'List', k: 0, c: 16, h: [2] }] })),
+    commits: [{ t0: 111, t1: 112, mt: 160, sf: 1, src: 1, af: 1, cl: 0, n: 3, m: [[16, 5, -1, 'Paragraph', 1]], tc: [5], tq: [5] }],
+  });
+  let ws;
   const app = await fakeApp(port, hello(), (m) => {
     const ok = (result) => ({ type: 'response', id: m.id, ok: true, result });
+    if (m.type === 'perfAck') {
+      acks.push(m.seq);
+      return null;
+    }
     if (m.cmd === 'perf') {
       seen.push(m.params.action);
-      if (m.params.action === 'start') return ok({ ok: true, action: 'start', renders: true, commits: true });
-      if (m.params.action === 'stop') return ok({ ok: true, action: 'stop' });
-      if (m.params.action === 'dump') return ok({ ok: true, tag: 'p', durationMs: 2000, commits: 3, reactCommits: 2, renders: 7, interactions: [
-        { label: 'tap press-me', startMs: 100, screenDoneMs: 48, commits: 2, renders: 7, mutations: { update: 1 }, components: [{ type: 'Row', owner: 'List', renders: 3, causes: { parent: 3 }, views: 2, viewsUpdated: 0 }] }],
-        findings: [{ rule: 'wasted-render', severity: 'warning', message: 'Row rendered 3 times during tap press-me and none of its 2 views changed' }] });
+      if (m.params.action === 'start') {
+        session = m.params.session;
+        setTimeout(() => ws.send(JSON.stringify({ type: 'perfChunk', chunk: first() })), 20);
+        return ok({ ok: true, action: 'start', session, renders: true, commits: true });
+      }
+      if (m.params.action === 'stop') {
+        setTimeout(() => ws.send(JSON.stringify({ type: 'perfChunk', chunk: chunk(1, { t0: 200, t1: 2000, final: true, stopT: 2000 }) })), 50);
+        return ok({ ok: true, action: 'stop', wasRecording: true, session });
+      }
     }
     if (m.cmd === 'perfnodes') return ok({ hosts: 10, nativeViews: 5, views: 9, viewsFlattened: 4, viewsForTestIDOnly: 2, removable: [{ tag: 11, owner: 'Card', reason: 'collapsable={false}' }], chains: [{ length: 5, owner: 'List', tag: 21 }], byOwner: [{ owner: 'List', hosts: 6, nativeViews: 2 }] });
     return ok({});
   });
+  ws = app;
   t.after(() => app.close());
   await new Promise((r) => setTimeout(r, 100));
   const s = await uitq(['perf', 'start', 'p', '--port', String(port)]);
   assert.equal(s.code, 0, s.stdout + s.stderr);
   assert.match(s.stdout, /React renders, Fabric commits and mounts/);
+  assert.match(s.stdout, /session p-\d{8}-\d{6}-[0-9a-f]{4}/);
   const st = await uitq(['perf', 'stop', '--port', String(port)]);
   assert.equal(st.code, 1, st.stdout + st.stderr);
-  assert.deepEqual(seen, ['start', 'stop', 'dump']);
-  assert.match(st.stdout, /tap press-me .*screen done 48 ms after it/);
-  assert.match(st.stdout, /Row \(from List\) ×3 \(parent ×3\) · 0 of 2 views updated/);
-  assert.match(st.stdout, /warning wasted-render: Row rendered 3 times/);
+  assert.deepEqual(seen, ['start', 'stop']);
+  assert.deepEqual(acks, [0, 1]);  // each chunk acknowledged once it was stored
+  assert.match(st.stdout, /tap press-me .*screen done 60 ms after it/);
+  assert.match(st.stdout, /Row \(from List\) ×3 \(parent ×3\)/);
+  assert.match(st.stdout, /warning wasted-render: one Row rendered 3 times/);
+  // Stored by the server: listed and reported again with the app gone.
+  app.close();
+  await new Promise((r) => setTimeout(r, 100));
+  const ls = await uitq(['perf', 'list', '--port', String(port)]);
+  assert.equal(ls.code, 0, ls.stdout + ls.stderr);
+  assert.match(ls.stdout, new RegExp(`${session} .*stopped`));
+  const again = await uitq(['perf', 'dump', session.slice(0, 18), '--port', String(port)]);
+  assert.equal(again.code, 1, again.stdout + again.stderr);
+  assert.match(again.stdout, /warning wasted-render: one Row rendered 3 times/);
+  assert.ok(fs.existsSync(path.join(home, 'perf', 'sessions', session, 'chunks', 'p000000-s0000000001.json')));
+  const app2 = await fakeApp(port, hello(), (m) => (m.cmd === 'perfnodes' ? { type: 'response', id: m.id, ok: true, result: { hosts: 10, nativeViews: 5, views: 9, viewsFlattened: 4, viewsForTestIDOnly: 2, removable: [{ tag: 11, owner: 'Card', reason: 'collapsable={false}' }], chains: [{ length: 5, owner: 'List', tag: 21 }], byOwner: [{ owner: 'List', hosts: 6, nativeViews: 2 }] } } : null));
+  t.after(() => app2.close());
+  await new Promise((r) => setTimeout(r, 100));
   const nd = await uitq(['perf', 'nodes', '--port', String(port)]);
   assert.equal(nd.code, 0, nd.stdout + nd.stderr);
   assert.match(nd.stdout, /10 host elements .*→ 5 native views/);

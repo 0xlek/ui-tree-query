@@ -7,6 +7,7 @@ public class UiTreeQueryModule: Module {
     OnCreate {
       UiTreeQueryClient.shared.appContext = appContext
       TraceSampler.install()
+      UiTreeQueryClient.shared.resumePerf()
     }
 
     // Installs `global.__uitqTrace` (the C++ trace recorder) into this JS runtime. Synchronous

@@ -9,7 +9,8 @@
   "files": [
     "bin",
     "src",
-    "web"
+    "web",
+    "native"
   ],
   "engines": {
     "node": ">=18.17"
@@ -26,7 +27,8 @@
   ],
   "scripts": {
     "test": "node --test \"test/*.test.js\"",
-    "fuzz": "FUZZ=1 node --test \"test/*.test.js\""
+    "fuzz": "FUZZ=1 node --test \"test/*.test.js\"",
+    "prepack": "node scripts/copy-native.js"
   },
   "repository": {
     "type": "git",

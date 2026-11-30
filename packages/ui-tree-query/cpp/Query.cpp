@@ -721,9 +721,37 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
   // screen that is not in the window (an inactive tab, a screen under a pushed one) has its views
   // removed: its elements are "detached", not flattened.
   {
+    // Fabric never flattens a View that forms a view or a stacking context (ViewShadowNode.cpp):
+    // a test id, a background, a border, opacity, a transform, clipping, handlers, ... Such a View
+    // without a native view is not merged into an ancestor: it is gone (detached, mounting, scrolled away).
+    auto mustBeNative = [&](size_t h) {
+      const Json &rn = reactNodes[h];
+      if (auto id = str(rn.get("testID")); id && !id->empty()) return true;
+      if (auto v = str(at(rn, "props", "nativeID")); v && !v->empty()) return true;
+      if (auto c = at(rn, "props", "collapsable"); c && c->t == Json::T::Bool && !c->b) return true;
+      if (truthy(at(rn, "props", "accessible"))) return true;
+      const Json *st = rn.get("style");
+      auto sv = [&](const char *k) { return st ? st->get(k) : nullptr; };
+      if (auto b = sv("backgroundColor"); b && b->t != Json::T::Null && !(b->isStr() && (b->s == "transparent" || b->s.empty())) &&
+                                          !(b->isNum() && (uint32_t(int64_t(b->n)) >> 24) == 0)) return true;
+      for (const char *k : {"borderWidth", "borderTopWidth", "borderBottomWidth", "borderLeftWidth", "borderRightWidth", "borderStartWidth", "borderEndWidth"}) {
+        if (auto b = sv(k); b && b->isNum()) return true;
+      }
+      if (auto o = sv("opacity"); o && o->isNum() && o->n != 1) return true;
+      if (auto t = sv("transform"); t && ((t->isArr() && !t->a.empty()) || (t->isStr() && !t->s.empty() && t->s != "none"))) return true;
+      if (auto ov = str(sv("overflow")); ov && (*ov == "hidden" || *ov == "scroll")) return true;
+      if (auto e = sv("elevation"); e && e->isNum() && e->n != 0) return true;
+      if (auto hs = fibers[h].get("handlers"); hs && hs->isArr() && !hs->a.empty()) return true;
+      for (const char *k : {"pointerEvents"}) {
+        for (const Json *pe : {at(rn, "props", k), sv(k)}) {
+          if (pe && pe->isStr() && (pe->s == "box-only" || pe->s == "none")) return true;
+        }
+      }
+      return false;
+    };
     auto flattenable = [&](size_t h) {
       auto ty = str(reactNodes[h].get("type"));
-      if (!ty || *ty == "RCTView" || *ty == "View") return true;
+      if (!ty || *ty == "RCTView" || *ty == "View") return !mustBeNative(h);
       long p = hostParent[h];
       return isTextHost(ty) && p >= 0 && isTextHost(str(reactNodes[(size_t)p].get("type")));
     };
@@ -1285,7 +1313,7 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
       for (long h = (long)i, guard = 0; h >= 0 && guard < 400; h = hostParent[(size_t)h], guard++) {
         for (size_t k = owners[(size_t)h].size(); k-- > 0;) {
           const std::string &o = owners[(size_t)h][k];
-          if (!uitq::perf::isBuiltinComponent(o)) return o;
+          if (!uitq::perf::isBuiltinComponent(o) && !uitq::perf::isLibraryComponent(o)) return o;
         }
       }
       return "(root)";
@@ -1303,10 +1331,20 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
       if (v->isNum()) return (uint32_t(int64_t(v->n)) >> 24) != 0;  // processed ARGB
       return true;
     };
-    size_t natives = 0, views = 0, viewsFormed = 0, testIdOnly = 0;
+    auto platform = str(native.get("platform"));
+    bool android = platform && *platform == "android";
+    size_t natives = 0, views = 0, viewsFormed = 0, testIdOnly = 0, notShown = 0;
     Json removable = Json::array();
+    Json testIdOnlyList = Json::array();
+    std::map<std::string, int> reasonCounts;
     std::map<std::string, std::pair<int, int>> byOwner;  // owner -> {hosts, native views}
     for (size_t i : hosts) {
+      // Elements of a screen that is not shown (under a pushed one, an inactive tab) are not this
+      // screen's cost, and their missing views are not "flattened".
+      if (truthy(reactNodes[i].get("detached"))) {
+        notShown++;
+        continue;
+      }
       bool isNative = nativeOf(reactNodes[i].get("tag")) != nullptr;
       natives += isNative;
       std::string owner = appOwner(i);
@@ -1353,13 +1391,17 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
         if (ev) reasons.push_back("event handlers");
       }
       // Android's own (HostPlatformViewTraitsInitializer): elevation, native ripples, focus, layers.
-      if (auto e = sv(i, "elevation"); e && e->isNum() && e->n != 0) reasons.push_back("elevation");
-      if (auto e = propOf(i, "elevation"); e && e->isNum() && e->n != 0) reasons.push_back("elevation");
-      for (const char *k : {"nativeBackgroundAndroid", "nativeForegroundAndroid"}) {
-        if (auto v = propOf(i, k); v && v->t != Json::T::Null) reasons.push_back(k);
-      }
-      for (const char *k : {"focusable", "hasTVPreferredFocus", "needsOffscreenAlphaCompositing", "renderToHardwareTextureAndroid", "screenReaderFocusable"}) {
-        if (truthy(propOf(i, k))) reasons.push_back(k);
+      // iOS has none of these traits (Pressable passes focusable there too, without effect).
+      if (android) {
+        bool elevated = false;
+        for (const Json *e : {sv(i, "elevation"), propOf(i, "elevation")}) elevated = elevated || (e && e->isNum() && e->n != 0);
+        if (elevated) reasons.push_back("elevation");
+        for (const char *k : {"nativeBackgroundAndroid", "nativeForegroundAndroid"}) {
+          if (auto v = propOf(i, k); v && v->t != Json::T::Null) reasons.push_back(k);
+        }
+        for (const char *k : {"focusable", "hasTVPreferredFocus", "needsOffscreenAlphaCompositing", "renderToHardwareTextureAndroid", "screenReaderFocusable"}) {
+          if (truthy(propOf(i, k))) reasons.push_back(k);
+        }
       }
       if (auto ao = propOf(i, "experimental_accessibilityOrder"); ao && ao->isArr() && !ao->a.empty()) reasons.push_back("accessibilityOrder");
       if (auto ao = propOf(i, "accessibilityOrder"); ao && ao->isArr() && !ao->a.empty()) reasons.push_back("accessibilityOrder");
@@ -1387,7 +1429,15 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
       if (nonZero(sv(i, "outlineWidth"))) { reasons.push_back("outline"); paints = true; }
       bool hasTestId = false;
       if (auto id = str(reactNodes[i].get("testID")); id && !id->empty()) { reasons.push_back("testID"); hasTestId = true; }
-      if (hasTestId && reasons.size() == 1) testIdOnly++;
+      // Counted by reason, without its value ("opacity", not "opacity 0.4").
+      for (auto &r : reasons) {
+        bool valued = r.rfind("pointerEvents ", 0) == 0 || r.rfind("opacity ", 0) == 0 || r.rfind("overflow ", 0) == 0;
+        reasonCounts[valued ? r.substr(0, r.find(' ')) : r]++;
+      }
+      if (hasTestId && reasons.size() == 1) {
+        testIdOnly++;
+        if (testIdOnlyList.a.size() < 30) testIdOnlyList.push(*reactNodes[i].get("testID"));
+      }
       // A wrapper (one child, paints nothing) kept as a native view only by a prop it may not need.
       // Only props that are about the native view itself: accessibility props and nativeID are
       // needed by screen readers and native code, so they are never advice.
@@ -1398,7 +1448,10 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
       // Animated components set collapsable={false} themselves (the native driver needs the view).
       bool animated = false;
       for (auto &o : owners[i]) animated = animated || o.rfind("Animated", 0) == 0;
-      if (!paints && !hasTestId && !animated && kids == 1 && real.size() == 1 && kRemovable.count(real[0]) && removable.a.size() < 50) {
+      // Written by the app: React Native's own Views (a ScrollView's content container sets
+      // collapsable={false} itself) are not the app's to change.
+      bool byApp = owners[i].empty() || !uitq::perf::isBuiltinComponent(owners[i].back());
+      if (!paints && !hasTestId && !animated && byApp && kids == 1 && real.size() == 1 && kRemovable.count(real[0]) && removable.a.size() < 50) {
         Json e = Json::object();
         if (auto id = reactNodes[i].get("testID")) e.set("testID", *id);
         if (auto t = reactNodes[i].get("tag")) e.set("tag", *t);
@@ -1448,6 +1501,19 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
     out.set("views", Json::number(double(views)));
     out.set("viewsFlattened", Json::number(double(views - viewsFormed)));
     out.set("viewsForTestIDOnly", Json::number(double(testIdOnly)));
+    out.set("testIDOnly", std::move(testIdOnlyList));
+    out.set("notShown", Json::number(double(notShown)));
+    // Why the native Views are native: how many have each reason (a View can have several).
+    std::vector<std::pair<std::string, int>> rc(reasonCounts.begin(), reasonCounts.end());
+    std::sort(rc.begin(), rc.end(), [](auto &a, auto &b) { return a.second > b.second; });
+    Json reasonsJ = Json::array();
+    for (auto &kv : rc) {
+      Json e = Json::object();
+      e.set("reason", Json::string(kv.first));
+      e.set("views", Json::number(kv.second));
+      reasonsJ.push(std::move(e));
+    }
+    out.set("reasons", std::move(reasonsJ));
     out.set("removable", std::move(removable));
     out.set("chains", std::move(chains));
     out.set("byOwner", std::move(top));

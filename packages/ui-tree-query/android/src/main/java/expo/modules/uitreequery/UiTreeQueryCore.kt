@@ -17,8 +17,15 @@ object UiTreeQueryCore {
   private external fun reactAction(runtime: Long, params: ByteArray): ByteArray?
   fun perfCommand(runtime: Long, params: String): String? = perfCommand(runtime, params.utf8())?.toString(Charsets.UTF_8)
   private external fun perfCommand(runtime: Long, params: ByteArray): ByteArray?
-  fun perfDump(params: String): String? = perfDump(params.utf8())?.toString(Charsets.UTF_8)
-  private external fun perfDump(params: ByteArray): ByteArray?
+  fun perfConfigure(dir: String) = perfConfigure(dir.utf8())
+  private external fun perfConfigure(dir: ByteArray)
+  fun perfFlush(timeoutMs: Int): String? = perfFlushRaw(timeoutMs)?.toString(Charsets.UTF_8)
+  private external fun perfFlushRaw(timeoutMs: Int): ByteArray?
+  fun perfNextChunk(timeoutMs: Int): String? = perfNextChunkRaw(timeoutMs)?.toString(Charsets.UTF_8)
+  private external fun perfNextChunkRaw(timeoutMs: Int): ByteArray?
+  fun perfAck(message: String): Int = perfAck(message.utf8())
+  private external fun perfAck(message: ByteArray): Int
+  external fun perfResend()
   /** The mark's id, 0 when no recording runs. */
   external fun perfMark(what: String): Long
   external fun perfUnmark(id: Long)

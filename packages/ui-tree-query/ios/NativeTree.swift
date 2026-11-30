@@ -224,7 +224,7 @@ enum NativeTree {
         nodes.append(node)
       }
     }
-    var result: [String: Any] = ["windows": nodes, "keyboard": TextInputs.keyboard ?? NSNull()]
+    var result: [String: Any] = ["windows": nodes, "keyboard": TextInputs.keyboard ?? NSNull(), "platform": "ios"]
     if let (size, scale) = screenSize {
       result["screen"] = ["w": finite(size.width), "h": finite(size.height), "scale": finite(scale)]
     }

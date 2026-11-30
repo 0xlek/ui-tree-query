@@ -36,7 +36,8 @@ function fakeApp(port, helloMsg = hello(), answer = (m) => ({ type: 'response', 
 }
 
 async function startServer(options = {}) {
-  const server = createServer({ port: 0, registry: new Registry({ persist: false }), timeoutMs: 1500, ...options });
+  const perfRoot = require('fs').mkdtempSync(require('path').join(require('os').tmpdir(), 'uitq-perf-'));
+  const server = createServer({ port: 0, registry: new Registry({ persist: false }), timeoutMs: 1500, perfRoot, ...options });
   const { port } = await server.listen();
   return { server, port, url: `http://127.0.0.1:${port}` };
 }

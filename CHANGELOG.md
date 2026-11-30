@@ -3,6 +3,62 @@
 User-visible changes of @0xlek/ui-tree-query and @0xlek/ui-tree-query-cli, newest first. IDs refer to
 the canary.21 audit (A = bug, B = feature, C = gestures).
 
+## 0.1.0-canary.26
+
+Fixes from the canary.25 drive.
+
+### Status
+- A View that must be a native view by Fabric's rule (a test id, a background, a border, opacity,
+  a transform, clipping, handlers, ...) is never "flattened": without its view it is still
+  mounting, detached, or (in a list with removeClippedSubviews) scrolled away, so such a row reads
+  `offscreen`.
+
+### perf
+- slow-commit fires above two frames from commit to screen (one frame is the wait for the next
+  frame) and says it measures commit to screen, not frame time; a warning above 100 ms, info below.
+- Work that continues without a break (under 50 ms) from the previous interaction stays with it: an
+  animation's tail is no longer charged to the next action.
+- Navigation libraries' components (react-navigation, expo-router, react-native-screens) are never a
+  finding's subject.
+- A component counts as having changed what is shown when its content changed (a view created,
+  removed, or given new props or state, or anything inside it), not a layout shift from elsewhere.
+- Render times are labelled "with children" (React's actualDuration), with the component's own time
+  (selfBaseDuration) beside it.
+- A second `perf start` refuses while a recording runs (`--force` replaces it). `perf stop` with
+  nothing recording no longer claims the app reloaded.
+- The iOS back swipe and sheet pull-down are labelled "back" in the report.
+- `perf nodes`:
+  - React Native's own Views (a ScrollView's content container) are never "removable";
+  - React contexts (ScrollViewContext, RootTagContext) are not owners;
+  - elements of screens not shown are left out (counted as `notShown`);
+  - it prints why the native Views are native (counts per reason) and lists the Views native only
+    for their testID.
+
+### perf sessions are stored by the server
+- `uitq perf start` registers a session on the server (`p-YYYYMMDD-HHMMSS-xxxx`, printed by start).
+  The app streams what it records: every few hundred ms a background thread converts the commits
+  that reached the screen and writes a chunk to the app's storage (iOS Application Support, excluded
+  from backups; Android noBackupFilesDir). The client sends chunks one at a time, and deletes each
+  once the server stored it under `UITQ_HOME/perf/sessions/<id>/`. Unsent chunks are sent again on
+  the next connection.
+- Recording survives app restarts and JS reloads: the running session is stored on the device, and
+  the restarted app resumes it. The report opens an interaction "app restarted, recording resumed"
+  (or "app reloaded") and says how long nothing was recorded.
+- Reports are computed by the server from the stored chunks, by an analyzer program built from the
+  same C++ rules the first time it is needed (cached under `UITQ_HOME/bin`; needs a C++ compiler:
+  Xcode's command line tools). `perf dump [session]` works with the app closed; `perf list` and
+  `perf rm <session>` manage stored sessions.
+- `perf stop` waits up to 10 s for the app's last chunk. When part of the recording is still on the
+  device it prints what it has, says so, and exits 2 (`incomplete` in JSON). A session the server
+  ended while the app was away is stopped by the app on its next chunk.
+- Commits are converted as they reach the screen, not at stop: their trees are released within
+  seconds, and the 400-commit limit per recording is gone (it now caps commits waiting for a mount).
+- JSON: `session`, `state`, `chunks`, `restarts[]`, `missingChunks`, `pendingOnDevice`, `incomplete`.
+  `perf dump` on the app is gone (the server answers it).
+
+### Other
+- `back` names the sheet's presentation as UIKit's style (`presentationOf: "UIKit"` in JSON).
+
 ## 0.1.0-canary.25
 
 ### New: `uitq perf`

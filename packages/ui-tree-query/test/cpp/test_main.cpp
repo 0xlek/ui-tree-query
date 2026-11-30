@@ -3,6 +3,8 @@
 #include "Gesture.hpp"
 #include "Json.hpp"
 #include "Perf.hpp"
+#include "PerfSpool.hpp"
+#include "PerfWire.hpp"
 #include "Styles.hpp"
 #include "Trace.hpp"
 #include "UiTreeQueryCore.h"
@@ -20,6 +22,10 @@
 #include <limits>
 #include <initializer_list>
 #include <string>
+#include <fstream>
+#include <unistd.h>
+#include <filesystem>
+#include <random>
 #include <thread>
 #include <vector>
 
@@ -250,6 +256,8 @@ TEST(query_reports_status_for_each_case) {
       fiber(0, 5, "RCTView", 13, R"({"testID":"off"})", arr4(-500, 0, 50, 50)),
       fiber(0, 5, "RCTView", 14, R"({"testID":"flat"})", arr4(1, 1, 1, 1)),
       fiber(0, 5, "RCTView", 0, R"({"testID":"untagged"})", arr4(1, 1, 1, 1)),
+      fiber(0, 5, "RCTText", 10, R"({"testID":"outer"})", arr4(10, 10, 50, 50)),
+      fiber(7, 5, "RCTVirtualText", 15, R"({"testID":"span"})", arr4(10, 10, 20, 20)),
   });
   Json j = query("measure", R"({"visibleOnly":false})", native, r);
   auto joined = j.get("joined");
@@ -257,7 +265,10 @@ TEST(query_reports_status_for_each_case) {
   CHECK_EQ(str(at(find(*joined, "clip"), {"status"})), "clipped");
   CHECK_EQ(str(at(find(*joined, "hid"), {"status"})), "hidden");
   CHECK_EQ(str(at(find(*joined, "off"), {"status"})), "offscreen");
-  CHECK_EQ(str(at(find(*joined, "flat"), {"status"})), "flattened");
+  // A View with a test id always forms a native view (Fabric's rule): without one it is still mounting.
+  CHECK_EQ(str(at(find(*joined, "flat"), {"status"})), "not-mounted");
+  // Text inside Text is drawn by its paragraph: flattened.
+  CHECK_EQ(str(at(find(*joined, "span"), {"status"})), "flattened");
   CHECK_EQ(str(at(find(*joined, "untagged"), {"status"})), "not-mounted");
 
   Json visible = query("measure", "{}", native, r);
@@ -809,7 +820,7 @@ TEST(views_of_a_screen_outside_the_window_are_detached_not_flattened) {
                          fiber(5, 5, "RCTText", 32, R"({"testID":"b-title"})", arr4(0, 0, 200, 20))});
   Json m = query("measure", R"({"visibleOnly":false})", native, r);
   auto st = [&](const char *id) { auto n = find(*m.get("joined"), id); return n ? str(n->get("status")) : std::string("none"); };
-  CHECK_EQ(st("a-wrap"), "flattened");
+  CHECK_EQ(st("a-wrap"), "not-mounted");  // a View with a test id is never flattened: still mounting
   CHECK_EQ(st("b"), "detached");
   CHECK_EQ(st("b-wrap"), "detached");
   CHECK_EQ(st("b-title"), "detached");
@@ -963,7 +974,7 @@ TEST(perf_analysis_names_state_held_too_high_and_merges_repeats) {
   for (auto &f : a.get("findings")->a) {
     if (str(f.get("rule")) == "state-too-high") {
       stateTooHigh++;
-      CHECK(str(f.get("message")).find("App's state change rendered 12 components inside it (13.0 ms)") != std::string::npos);
+      CHECK(str(f.get("message")).find("App's state change rendered 12 components inside it (13.0 ms with them)") != std::string::npos);
       CHECK(str(f.get("message")).find("only 1 (Counter)") != std::string::npos);
       CHECK(num(f.get("interactions")) == 2);
     }
@@ -1001,15 +1012,6 @@ TEST(perf_fabric_helpers_pair_commits_touch_parents_and_join_mounts_by_root) {
   auto touched = pf::touchedTags(parentOf, ms);
   std::set<int> t(touched.begin(), touched.end());
   CHECK(t.count(30) && t.count(20) && t.count(10) && t.count(1));
-  // Mounts by root: commit 0 was coalesced into commit 1's mount; commit 2 never mounted (no changes).
-  std::vector<pf::Commit> cs(3);
-  for (int i = 0; i < 3; i++) { cs[i].surface = 11; cs[i].t0 = 10.0 * i; cs[i].t1 = 10.0 * i + 1; }
-  std::vector<uintptr_t> roots = {100, 200, 300};
-  std::vector<pf::MountRecord> mounts = {{11, 200, 15}, {11, 999, 40}};
-  pf::joinMounts(cs, roots, mounts);
-  CHECK_EQ(cs[0].mountT, 15);
-  CHECK_EQ(cs[1].mountT, 15);
-  CHECK_EQ(cs[2].mountT, -1);  // not joined to a later, unrelated mount
 }
 
 TEST(perf_analysis_stays_quiet_where_the_rules_would_guess) {
@@ -1085,16 +1087,9 @@ TEST(perf_tool_time_counts_only_the_first_walk_and_marks_can_be_taken_back) {
   }
   pf::attributeToolTime(s);
   CHECK_EQ(s.commits[0].toolMs, 2);  // the walk in the committing task, not a later one
-  // A reused root address: the later commit takes the mount after its own commit.
-  std::vector<pf::Commit> cs(2);
-  cs[0].surface = cs[1].surface = 1;
-  cs[0].t0 = 0; cs[0].t1 = 1; cs[1].t0 = 50; cs[1].t1 = 51;
-  std::vector<uintptr_t> roots = {7, 7};
-  std::vector<pf::MountRecord> mounts = {{1, 7, 5}, {1, 7, 60}};
-  pf::joinMounts(cs, roots, mounts);
-  CHECK_EQ(cs[0].mountT, 5);
-  CHECK_EQ(cs[1].mountT, 60);
-  // A failed action takes its mark back; renders survive a snapshot by pointer copy.
+  // A failed action takes its mark back: still in the batch it is removed, already sent it is
+  // taken back in the next one; mark ids carry the process number.
+  pf::setProc(3);
   pf::begin("u");
   pf::mark("scroll list");
   uint64_t focus = pf::mark("focus field");
@@ -1106,12 +1101,15 @@ TEST(perf_tool_time_counts_only_the_first_walk_and_marks_can_be_taken_back) {
   r.type = "Row";
   rc.renders.push_back(r);
   pf::addRenders(std::move(rc));
-  pf::Session snap = pf::snapshot();
-  CHECK(snap.marks.size() == 1 && snap.marks[0].what == "scroll list");
-  CHECK(snap.renders.size() == 1 && snap.renders[0].renders[0].type == "Row");
-  pf::setReloaded();
-  CHECK(pf::snapshot().reloaded);
+  pf::Batch b = pf::takeBatch();
+  CHECK(b.marks.size() == 1 && b.marks[0].what == "scroll list" && (b.marks[0].id >> 32) == 3);
+  CHECK(b.renders.size() == 1 && b.renders[0].renders[0].type == "Row");
+  pf::unmark(b.marks[0].id);
+  pf::Batch b2 = pf::takeBatch();
+  CHECK(b2.unmarks.size() == 1 && b2.unmarks[0] == b.marks[0].id);
+  CHECK(pf::takeBatch().empty());
   pf::reset();
+  pf::setProc(0);
 }
 
 TEST(a_row_a_list_clipped_away_is_offscreen_and_one_still_mounting_inside_it_is_not) {
@@ -1138,93 +1136,342 @@ TEST(a_row_a_list_clipped_away_is_offscreen_and_one_still_mounting_inside_it_is_
   CHECK_EQ(st2("inside"), "not-mounted");
 }
 
-TEST(perf_commit_recorder_lifecycle_converts_releases_and_keeps_after_reload) {
+TEST(perf_commit_recorder_settles_at_mount_drains_releases_and_keeps_after_reload) {
   namespace pf = uitq::perf;
   static int released = 0;
   auto tree = [](int id) { return pf::Tree(new int(id), [](const void *p) { released++; delete static_cast<const int *>(p); }); };
-  int converted = 0;
-  auto convert = [&](const std::vector<pf::RawCommit> &raw, const std::vector<pf::MountRecord> &) {
-    converted++;
+  auto convert = [](const std::vector<pf::RawCommit> &raw) {
     std::vector<pf::Commit> out;
     for (auto &r : raw) {
-      if (!r.done) continue;
       pf::Commit c;
-      c.t0 = r.t0;
-      c.t1 = r.t1;
-      c.surface = r.surface;
+      c.t0 = r.t0; c.t1 = r.t1; c.mountT = r.mountT; c.surface = r.surface;
       out.push_back(c);
     }
     return out;
   };
-  std::vector<std::function<void()>> jobs;  // a manual executor: jobs run when the test says
-  pf::CommitRecorder rec(convert, [&](std::function<void()> j) { jobs.push_back(std::move(j)); });
-  auto commit = [&](int n) {
-    for (int i = 0; i < n; i++) {
-      rec.willCommit(1, 11, 1, tree(100 + i), 10.0 * i);
-      rec.didCommit(1, 11, tree(200 + i), 3, 10.0 * i + 1);
-    }
+  pf::CommitRecorder rec(convert);
+  auto alive = [] { return true; };
+  std::vector<uintptr_t> roots;
+  auto commit = [&](int surface, double t) {
+    rec.willCommit(1, surface, 1, tree(1), t);
+    pf::Tree root = tree(2);
+    roots.push_back(reinterpret_cast<uintptr_t>(root.get()));
+    rec.didCommit(1, surface, root, 3, t + 1);
   };
-  // A failed commit (will without did) is dropped; a dump while recording converts copies.
-  rec.start();
-  commit(2);
-  rec.willCommit(1, 11, 1, tree(999), 50);
-  auto live = rec.commits();
-  CHECK_EQ(live.commits.size(), 2u);
-  CHECK_EQ(released, 0);
-  // Stop: the conversion is pending; a dump says "converting"; running it publishes and releases.
-  rec.stop(false, [] { return true; });
-  CHECK(rec.commits().converting);
-  CHECK_EQ(jobs.size(), 1u);
-  jobs[0]();
-  jobs.clear();
-  CHECK_EQ(rec.commits().commits.size(), 2u);
-  CHECK_EQ(released, 5);  // 2 x (old + new) + the failed commit's old root
-  // Stop, then a new start before the conversion runs: the old conversion never publishes.
   released = 0;
   rec.start();
-  commit(1);
-  rec.stop(false, [] { return true; });
+  // Commits 0 and 1 on surface 11: 0 is coalesced into 1's mount; 2 on surface 12 has no mount yet.
+  commit(11, 0);
+  commit(11, 10);
+  commit(12, 20);
+  CHECK(rec.drain(30, false, alive).empty());  // nothing settled yet
+  rec.mounted(11, roots[1], 25);
+  rec.mounted(11, 0xdead, 26);  // an unknown root: nothing
+  auto d = rec.drain(30, false, alive);
+  CHECK_EQ(d.size(), 2u);
+  if (d.size() == 2) {
+    CHECK_EQ(d[0].mountT, 25);
+    CHECK_EQ(d[1].mountT, 25);
+  }
+  CHECK_EQ(released, 4);  // the two settled commits' trees, released by the drain
+  CHECK_EQ(rec.pendingCommits(), 1u);
+  // Never mounted (a commit that changed nothing on screen): settled without a mount after 2 s.
+  CHECK(rec.drain(1000, false, alive).empty());
+  auto late = rec.drain(2100, false, alive);
+  CHECK(late.size() == 1 && late[0].mountT == -1);
+  // A commit that failed (will without did) is released, never converted.
+  released = 0;
+  rec.willCommit(1, 11, 1, tree(9), 3000);
+  CHECK(rec.drain(5100, false, alive).empty());
+  CHECK_EQ(released, 1);
+  // A did-commit after the drain removed others still finds its will (pairing by id).
+  rec.willCommit(1, 11, 1, tree(9), 6000);
+  commit(12, 6001);
+  rec.mounted(12, roots.back(), 6005);
+  CHECK_EQ(rec.drain(6010, false, alive).size(), 1u);
+  rec.didCommit(1, 11, tree(8), 1, 6011);
+  CHECK_EQ(rec.drain(6012, true, alive).size(), 1u);  // all: settled without a mount
+  // Stop: what is left is settled by the next drain; a commit racing stop is not recorded.
+  commit(11, 7000);
+  rec.stop();
+  released = 0;
+  rec.willCommit(1, 11, 1, tree(7), 7001);
+  CHECK_EQ(released, 1);  // dropped at once
+  auto fin = rec.drain(7002, false, alive);
+  CHECK(fin.size() == 1 && fin[0].mountT == -1);
+  // A reload: what is recorded is settled and kept (never released), and still converted.
   rec.start();
-  commit(3);
-  jobs[0]();
-  jobs.clear();
-  auto now = rec.commits();
-  CHECK(!now.converting);
-  CHECK_EQ(now.commits.size(), 3u);  // the new recording's, not the old one's
-  // Start, reload, stop: nothing released, the trees are kept and still read for the report.
-  rec.start();  // releases the previous recording, which was never stopped (its runtime is alive)
   released = 0;
-  commit(2);
-  rec.stop(true, nullptr);
-  CHECK(jobs.empty());
+  commit(11, 8000);
+  rec.reloaded();
+  auto kept = rec.drain(8001, false, alive);
+  CHECK_EQ(kept.size(), 1u);
   CHECK_EQ(released, 0);
-  CHECK_EQ(rec.commits().commits.size(), 2u);
-  rec.start();  // the next recording: the kept trees stay kept
+  CHECK(rec.keptCommits() >= 1);
+  // The runtime died before the drain released them: kept instead.
+  commit(11, 9000);
+  rec.mounted(11, roots.back(), 9001);
+  size_t before = rec.keptCommits();
+  rec.drain(9002, false, [] { return false; });
   CHECK_EQ(released, 0);
-  CHECK(rec.keptCommits() >= 2);
-  // The runtime died while converting after stop: the trees are kept instead of released.
+  CHECK_EQ(rec.keptCommits(), before + 1);
+  // A new recording drops what the previous one left unsettled.
+  commit(11, 9100);
   released = 0;
-  commit(1);
-  rec.stop(false, [] { return false; });
-  jobs[0]();
-  jobs.clear();
-  CHECK_EQ(released, 0);
-  // A commit racing stop (it passed the hook's check just before) is not recorded.
   rec.start();
-  rec.stop(false, [] { return true; });
-  jobs.clear();
-  released = 0;
-  rec.willCommit(1, 11, 1, tree(7), 1);
-  CHECK_EQ(released, 1);  // dropped at once, nothing kept for later
-  // An executor that cannot start a thread: the conversion runs where stop was called.
-  pf::CommitRecorder failing(convert, [](std::function<void()>) { throw std::runtime_error("no thread"); });
-  failing.start();
-  failing.willCommit(1, 5, 1, tree(1), 1);
-  failing.didCommit(1, 5, tree(2), 1, 2);
-  failing.stop(false, [] { return true; });
-  auto fr = failing.commits();
-  CHECK(!fr.converting && fr.commits.size() == 1);
-  (void)converted;
+  CHECK_EQ(released, 2);
+  CHECK_EQ(rec.pendingCommits(), 0u);
+}
+
+TEST(perf_chunks_round_trip_and_assemble_across_restarts) {
+  namespace pf = uitq::perf;
+  auto chunk = [](uint32_t proc, uint64_t seq, double t0, double t1, double wall) {
+    pf::Chunk c;
+    c.session = "p-20261130-101010-abcd";
+    c.tag = "budgets";
+    c.proc = proc; c.seq = seq; c.t0 = t0; c.t1 = t1; c.wall = wall;
+    return c;
+  };
+  // Process 0: starts at 1000 (its steady clock), a tap, then a scroll that failed and was taken back.
+  pf::Chunk a = chunk(0, 0, 1000, 1300, 50000);
+  a.begins = "start";
+  a.marks = {{1100, "tap row", 1}, {1200, "scroll list", 2}};
+  pf::RenderCommit rc;
+  rc.t = 1110; rc.surface = 1; rc.walkMs = 0.4;
+  pf::Render r;
+  r.type = "Row"; r.owner = "List"; r.kind = 0; r.cause = pf::CState | pf::CParent; r.keys = {"f:onPress"}; r.hosts = {40, 41};
+  r.actualMs = 1.5; r.selfMs = 0.25; r.parent = -1; r.memo = true;
+  rc.renders = {r};
+  a.renders = {rc};
+  pf::Commit cm;
+  cm.t0 = 1111; cm.t1 = 1112; cm.mountT = 1120; cm.surface = 1; cm.source = 1; cm.affected = 3; cm.cloned = 2; cm.nodes = 9;
+  cm.mutations = {{16, 40, -1, "Paragraph", 1}, {4, 41, 30, "View", 0}};
+  cm.touched = {40, 30}; cm.touchedContent = {40};
+  a.commits = {cm};
+  pf::Chunk b = chunk(0, 1, 1300, 1600, 50300);
+  b.unmarks = {2};
+  // Process 1 (the app restarted 3 s later): its clock restarts at 50.
+  pf::Chunk c = chunk(1, 0, 50, 400, 53700);
+  c.begins = "restart";
+  c.marks = {{100, "tap save", (uint64_t(1) << 32) | 1}};
+  pf::Chunk d = chunk(1, 2, 400, 500, 53800);  // seq 1 is missing
+  d.final = true;
+  d.stopT = 480;
+  // Round trip through JSON text.
+  pf::Chunk back = pf::chunkFromJson(Json::parse(pf::toJson(a).dump()));
+  CHECK(back.session == a.session && back.proc == 0 && back.seq == 0 && back.begins == "start");
+  CHECK(back.marks.size() == 2 && back.marks[1].id == 2);
+  CHECK(back.renders.size() == 1 && back.renders[0].renders.size() == 1);
+  if (!back.renders.empty() && !back.renders[0].renders.empty()) {
+    auto &x = back.renders[0].renders[0];
+    CHECK(x.type == "Row" && x.owner == "List" && x.cause == r.cause && x.keys == r.keys && x.hosts == r.hosts && x.memo && x.selfMs == 0.25 && x.actualMs == 1.5);
+  }
+  CHECK(back.commits.size() == 1 && back.commits[0].mutations.size() == 2 && back.commits[0].mutations[1].parent == 30 && back.commits[0].touchedContent == cm.touchedContent && back.commits[0].mountT == 1120);
+  bool threw = false;
+  try {
+    pf::chunkFromJson(Json::parse(R"({"v":1,"proc":0,"seq":0})"));
+  } catch (const std::exception &) {
+    threw = true;
+  }
+  CHECK(threw);
+  // Assembly: any order, a duplicate, the taken-back mark gone, the restart opening an interaction.
+  uint64_t gaps = 0;
+  pf::Session s = pf::assemble({d, c, b, a, a}, &gaps);
+  CHECK_EQ(gaps, 1u);
+  CHECK(!s.running);
+  CHECK_EQ(s.start, 1000);
+  CHECK(s.restarts.size() == 1 && s.restarts[0].reason == "restart");
+  if (!s.restarts.empty()) {
+    CHECK(s.restarts[0].t > 1600);                                     // after process 0's end
+    CHECK(std::fabs(s.restarts[0].downMs - (53700 - 350 - 50300)) < 1);  // wall clock between them
+  }
+  std::vector<std::string> labels;
+  for (auto &m : s.marks) labels.push_back(m.what);
+  CHECK((labels == std::vector<std::string>{"tap row", "app restarted, recording resumed", "tap save"}));
+  CHECK(s.stop > s.restarts[0].t && s.commits.size() == 1 && s.commits[0].mountT == 1120);
+  Json rep = pf::analyze(s);
+  CHECK(rep.get("restarts") && rep.get("restarts")->a.size() == 1);
+  bool resumed = false;
+  for (auto &iv : rep.get("interactions")->a) resumed = resumed || str(iv.get("label")) == "app restarted, recording resumed";
+  CHECK(resumed);
+  // A recording still running (no final chunk) ends at its last chunk.
+  pf::Session live = pf::assemble({a, b});
+  CHECK(live.running && live.stop == 1600);
+  // A reload in the same process: no clock shift, an interaction opens.
+  pf::Chunk e = chunk(0, 2, 1700, 1800, 50500);
+  e.begins = "reload";
+  pf::Session rl = pf::assemble({a, b, e});
+  CHECK(rl.restarts.size() == 1 && rl.restarts[0].reason == "reload" && rl.restarts[0].t == 1700);
+}
+
+TEST(perf_spool_writes_sends_oldest_first_and_deletes_on_ack) {
+  namespace pf = uitq::perf;
+  namespace fs = std::filesystem;
+  fs::path dir = fs::temp_directory_path() / ("uitq-spool-test-" + std::to_string(::getpid()));
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+  pf::Spool sp;
+  CHECK(sp.configure(dir.string()));
+  auto chunk = [](const char *session, uint32_t proc, uint64_t seq) {
+    pf::Chunk c;
+    c.session = session; c.proc = proc; c.seq = seq; c.t0 = 1; c.t1 = 2;
+    return c;
+  };
+  CHECK(sp.write(chunk("p-b", 0, 1)));
+  CHECK(sp.write(chunk("p-b", 0, 0)));
+  CHECK(sp.write(chunk("p-a", 2, 10)));
+  CHECK_EQ(sp.pending(), 3u);
+  std::string body;
+  CHECK(sp.next(10, &body));
+  CHECK_EQ(pf::chunkFromJson(Json::parse(body)).session, "p-a");  // the older session first
+  CHECK(!sp.next(10, &body));  // one in flight at a time
+  sp.resend();
+  CHECK(sp.next(10, &body));   // the same one again after a lost connection
+  CHECK_EQ(pf::chunkFromJson(Json::parse(body)).session, "p-a");
+  sp.ack("p-a", 2, 10);
+  CHECK_EQ(sp.pending(), 2u);
+  CHECK(sp.next(10, &body));
+  pf::Chunk n = pf::chunkFromJson(Json::parse(body));
+  CHECK(n.session == "p-b" && n.seq == 0);
+  // A later process finds what was not acknowledged; a partial write is removed.
+  { std::ofstream(dir / "c-x.json.tmp") << "{"; }
+  pf::Spool again;
+  CHECK(again.configure(dir.string()));
+  CHECK_EQ(again.pending(), 2u);
+  CHECK(!fs::exists(dir / "c-x.json.tmp"));
+  // The running recording's state survives; cleared at stop.
+  CHECK(!again.readState());
+  CHECK(again.writeState({"p-b", "budgets", 3, 0}));
+  auto st = again.readState();
+  CHECK(st && st->session == "p-b" && st->tag == "budgets" && st->proc == 3 && st->wall > 0);
+  again.clearState();
+  CHECK(!again.readState());
+  // An ack for a chunk not in flight still deletes it; unknown acks are harmless.
+  again.ack("p-b", 0, 1);
+  again.ack("nope", 0, 0);
+  CHECK_EQ(again.pending(), 1u);
+  fs::remove_all(dir, ec);
+}
+
+TEST(perf_settling_at_mount_matches_the_batch_join_on_random_sequences) {
+  // The incremental settle gives every commit the mount of the first commit at or after it on its
+  // surface whose root was mounted after it committed (the old batch join), over random sequences.
+  namespace pf = uitq::perf;
+  std::mt19937 rng(7);
+  for (int round = 0; round < 300; round++) {
+    std::vector<std::pair<int, uintptr_t>> commits;  // surface, root
+    struct Ev { bool mount; int surface; size_t commit; double t; };
+    std::vector<pf::Tree> trees;
+    pf::CommitRecorder rec([](const std::vector<pf::RawCommit> &raw) {
+      std::vector<pf::Commit> out;
+      for (auto &r : raw) {
+        pf::Commit c;
+        c.t0 = r.t0; c.t1 = r.t1; c.mountT = r.mountT; c.surface = r.surface;
+        out.push_back(c);
+      }
+      return out;
+    });
+    rec.start();
+    std::vector<double> expected;
+    std::vector<int> surfaceOf;
+    std::vector<double> t1s;
+    std::vector<bool> mountedRoot;
+    std::vector<double> mountAt;
+    double t = 0;
+    int n = 2 + int(rng() % 12);
+    for (int i = 0; i < n; i++) {
+      int surface = 1 + int(rng() % 2);
+      pf::Tree root(new int(i), [](const void *p) { delete static_cast<const int *>(p); });
+      trees.push_back(root);
+      rec.willCommit(1, surface, 1, nullptr, t);
+      rec.didCommit(1, surface, root, 1, t + 1);
+      surfaceOf.push_back(surface);
+      t1s.push_back(t + 1);
+      t += 2;
+      bool mount = rng() % 3 == 0;
+      mountedRoot.push_back(mount);
+      mountAt.push_back(mount ? t : -1);
+      if (mount) rec.mounted(surface, reinterpret_cast<uintptr_t>(root.get()), t);
+      t += 1;
+    }
+    for (int i = 0; i < n; i++) {
+      double m = -1;
+      for (int j = i; j < n; j++) {
+        if (surfaceOf[j] == surfaceOf[i] && mountedRoot[j]) {
+          m = mountAt[j];
+          break;
+        }
+      }
+      expected.push_back(m);
+    }
+    auto got = rec.drain(t + 10, true, [] { return true; });
+    CHECK_EQ(got.size(), size_t(n));
+    std::sort(got.begin(), got.end(), [](const pf::Commit &a, const pf::Commit &b) { return a.t0 < b.t0; });
+    for (int i = 0; i < n && i < int(got.size()); i++) {
+      if (got[i].mountT != expected[i]) {
+        CHECK_EQ(got[i].mountT, expected[i]);
+        return;
+      }
+    }
+  }
+}
+
+TEST(perf_nodes_leaves_react_natives_own_views_and_hidden_screens_out) {
+  // A ScrollView's content container (collapsable={false}, set by ScrollView itself) is not advice;
+  // the Views of a screen under a pushed one are not counted as this screen's or as flattened.
+  std::string native = screenAt(3, nv(1, 0, 0, 400, 800, "", nv(20, 0, 0, 400, 800, "", nv(21, 0, 0, 400, 800, "", nv(22, 0, 0, 400, 50)))));
+  std::string r = react({fiber(-1, 3, nullptr, 0, "null"),
+                         fiber(0, 5, "RCTScrollView", 20, R"({"testID":"list"})", arr4(0, 0, 400, 800)),
+                         fiber(1, 0, "ScrollView", 0, "null"),
+                         fiber(2, 5, "RCTScrollContentView", 21, R"({"collapsable":false})", arr4(0, 0, 400, 800)),
+                         fiber(3, 5, "RCTView", 22, R"({"style":{"backgroundColor":"red"}})", arr4(0, 0, 400, 50)),
+                         fiber(0, 5, "RNSScreen", 30, R"({"testID":"home"})", arr4(0, 0, 400, 800)),  // under the pushed one: no view
+                         fiber(5, 5, "RCTView", 31, R"({"style":{"padding":2}})", arr4(0, 0, 400, 100)),
+                         fiber(6, 5, "RCTView", 32, R"({"testID":"home-title"})", arr4(0, 0, 400, 40))});
+  Json m = query("perfnodes", "{}", native, r);
+  CHECK(m.get("removable") && m.get("removable")->a.empty());
+  CHECK(num(m.get("notShown")) >= 1);
+  CHECK_EQ(num(m.get("viewsFlattened")), 0);
+  const Json *reasons = m.get("reasons");
+  CHECK(reasons && !reasons->a.empty());
+}
+
+TEST(perf_analysis_keeps_an_animations_tail_with_its_interaction_and_skips_library_subjects) {
+  namespace pf = uitq::perf;
+  pf::Session s;
+  s.start = 0;
+  s.stop = 2000;
+  s.marks = {{100, "swipe month", 1}, {500, "scroll list", 2}};
+  // The swipe's animation commits every 16 ms until 520 ms, past the scroll's mark.
+  for (double t = 120; t <= 520; t += 16) {
+    pf::Commit c;
+    c.t0 = t; c.t1 = t + 1; c.mountT = t + 20; c.source = 1;  // 20 ms to screen: under two frames
+    c.mutations = {{16, 9, -1, "View", 1}};
+    s.commits.push_back(c);
+  }
+  // A navigation library component changing its state and rendering 12 others, none changed.
+  pf::RenderCommit rc;
+  rc.t = 150;
+  pf::Render nav;
+  nav.type = "SceneView"; nav.cause = pf::CState; nav.hosts = {1};
+  rc.renders.push_back(nav);
+  for (int k = 0; k < 12; k++) {
+    pf::Render r;
+    r.type = "Row" + std::to_string(k); r.cause = pf::CParent; r.parent = 0; r.hosts = {50 + k};
+    rc.renders.push_back(r);
+  }
+  s.renders.push_back(rc);
+  Json a = pf::analyze(s);
+  const Json *iv = a.get("interactions");
+  CHECK(iv && iv->a.size() == 2);
+  if (iv && iv->a.size() == 2) {
+    CHECK_EQ(str(iv->a[1].get("label")), "scroll list");
+    CHECK_EQ(num(iv->a[1].get("commits")), 0);  // the animation's tail stayed with the swipe
+  }
+  for (auto &f : a.get("findings")->a) {
+    CHECK(str(f.get("rule")) != "slow-commit");     // 21 ms to screen is not slow
+    CHECK(str(f.get("message")).find("SceneView") == std::string::npos);  // not the app's to change
+  }
 }
 
 TEST(perf_nodes_follows_fabrics_rule_and_advises_only_safe_removals) {

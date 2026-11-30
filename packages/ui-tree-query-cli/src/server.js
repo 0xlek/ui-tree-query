@@ -6,8 +6,10 @@ const path = require('path');
 const { EventEmitter } = require('events');
 const { WebSocketServer } = require('ws');
 const { Registry, httpError } = require('./registry');
+const { SessionStore, SESSION_ID } = require('./sessions');
+const analyzer = require('./analyzer');
 
-const COMMANDS = new Set(['ping', 'tree', 'measure', 'fits', 'squeezed', 'testids', 'styles', 'screenshot', 'fps', 'trace', 'covered', 'layers', 'touchmap', 'pressstate', 'align', 'perf', 'perfnodes', 'scrollstate', 'route', 'screens', 'open', 'back', 'touch', 'gesture', 'tap', 'scroll', 'focus', 'type', 'blur']);
+const COMMANDS = new Set(['perfflush', 'ping', 'tree', 'measure', 'fits', 'squeezed', 'testids', 'styles', 'screenshot', 'fps', 'trace', 'covered', 'layers', 'touchmap', 'pressstate', 'align', 'perf', 'perfnodes', 'scrollstate', 'route', 'screens', 'open', 'back', 'touch', 'gesture', 'tap', 'scroll', 'focus', 'type', 'blur']);
 const WEB_ROOT = path.join(__dirname, '..', 'web');
 const STATIC = { '/': 'index.html', '/app.js': 'app.js', '/geometry.js': 'geometry.js', '/style.css': 'style.css' };
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8' };
@@ -47,6 +49,8 @@ function validateScreenshot(o, where) {
 }
 
 const FPS_ACTIONS = ['show', 'hide', 'start', 'stop', 'read', 'list', 'status'];
+const PERF_ACTIONS = ['start', 'stop', 'status', 'mark', 'dump', 'list', 'rm'];
+const PERF_STOP_WAIT_MS = 10000;  // for the app's final chunk after stop
 
 /** fps: {action, id? (recording id), interval? (sample interval in ms, 50-10000)}. */
 function validateFps(params) {
@@ -282,15 +286,25 @@ function validateParams(params, cmd) {
     return { url: params.url };
   }
   if (cmd === 'gesture') return validateGesture(params);
+  if (cmd === 'perfflush') {
+    if (Object.keys(params).length) throw httpError(400, 'perfflush takes no fields');
+    return {};
+  }
   if (cmd === 'perf') {
     const out = {};
     for (const [k, v] of Object.entries(params)) {
       if (k === 'action') {
-        if (!['start', 'stop', 'status', 'mark', 'dump'].includes(v)) throw httpError(400, 'perf action must be start, stop, status, mark or dump');
+        if (!PERF_ACTIONS.includes(v)) throw httpError(400, `perf action must be one of ${PERF_ACTIONS.join(', ')}`);
         out.action = v;
       } else if (k === 'tag' || k === 'label') {
         if (typeof v !== 'string' || !v || v.length > 200) throw httpError(400, `${k} must be a non-empty string of at most 200 characters`);
         out[k] = v;
+      } else if (k === 'session') {
+        if (typeof v !== 'string' || !/^p-[0-9a-f-]{1,40}$/.test(v)) throw httpError(400, 'session must be a perf session id (p-YYYYMMDD-HHMMSS-xxxx) or a prefix of one');
+        out.session = v;
+      } else if (k === 'force') {
+        if (typeof v !== 'boolean') throw httpError(400, 'force must be true or false');
+        out.force = v;
       } else throw httpError(400, `Unknown perf field "${k}"`);
     }
     if (!out.action) throw httpError(400, 'perf needs action');
@@ -369,11 +383,12 @@ function validateParams(params, cmd) {
   return out;
 }
 
-function createServer({ port = 8347, host = '127.0.0.1', timeoutMs = 10000, log = () => {}, registry = new Registry() } = {}) {
+function createServer({ port = 8347, host = '127.0.0.1', timeoutMs = 10000, log = () => {}, registry = new Registry(), perfRoot, analyze = analyzer.analyze } = {}) {
   const events = new EventEmitter();
   const pending = new Map();
   let nextId = 1;
   registry.load();
+  const sessions = new SessionStore(perfRoot || path.join(path.dirname(registry.storePath), 'perf'));
 
   const changed = () => events.emit('devices', registry.list());
 
@@ -383,11 +398,129 @@ function createServer({ port = 8347, host = '127.0.0.1', timeoutMs = 10000, log 
     try {
       if (!COMMANDS.has(cmd)) throw httpError(400, `Unknown command "${cmd}"`);
       clean = validateParams(params, cmd);
+      if (cmd === 'perf') return perfRequest(selector, clean);
       device = registry.resolve(selector);
     } catch (e) {
       return Promise.reject(e);
     }
+    return send(device, cmd, clean);
+  }
+
+  // ---- perf: sessions stored here; the app streams chunks; reports are computed from the store.
+
+  /** A device by selector, connected or not (null without a selector when none or several are connected). */
+  function deviceOf(selector) {
+    try {
+      return registry.resolve(selector);
+    } catch (e) {
+      if (!selector) return null;
+      const terms = String(selector).split(',').map((t) => t.trim()).filter(Boolean);
+      const r = registry.records.get(terms[0]) || [...registry.records.values()].find((x) => terms.every((t) => x.id.startsWith(t) || x.bundleId === t || x.appName === t || x.label === t || x.platform === t));
+      if (r) return r;
+      throw e;
+    }
+  }
+
+  const connected = (device) => device && device.state === 'connected' && registry.socketOf(device.id);
+  const perfReply = (device, result, started) => ({ type: 'response', ok: true, device: device ? device.id : result.device, app: device ? device.appName : undefined, ms: Date.now() - started, result });
+
+  async function report(meta, extra = {}) {
+    const { text, count } = sessions.chunksText(meta.id);
+    const r = count ? await analyze(text) : { ok: true, tag: meta.tag, durationMs: 0, running: meta.state === 'recording', interactions: [], findings: [], commits: 0, reactCommits: 0, renders: 0 };
+    const out = { ...r, ok: true, session: meta.id, state: meta.state, chunks: count, ...extra };
+    if (out.missingChunks || extra.pendingOnDevice) out.incomplete = true;
+    return out;
+  }
+
+  async function perfRequest(selector, p) {
+    const started = Date.now();
+    const action = p.action;
+    if (action === 'list') {
+      const list = sessions.list().filter((s) => !selector || (() => {
+        try {
+          return s.device === deviceOf(selector).id;
+        } catch {
+          return false;
+        }
+      })());
+      return perfReply(null, { ok: true, action: 'list', sessions: list, device: selector || '' }, started);
+    }
+    if (action === 'rm') {
+      if (!p.session) throw httpError(400, 'perf rm needs a session');
+      const meta = sessions.find(p.session);
+      if (!meta) throw httpError(404, `No perf session "${p.session}"`);
+      if ((meta.state === 'recording' || meta.state === 'stopping') && connected(registry.records.get(meta.device))) throw httpError(409, `${meta.id} is still recording: stop it first`);
+      sessions.remove(meta.id);
+      return perfReply(null, { ok: true, action: 'rm', removed: meta.id, device: meta.device }, started);
+    }
+    if (action === 'dump') {
+      const device = deviceOf(selector);
+      const meta = p.session ? sessions.find(p.session) : device ? sessions.active(device.id) || sessions.find(null, device.id) : sessions.find(null);
+      if (!meta) throw httpError(404, p.session ? `No perf session "${p.session}"` : 'No perf sessions stored. Start one with: uitq perf start');
+      const app = registry.records.get(meta.device);
+      let extra = {};
+      if (meta.state === 'recording' && connected(app)) extra = await flush(app, meta.id);
+      return perfReply(app || null, await report(sessions.read(meta.id) || meta, extra), started);
+    }
+    const device = registry.resolve(selector);
+    if (action === 'start') {
+      const prev = sessions.active(device.id);
+      const meta = sessions.create({ tag: p.tag, device: device.id, app: device.appName, platform: device.platform });
+      const res = await send(device, 'perf', { action: 'start', session: meta.id, ...(p.tag ? { tag: p.tag } : {}), ...(p.force ? { force: true } : {}) });
+      const r = res.result || {};
+      if (r.ok === false) {
+        sessions.remove(meta.id);
+        return res;
+      }
+      // A session the app no longer records (replaced, or its storage was wiped): ended here.
+      if (prev && prev.id !== meta.id) {
+        const now = sessions.read(prev.id);
+        if (now && (now.state === 'recording' || now.state === 'stopping')) sessions.update(prev.id, { state: 'stopped', stoppedAt: new Date().toISOString() });
+      }
+      return { ...res, result: { ...r, session: meta.id } };
+    }
+    if (action === 'stop') {
+      const res = await send(device, 'perf', { action: 'stop' });
+      const r = res.result || {};
+      if (r.ok === false) return res;
+      const id = r.session || (sessions.active(device.id) || {}).id;
+      const meta = id && sessions.read(id);
+      if (!meta) return { ...res, result: { ...r, ok: true, action: 'stop', wasRecording: false } };
+      let finalArrived = meta.state === 'stopped';
+      if (!finalArrived) {
+        if (meta.state === 'recording') sessions.update(meta.id, { state: 'stopping' });
+        finalArrived = await sessions.waitFor((sid, chunk) => sid === meta.id && chunk.final, PERF_STOP_WAIT_MS);
+      }
+      // Ended here even when the app's last chunks are still on the device: they arrive later.
+      if (!finalArrived) sessions.update(meta.id, { state: 'stopped', stoppedAt: new Date().toISOString() });
+      const rep = await report(sessions.read(meta.id), finalArrived ? {} : { pendingOnDevice: true });
+      return { ...res, result: { ...rep, action: 'stop', wasRecording: r.wasRecording !== false } };
+    }
+    if (action === 'status') {
+      const res = await send(device, 'perf', { action: 'status' });
+      const meta = sessions.active(device.id);
+      return { ...res, result: { ...(res.result || {}), ...(meta ? { session: meta.id, state: meta.state } : {}) } };
+    }
+    return send(device, 'perf', p);  // mark
+  }
+
+  /** Asks the app to write what it recorded so far, then waits until that chunk is stored here. */
+  async function flush(app, id) {
+    let res;
+    try {
+      res = await send(app, 'perfflush', {});
+    } catch {
+      return { pendingOnDevice: true };
+    }
+    const last = res.result && res.result.last;
+    if (!last || last.session !== id || sessions.has(id, last.proc, last.seq)) return {};
+    const ok = await sessions.waitFor((sid, chunk) => sid === id && chunk.proc === last.proc && chunk.seq >= last.seq, 5000);
+    return ok || sessions.has(id, last.proc, last.seq) ? {} : { pendingOnDevice: true };
+  }
+
+  function send(device, cmd, clean) {
     const socket = registry.socketOf(device.id);
+    if (!socket) return Promise.reject(httpError(409, `${device.id} is not connected`));
     return new Promise((resolve, reject) => {
       const id = nextId++;
       const started = Date.now();
@@ -418,6 +551,21 @@ function createServer({ port = 8347, host = '127.0.0.1', timeoutMs = 10000, log 
         if (result.replaced) result.replaced.terminate();
         log(`connected    ${result.record.id}  ${result.record.appName || result.record.bundleId} ${result.record.appVersion || ''} · ${result.record.os || result.record.platform} · ${result.record.deviceName || ''}`);
         changed();
+      } else if (msg.type === 'perfChunk') {
+        const deviceId = registry.idOfSocket(socket);
+        const rec = deviceId && registry.records.get(deviceId);
+        const chunk = msg.chunk;
+        if (!chunk || typeof chunk !== 'object' || typeof chunk.session !== 'string' || !SESSION_ID.test(chunk.session) || !Number.isInteger(chunk.proc) || !Number.isInteger(chunk.seq)) return;
+        let stop = false;
+        try {
+          const { meta } = sessions.put(chunk, { device: deviceId, app: rec && rec.appName, platform: rec && rec.platform });
+          // Stopped here while the app was away (or replaced): the app ends its recording.
+          stop = !chunk.final && meta.state === 'stopped';
+        } catch (e) {
+          log(`perf chunk not stored: ${e.message}`);
+          return;  // not acknowledged: the app keeps it and sends it again
+        }
+        socket.send(JSON.stringify({ type: 'perfAck', session: chunk.session, proc: chunk.proc, seq: chunk.seq, ...(stop ? { stop: true } : {}) }));
       } else if (msg.type === 'response') {
         const entry = pending.get(msg.id);
         if (!entry || entry.socket !== socket) return;
@@ -530,6 +678,7 @@ function createServer({ port = 8347, host = '127.0.0.1', timeoutMs = 10000, log 
   return {
     events,
     registry,
+    sessions,
     devices: () => registry.list(),
     request,
     address: () => server.address(),

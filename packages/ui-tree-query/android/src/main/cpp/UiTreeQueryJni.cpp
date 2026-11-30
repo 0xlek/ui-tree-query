@@ -63,10 +63,25 @@ extern "C" JNIEXPORT jbyteArray JNICALL Java_expo_modules_uitreequery_UiTreeQuer
   return ownedBytes(env, UiTreeQueryPerfCommand(reinterpret_cast<void *>(runtime), p.c_str()));
 }
 
-extern "C" JNIEXPORT jbyteArray JNICALL Java_expo_modules_uitreequery_UiTreeQueryCore_perfDump(JNIEnv *env, jobject, jbyteArray params) {
-  std::string p = bytes(env, params);
-  return ownedBytes(env, UiTreeQueryPerfDump(p.c_str()));
+extern "C" JNIEXPORT void JNICALL Java_expo_modules_uitreequery_UiTreeQueryCore_perfConfigure(JNIEnv *env, jobject, jbyteArray dir) {
+  std::string d = bytes(env, dir);
+  UiTreeQueryPerfConfigure(d.c_str());
 }
+
+extern "C" JNIEXPORT jbyteArray JNICALL Java_expo_modules_uitreequery_UiTreeQueryCore_perfFlushRaw(JNIEnv *env, jobject, jint timeoutMs) {
+  return ownedBytes(env, UiTreeQueryPerfFlush(int(timeoutMs)));
+}
+
+extern "C" JNIEXPORT jbyteArray JNICALL Java_expo_modules_uitreequery_UiTreeQueryCore_perfNextChunkRaw(JNIEnv *env, jobject, jint timeoutMs) {
+  return ownedBytes(env, UiTreeQueryPerfNextChunk(int(timeoutMs)));
+}
+
+extern "C" JNIEXPORT jint JNICALL Java_expo_modules_uitreequery_UiTreeQueryCore_perfAck(JNIEnv *env, jobject, jbyteArray message) {
+  std::string m = bytes(env, message);
+  return UiTreeQueryPerfAck(m.c_str());
+}
+
+extern "C" JNIEXPORT void JNICALL Java_expo_modules_uitreequery_UiTreeQueryCore_perfResend(JNIEnv *, jobject) { UiTreeQueryPerfResend(); }
 
 extern "C" JNIEXPORT void JNICALL Java_expo_modules_uitreequery_UiTreeQueryCore_perfUnmark(JNIEnv *, jobject, jlong id) {
   UiTreeQueryPerfUnmark((unsigned long long)id);

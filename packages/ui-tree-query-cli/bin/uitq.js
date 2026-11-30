@@ -146,8 +146,13 @@ Commands
                 uitq perf start [tag]     record React renders (which components, why: mounted, props,
                                           state, context, parent) and Fabric commits / mounts natively
                 uitq tap|press|swipe|...  each action is an interaction in the report
-                uitq perf stop            stop and print the report (exit 1 with warnings)
-                uitq perf dump [--all] [--json]   the report so far (while recording too)
+                uitq perf stop            stop and print the report (exit 1 with warnings, 2 when
+                                          part of the recording is still on the device)
+                uitq perf dump [session] [--all] [--json]   the report so far (while recording too);
+                                          works with the app closed: sessions are stored by the server
+                                          (UITQ_HOME/perf), streamed by the app as it records, and
+                                          survive app restarts and reloads (recording resumes)
+                uitq perf list | rm <session>   stored sessions
                 uitq perf mark <label>    start a new interaction by name
                 uitq perf nodes [--json]  host elements, native views, why each View is native, wrappers
                                           native for one removable prop, chains of single-child elements
@@ -386,7 +391,7 @@ async function main() {
 
   if (cmd === 'perf') {
     const action = positionals[1] || 'dump';
-    const ACTIONS = ['start', 'stop', 'dump', 'mark', 'status', 'nodes'];
+    const ACTIONS = ['start', 'stop', 'dump', 'mark', 'status', 'nodes', 'list', 'rm'];
     if (!ACTIONS.includes(action)) throw new Error(`Unknown perf action "${action}". Use one of: ${ACTIONS.join(', ')}`);
     const waitMs = Number(o.wait) * 1000;
     if (action === 'nodes') {
@@ -399,31 +404,49 @@ async function main() {
       const st = await query({ port, device, cmd: 'perf', params: { action: 'status' }, waitMs });
       if (!(st.result && st.result.running)) throw refusal(`${st.device || device} · not recording: nothing to mark. Run uitq perf start first.`, { status: 'not-recording' });
     }
-    const params = { action: action === 'stop' ? 'stop' : action };
+    const params = { action };
     if (action === 'start' && positionals[2]) params.tag = positionals[2];
+    if ((action === 'dump' || action === 'rm') && positionals[2]) params.session = positionals[2];
+    if (action === 'rm' && !params.session) throw new Error('Usage: uitq perf rm <session>');
+    if (action === 'start' && o.force) params.force = true;
     if (action === 'mark') {
       if (!positionals[2]) throw new Error('Usage: uitq perf mark <label>');
       params.label = positionals.slice(2).join(' ');
     }
     const res = await query({ port, device, cmd: 'perf', params, waitMs });
     const r = res.result || {};
-    if (r.ok === false) throw new Error(r.error || 'perf failed');
+    if (r.ok === false) {
+      if (r.running) throw refusal(`${res.device || device} · ${r.error}`, { status: 'recording' });
+      throw new Error(r.error || 'perf failed');
+    }
     if (action === 'start') {
       if (o.json) return console.log(JSON.stringify(res, null, 2));
       const what = [r.renders ? 'React renders' : format.c.yellow('no React renders (no DevTools hook)'), r.commits ? 'Fabric commits and mounts' : format.c.yellow('no Fabric commits (not the new architecture)')];
-      return console.log(`${res.device} · perf recording${params.tag ? ` "${params.tag}"` : ''} · ${what.join(', ')}. Interact, then uitq perf stop.`);
+      return console.log(`${res.device} · perf recording${params.tag ? ` "${params.tag}"` : ''} · session ${r.session} · ${what.join(', ')}. Interact, then uitq perf stop.`);
+    }
+    if (action === 'list') {
+      if (o.json) return console.log(JSON.stringify(res, null, 2));
+      const list = r.sessions || [];
+      if (!list.length) return console.log('No perf sessions stored. Start one with: uitq perf start');
+      return console.log(list.map((x) => `${x.id}  ${x.state.padEnd(9)} ${JSON.stringify(x.tag)} · ${x.device || '?'}${x.app ? ` (${x.app})` : ''} · ${x.startedAt}`).join('\n'));
+    }
+    if (action === 'rm') {
+      if (o.json) return console.log(JSON.stringify(res, null, 2));
+      return console.log(`removed ${r.removed}`);
     }
     if (action === 'mark' || action === 'status') {
       if (o.json) return console.log(JSON.stringify(res, null, 2));
       return console.log(`${res.device} · ${action === 'mark' ? `marked "${params.label}"` : r.running ? 'recording' : 'not recording'}`);
     }
-    // stop: stop, then the report.
-    const rep = action === 'stop' ? await query({ port, device: res.device || device, cmd: 'perf', params: { action: 'dump' }, waitMs: Math.max(waitMs, 30000) }) : res;
-    const rr = rep.result || {};
-    if (rr.ok === false) throw new Error(rr.error || 'perf dump failed');
-    if ((rr.findings || []).some((f) => f.severity === 'warning')) process.exitCode = 1;
-    if (o.json) return console.log(JSON.stringify(rep, null, 2));
-    return console.log(perfFmt.report(rep, format.c, { all: o.all }));
+    // stop and dump: the report, computed by the server from the session it stored.
+    if (action === 'stop' && r.wasRecording === false && !r.session) {
+      if (o.json) return console.log(JSON.stringify(res, null, 2));
+      throw refusal(`${res.device || device} · not recording: nothing to stop`, { status: 'not-recording' });
+    }
+    if ((r.findings || []).some((f) => f.severity === 'warning')) process.exitCode = 1;
+    if (r.incomplete) process.exitCode = 2;
+    if (o.json) return console.log(JSON.stringify(res, null, 2));
+    return console.log(perfFmt.report(res, format.c, { all: o.all }));
   }
 
   if (cmd === 'trace') {
@@ -1044,7 +1067,7 @@ async function main() {
       const list = ((sc && sc.result && sc.result.screens) || []).filter((x) => x.presented && x.frame && x.frame.w > 0 && (x.alpha ?? 1) > 0.01);
       sheet = list.length ? list[list.length - 1] : null;
       if (sheet && !sheet.dismissible && !o.force) {
-        throw refusal(`${dev} · ${settleNav.routeText(was)} is presented ${sheet.presentation}${sheet.dismissible === false ? ' and cannot be pulled down' : ''}: no system gesture closes it (only the app's own close button). Add --force to send the back swipe anyway.`, { status: 'presented' });
+        throw refusal(`${dev} · ${settleNav.routeText(was)} is presented by UIKit as ${sheet.presentation}${sheet.dismissible === false ? ' and cannot be pulled down' : ''}: no system gesture closes it (only the app's own close button). Add --force to send the back swipe anyway.`, { status: 'presented' });
       }
     }
     if (isBack && !o.force && !sheet) {
@@ -1070,12 +1093,12 @@ async function main() {
       const sc = (l.result && l.result.screen) || { w: f.x + f.w, h: f.y + f.h };
       const from = { x: f.x + f.w / 2, y: f.y + Math.min(24, f.h / 4) };
       const to = { x: from.x, y: Math.min(sc.h - 2, from.y + Math.max(f.h * 0.6, sc.h * 0.5)) };
-      action = await query({ port, device: dev, cmd: 'gesture', params: gestures.path([from, to], { duration: 250, release: 'fling' }), waitMs: 10000 });
+      action = await query({ port, device: dev, cmd: 'gesture', params: { ...gestures.path([from, to], { duration: 250, release: 'fling' }), label: 'back (pull the sheet down)' }, waitMs: 10000 });
     } else if (/^ios/.test(dev)) {
       // iOS has no back button: the edge swipe a person makes (an interactive pop).
       const l = await query({ port, device: dev, cmd: 'layers', params: { at: { x: 1, y: 1 } }, waitMs: 5000 });
       const sc = (l.result && l.result.screen) || { w: 390, h: 844 };
-      action = await query({ port, device: dev, cmd: 'gesture', params: gestures.path([{ x: 2, y: sc.h / 2 }, { x: sc.w * 0.75, y: sc.h / 2 }], { duration: 250 }), waitMs: 10000 });
+      action = await query({ port, device: dev, cmd: 'gesture', params: { ...gestures.path([{ x: 2, y: sc.h / 2 }, { x: sc.w * 0.75, y: sc.h / 2 }], { duration: 250 }), label: cmd === 'swipe' ? 'swipe --back' : 'back' }, waitMs: 10000 });
     } else {
       action = await query({ port, device: dev, cmd: 'back', params: {}, waitMs: 5000 });
     }
@@ -1089,7 +1112,7 @@ async function main() {
       if (d.disappeared.length || d.screenChanged) closed = d.disappeared;
     }
     const result = { action: cmd, url: cmd === 'nav' ? positionals[1] : undefined, before: was, after: st.focused, changed, closed, settled: st.settled, settledMs: st.settledMs,
-                     ...(sheet && sheet.dismissible && !o.force ? { how: 'pulled the sheet down', sheet: { presentation: sheet.presentation } } : {}) };
+                     ...(sheet && sheet.dismissible && !o.force ? { how: 'pulled the sheet down', sheet: { presentation: sheet.presentation, presentationOf: 'UIKit' } } : {}) };
     if (!st.settled) process.exitCode = 1;
     else if (isBack && !changed && !closed) process.exitCode = 1;
     if (o.json) return console.log(JSON.stringify({ device: dev, ok: true, result }, null, 2));
