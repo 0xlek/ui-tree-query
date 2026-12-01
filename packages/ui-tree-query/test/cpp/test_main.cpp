@@ -2269,6 +2269,13 @@ TEST(perf_findings_name_deep_views_and_flag_animation_tails) {
     }
     Json fade = pf::analyze(r);
     for (auto &f : fade.get("findings")->a) CHECK(str(f.get("rule")) != "animation-tail");
+    // The spring settling while another View fades in (opacity, not measured): not a tail.
+    pf::Session fadeIn = s;
+    for (auto &c : fadeIn.commits) {
+      if (c.t0 >= 126) c.mutations.push_back({16, 62, -1, "View", 1});
+    }
+    Json fi = pf::analyze(fadeIn);
+    for (auto &f : fi.get("findings")->a) CHECK(str(f.get("rule")) != "animation-tail");
   }
   // Steady slow motion (a marquee, a progress bar: 0.2 pt a frame, 48 pt in all) is seen: no tail.
   {
@@ -2382,6 +2389,7 @@ TEST(js_errors_reported_twice_are_matched_and_unrelated_logs_are_not) {
            std::string("Each child should have a key. Check the render method of `MonthBody`."));
   CHECK_EQ(uitq::errorLine("TypeError: x is undefined\n    at foo (bundle.js:1)"), std::string("TypeError: x is undefined"));
   CHECK_EQ(uitq::errorLine("  in the middle\nof it"), std::string("in the middle of it"));
+  CHECK_EQ(uitq::errorLine("Expected a value\nat least 2 were given"), std::string("Expected a value at least 2 were given"));
 }
 
 TEST(perf_wire_keeps_own_views_and_movement) {

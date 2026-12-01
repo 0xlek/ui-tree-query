@@ -8,7 +8,7 @@ const gestures = require('../src/gestures');
 const { spawn } = require('child_process');
 const { createServer } = require('../src/server');
 const { query: rawQuery, api } = require('../src/client');
-const { incomplete } = require('../src/complete');
+const { incomplete, WALK } = require('../src/complete');
 const alignFmt = require('../src/align');
 const { chooseCopy, reachAdvice } = require('../src/target');
 const { dragLines } = require('../src/drags');
@@ -29,12 +29,17 @@ function refusal(message, extra = {}) {
 const ACTIONS = new Set(['tap', 'press', 'scroll', 'type', 'focus', 'blur', 'swipe', 'pinch', 'gesture', 'nav', 'back', 'open']);
 let jsonOutput = false;
 let userCommand = null;
+// Commands that only read; anything else sent may be the action itself.
+const READS = new Set([...WALK, 'route', 'screens', 'screenshot', 'perf', 'trace', 'ping', 'fps', 'scrollstate', 'textinputs', 'keyboard']);
+let actionSent = false;
 async function query(args) {
   const res = await rawQuery(args);
+  if (!READS.has(args.cmd)) actionSent = true;
   const why = incomplete(args.cmd, res);
   if (why) {
-    // A read an action needed first failed: the action was never sent (its own timeout says so itself).
-    const notDone = ACTIONS.has(userCommand) && args.cmd !== userCommand && !/not performed/.test(why) ? `; the ${userCommand} was not performed` : '';
+    // A read an action needed first failed before anything was sent: the action was not performed (a
+    // read after it, or the action's own timeout, says nothing of the kind).
+    const notDone = ACTIONS.has(userCommand) && !actionSent && !/not performed/.test(why) ? `; the ${userCommand} was not performed` : '';
     if (!jsonOutput || args.internal) throw new Incomplete(`${res.device || 'the app'} could not give a complete answer to "${userCommand || args.cmd}": ${why}${notDone}`);
     res.incomplete = why;
     process.exitCode = 2;

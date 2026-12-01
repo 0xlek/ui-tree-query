@@ -198,6 +198,26 @@ test('a failed or partial React walk is never reported as a pass (exit 2)', asyn
   assert.match(tap.stderr, /did not respond in 3s; the tap was not performed/);
 });
 
+test('a read that fails after the action was sent does not say the action was not performed', async (t) => {
+  const port = await freePort();
+  const server = await serve(port, tmpDir());
+  t.after(() => server.child.kill());
+  let reads = 0;
+  const app = await fakeApp(port, hello({ platform: 'ios', os: 'iOS 27' }), (m) => {
+    const ok = (result) => ({ type: 'response', id: m.id, ok: true, result });
+    if (m.cmd === 'measure') return ok(++reads === 1 ? { joined: [] } : { error: 'JS thread did not respond in 3s', nodes: [] });
+    if (m.cmd === 'layers') return ok({ screen: { w: 390, h: 844 } });
+    if (m.cmd === 'gesture') return ok({ ok: true, action: 'gesture', durationMs: 250, events: 30, frames: 15 });
+    return ok({});
+  });
+  t.after(() => app.close());
+  await new Promise((r) => setTimeout(r, 100));
+  const r = await uitq(['swipe', '--from', '300,400', '--to', '100,400', '--port', String(port)]);
+  assert.equal(r.code, 2, r.stdout + r.stderr);
+  assert.match(r.stderr, /did not respond in 3s/);
+  assert.doesNotMatch(r.stderr, /not performed/);
+});
+
 test('tap refuses an element a user cannot reach, and reports finger warnings in JSON', async (t) => {
   const port = await freePort();
   const server = await serve(port, tmpDir());

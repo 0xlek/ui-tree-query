@@ -3,6 +3,17 @@
 User-visible changes of @0xlek/ui-tree-query and @0xlek/ui-tree-query-cli, newest first. IDs refer to
 the canary.21 audit (A = bug, B = feature, C = gestures).
 
+## 0.1.0-canary.31
+
+Fixes from a review of canary.30.
+
+- A read that fails after an action was sent (a gesture's read of the screen afterwards) no longer
+  says the action was not performed: that is said only when nothing but reads had been sent.
+- animation-tail: another View changing unmeasured in the same frames (fading in) ends the tail; only
+  the settling view's own unmeasured changes and non-View ones (a label's text style) ride along.
+- A JS error's second line starting with "at" or "in" is kept: only indented lines end the message
+  as its stack.
+
 ## 0.1.0-canary.30
 
 Fixes from the canary.29 drive.

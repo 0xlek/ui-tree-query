@@ -131,8 +131,6 @@ struct Window {
   bool hard = false;  // the app restarted or reloaded: nothing before it continues into it
 };
 
-// Animation wrappers (Reanimated's, React Native's Animated): a React render they start pushes an
-// animation's values back to React, it is not an action's own work.
 // What apps write themselves of the libraries' components.
 bool isPublicLibraryComponent(const std::string &o) {
   static const std::set<std::string> kPublic = {"StackScreen", "Screen", "TabsScreen", "DrawerScreen", "GestureDetector", "Stack",
@@ -140,6 +138,8 @@ bool isPublicLibraryComponent(const std::string &o) {
   return kPublic.count(o) > 0;
 }
 
+// Animation wrappers (Reanimated's, React Native's Animated): a React render they start pushes an
+// animation's values back to React, it is not an action's own work.
 bool isAnimationComponent(const std::string &o) {
   return o.rfind("AnimatedComponent", 0) == 0 || o.rfind("Animated(", 0) == 0;
 }
@@ -368,19 +368,16 @@ Json analyze(const Session &s) {
     // same view (a spring's own frames grow at most about 3 times from one to the next).
     // An animation sent the other way at full speed (a toggle reversed mid-flight) is new too: a
     // running one slows down before it turns (its steps pass near zero).
-    auto turnsBack = [](const Anim::Step &p, const Mutation &m) {
+    // Whether its new step goes back the way the previous one came, each at least so long. Which way:
+    // position and size (a height opening, then closing, turns too).
+    auto goesBack = [](const Anim::Step &p, const Mutation &m, double before, double now) {
       double a[4] = {p.dx, p.dy, p.dw, p.dh}, b[4] = {m.dx, m.dy, m.dw, m.dh}, pp = 0, nn = 0, dot = 0;
       for (int i = 0; i < 4; i++) pp += a[i] * a[i], nn += b[i] * b[i], dot += a[i] * b[i];
       pp = std::sqrt(pp), nn = std::sqrt(nn);
-      return pp >= 0.25 && nn >= 0.25 && dot < -0.5 * pp * nn;  // a quarter point: above rounding
+      return pp >= before && nn >= now && dot < -0.5 * pp * nn;
     };
-    // Which way: position and size (a height opening, then closing, turns too).
-    auto reverses = [](const Anim::Step &p, const Mutation &m) {
-      double a[4] = {p.dx, p.dy, p.dw, p.dh}, b[4] = {m.dx, m.dy, m.dw, m.dh}, pp = 0, nn = 0, dot = 0;
-      for (int i = 0; i < 4; i++) pp += a[i] * a[i], nn += b[i] * b[i], dot += a[i] * b[i];
-      pp = std::sqrt(pp), nn = std::sqrt(nn);
-      return pp >= 0.5 && nn >= 1 && dot < -0.5 * pp * nn;  // below half a point: the re-target rule above
-    };
+    auto reverses = [&](const Anim::Step &p, const Mutation &m) { return goesBack(p, m, 0.5, 1); };    // below half a point: the re-target rule above
+    auto turnsBack = [&](const Anim::Step &p, const Mutation &m) { return goesBack(p, m, 0.25, 0.25); };  // a quarter point: above rounding
     double markT = -1e18;  // when the action now going on was marked
     double ownT = -1e18;   // its latest own React commit (what starts a new animation)
     double nowT = 0;       // the event being placed
@@ -1146,13 +1143,15 @@ Json analyze(const Session &s) {
       double from = 1e18, to = -1e18, runFrom = 0, last = -1e18;
       std::map<std::string, int> names, runNames;
       for (auto *c : frames) {
-        // Tail moves only, with at least one measured: unmeasured updates ride along.
+        // Tail moves only, with at least one measured. Unmeasured updates ride along when they are a
+        // tail view's own (its radius) or not a View (a label's text style); another View changing
+        // unmeasured (fading in) may be seen, and ends it.
         bool only = true, moved = false;
         for (auto &m : c->mutations) {
           if (!mine(c, m)) continue;
           auto it = tailFrom.find(m.tag);
           if (m.type == 16 && it != tailFrom.end() && c->t0 >= it->second) moved = moved || m.move >= 0;
-          else if (m.type != 16 || m.move >= 0) only = false;
+          else if (m.type != 16 || m.move >= 0 || m.component == "View") only = false;
         }
         only = only && moved;
         if (!only) continue;

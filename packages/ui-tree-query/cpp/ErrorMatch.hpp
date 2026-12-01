@@ -54,7 +54,8 @@ inline std::string consoleText(const std::vector<std::string> &args) {
   return out;
 }
 
-// An error's text on one line: its lines joined, up to its stack (a line "in X" or "at X").
+// An error's text on one line: its lines joined, up to its stack (an indented line "in X" or "at X";
+// a message line that starts with "at" or "in" is not indented).
 inline std::string errorLine(const std::string &text) {
   std::string out;
   size_t at = 0;
@@ -64,8 +65,9 @@ inline std::string errorLine(const std::string &text) {
     at = nl == std::string::npos ? text.size() + 1 : nl + 1;
     size_t b = line.find_first_not_of(" \t\r"), e = line.find_last_not_of(" \t\r");
     if (b == std::string::npos) continue;
+    bool indented = b > 0;
     line = line.substr(b, e - b + 1);
-    if (!out.empty() && (line.rfind("in ", 0) == 0 || line.rfind("at ", 0) == 0)) break;
+    if (!out.empty() && indented && (line.rfind("in ", 0) == 0 || line.rfind("at ", 0) == 0)) break;
     out += (out.empty() ? "" : " ") + line;
   }
   return out;
