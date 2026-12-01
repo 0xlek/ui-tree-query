@@ -113,13 +113,25 @@ class SessionStore {
     if (!Number.isInteger(chunk.proc) || chunk.proc < 0 || !Number.isInteger(chunk.seq) || chunk.seq < 0) throw new Error('perf chunk without proc / seq');
     let meta = this.read(id);
     if (!meta) meta = this.write({ v: 1, id, tag: chunk.tag || 'perf', device, app, platform, state: 'adopted', startedAt: this.now().toISOString() });
-    // Ended here while the app was gone: a process started after that (it resumed the recording on
-    // launch) is not part of it. Its chunks come after everything the old process left (the app sends
-    // oldest first), so from now on nothing more of the recording is on the device.
-    if (meta.state === 'stopped' && !meta.final && Number.isInteger(meta.stoppedProc) && chunk.proc > meta.stoppedProc) {
+    // Ended here while the app was gone: what it recorded after the stop (a process launched later
+    // resumed the recording) is not part of it; what it recorded before is, whichever process it came
+    // from. Told apart by when the chunk began, on the server's clock (the device's wall clock plus the
+    // skew seen on the chunks received). The app sends oldest first, so once a chunk from after the
+    // stop arrives nothing more of the recording is on the device.
+    const began = chunkBeganMs(chunk);
+    const afterStop = Number.isFinite(meta.stoppedAtMs)
+      ? began !== null && began + (meta.clockOffset || 0) > meta.stoppedAtMs
+      : Number.isInteger(meta.stoppedProc) && chunk.proc > meta.stoppedProc;  // stopped by an older server
+    if (meta.state === 'stopped' && !meta.final && afterStop) {
       if (!meta.drained) meta = this.update(id, { drained: true });
       for (const w of this.waiters) w(id, chunk);
       return { stored: false, duplicate: false, ignored: true, meta };
+    }
+    // The device's clock against this one: the smallest (arrival - wall) seen (sending only adds delay),
+    // from chunks that arrive while it records (after a stop they may arrive long after they were written).
+    if ((meta.state === 'recording' || meta.state === 'stopping') && Number.isFinite(chunk.wall) && chunk.wall > 0) {
+      const offset = this.now().getTime() - chunk.wall;
+      if (!Number.isFinite(meta.clockOffset) || offset < meta.clockOffset) meta = this.update(id, { clockOffset: offset });
     }
     const file = path.join(this.dir(id), 'chunks', chunkName(chunk.proc, chunk.seq));
     const duplicate = fs.existsSync(file);
@@ -127,6 +139,11 @@ class SessionStore {
     if (chunk.final && !meta.final) meta = this.update(id, { state: 'stopped', final: true, stoppedAt: meta.stoppedAt || this.now().toISOString() });
     for (const w of this.waiters) w(id, chunk);
     return { stored: !duplicate, duplicate, meta };
+  }
+
+  /** Marks a session stopped here, now (see put: what the app recorded later is not part of it). */
+  stopHere(id, fields = {}, at = this.now()) {
+    return this.update(id, { state: 'stopped', stoppedAt: at.toISOString(), stoppedAtMs: at.getTime(), ...fields });
   }
 
   /** The stored chunks' text, ordered by (proc, seq): one JSON chunk per line, for the analyzer. */
@@ -191,6 +208,13 @@ class SessionStore {
       if (s.state !== 'recording' && s.state !== 'stopping') this.remove(s.id);
     }
   }
+}
+
+/** When a chunk's data began, on the device's wall clock (ms), or null. */
+function chunkBeganMs(chunk) {
+  const { wall, t0, t1 } = chunk;
+  if (![wall, t0, t1].every(Number.isFinite) || wall <= 0) return null;
+  return wall - Math.max(0, t1 - t0);
 }
 
 module.exports = { SessionStore, chunkName, SESSION_ID: ID };

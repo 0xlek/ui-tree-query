@@ -203,11 +203,20 @@ final class UiTreeQueryClient: NSObject {
     case "trace":
       params.removeValue(forKey: "cmd")
       let json = Self.json(params) ?? "{}"
-      let out = UiTreeQueryTraceCommand(json, Date().timeIntervalSince1970 * 1000)
-      let reply = out.map { String(cString: $0) } ?? "{}"
-      UiTreeQueryFree(out)
-      FpsMeter.shared.ensureFrameSource()
-      send(t, raw: "{\"type\":\"response\",\"id\":\(id),\"ok\":true,\"platform\":\"ios\",\"result\":\(reply)}")
+      let run = {
+        let out = UiTreeQueryTraceCommand(json, Date().timeIntervalSince1970 * 1000)
+        let reply = out.map { String(cString: $0) } ?? "{}"
+        UiTreeQueryFree(out)
+        self.send(t, raw: "{\"type\":\"response\",\"id\":\(id),\"ok\":true,\"platform\":\"ios\",\"result\":\(reply)}")
+      }
+      // A dump reads and analyses up to the whole buffer: off the main thread, which keeps drawing
+      // (and sampling). Start, stop and watch change what the main thread's sampler reads: on main.
+      if (params["action"] as? String) == "dump" {
+        DispatchQueue.global(qos: .userInitiated).async(execute: run)
+      } else {
+        run()
+        FpsMeter.shared.ensureFrameSource()  // a recording started or stopped: frame sampling follows
+      }
     case "screenshot":
       let shot = Self.json(Screenshot.capture(Screenshot.Options(params))) ?? "null"
       send(t, raw: "{\"type\":\"response\",\"id\":\(id),\"ok\":true,\"platform\":\"ios\",\"result\":{\"screenshot\":\(shot)}}")
@@ -280,6 +289,16 @@ final class UiTreeQueryClient: NSObject {
       // A deep link into the app, the way the system delivers one (expo-router / Linking route it).
       guard let raw = params["url"] as? String, let url = URL(string: raw) else {
         send(t, raw: "{\"type\":\"response\",\"id\":\(id),\"ok\":true,\"platform\":\"ios\",\"result\":{\"ok\":false,\"error\":\"url is not a valid URL\"}}")
+        return
+      }
+      // Only this app's own URL schemes, as on Android (an intent limited to the app's package): any
+      // other URL would leave the app (Safari, the phone app, another app).
+      let own = Self.urlSchemes()
+      guard let scheme = url.scheme?.lowercased(), own.contains(scheme) else {
+        let list = own.sorted().joined(separator: ", ")
+        let error = "\(url.scheme ?? "this URL") is not one of this app's URL schemes (\(list.isEmpty ? "it declares none" : list)): opening it would leave the app"
+        let body = Self.json(["ok": false, "error": error]) ?? "{\"ok\":false}"
+        send(t, raw: "{\"type\":\"response\",\"id\":\(id),\"ok\":true,\"platform\":\"ios\",\"result\":\(body)}")
         return
       }
       UIApplication.shared.open(url, options: [:]) { [weak self] opened in
@@ -355,15 +374,25 @@ final class UiTreeQueryClient: NSObject {
         done(text, e)
       }
     }
+    // Not run once the reply said it was not: a retry after the timeout must not press twice. Once it
+    // runs, its own result is the reply.
+    let state = ActionState()
     DispatchQueue.main.asyncAfter(deadline: .now() + jsTimeout) {
-      finish(nil, "JS thread did not respond in \(Int(self.jsTimeout))s")
+      if state.claim(.timedOut) { finish(nil, "JS thread did not respond in \(Int(self.jsTimeout))s; the action was not performed") }
     }
     runtime.schedule {
+      guard state.claim(.running) else { return }
       let out: UnsafeMutablePointer<CChar>? = runtime.withUnsafePointee { UiTreeQueryReactAction($0, params) }
       let text = out.map { String(cString: $0) }
       if let out { UiTreeQueryFree(out) }
       finish(text, text == nil ? "action failed" : nil)
     }
+  }
+
+  /// The URL schemes the app declares (Info.plist CFBundleURLTypes), lowercased.
+  static func urlSchemes() -> Set<String> {
+    let types = Bundle.main.infoDictionary?["CFBundleURLTypes"] as? [[String: Any]] ?? []
+    return Set(types.flatMap { ($0["CFBundleURLSchemes"] as? [String]) ?? [] }.map { $0.lowercased() })
   }
 
   private func send(_ t: URLSessionWebSocketTask, object: [String: Any]) {
@@ -413,5 +442,20 @@ final class UiTreeQueryClient: NSObject {
   private static func json(_ v: Any) -> String? {
     guard let d = try? JSONSerialization.data(withJSONObject: v, options: .fragmentsAllowed) else { return nil }
     return String(data: d, encoding: .utf8)
+  }
+}
+
+/// Who got to a pending JS action first: the JS thread running it, or the timeout replying without it.
+final class ActionState {
+  enum Outcome { case running, timedOut }
+  private let lock = NSLock()
+  private var outcome: Outcome?
+  /// True for the first claim only.
+  func claim(_ o: Outcome) -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    if outcome != nil { return false }
+    outcome = o
+    return true
   }
 }

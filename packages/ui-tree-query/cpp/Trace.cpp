@@ -55,8 +55,11 @@ struct Rec {
   int64_t maxNs = 0;
   bool keepLast = false;
   bool interps = true;
-  Slot *slots = nullptr;
+  Slot *slots = nullptr;  // read under gMu (dump, list); append() reads `buf`
   uint32_t cap = 0;
+  // The buffer and its capacity, published together: a writer that passed the running check just
+  // before a restart with another capacity must not pair the old buffer with the new capacity.
+  std::atomic<struct SlotBuf *> buf{nullptr};
   char *arena = nullptr;
   std::atomic<uint32_t> arenaW{0};
   std::atomic<uint64_t> w{0};
@@ -84,10 +87,14 @@ struct WatchEntry {
 
 Rec gRecs[kRecs];
 std::mutex gMu;  // start/stop/clear/watch registry; never taken by append()
-std::vector<std::unique_ptr<Slot[]>> gSlotBufs;     // buffers in use by a recording
+struct SlotBuf {
+  uint32_t cap;
+  std::unique_ptr<Slot[]> slots;
+};
+std::vector<std::unique_ptr<SlotBuf>> gSlotBufs;     // buffers in use by a recording
 // Buffers replaced by a different capacity: a writer that passed the running check just before the
 // swap may still be copying into one, so they are freed only after kRetireNs.
-std::vector<std::pair<int64_t, std::unique_ptr<Slot[]>>> gRetired;
+std::vector<std::pair<int64_t, std::unique_ptr<SlotBuf>>> gRetired;
 constexpr int64_t kRetireNs = 5'000'000'000;
 std::vector<std::unique_ptr<char[]>> gArenaBufs;
 std::vector<std::unique_ptr<int64_t[]>> gVsyncBufs;
@@ -208,15 +215,16 @@ int startLocked(const std::string &tag, const Json &opts) {
     int64_t now = nowNs();
     gRetired.erase(std::remove_if(gRetired.begin(), gRetired.end(), [&](auto &e) { return now - e.first > kRetireNs; }), gRetired.end());
     for (auto it = gSlotBufs.begin(); it != gSlotBufs.end(); ++it) {
-      if (it->get() == r.slots) {
+      if ((*it)->slots.get() == r.slots) {
         gRetired.emplace_back(now, std::move(*it));
         gSlotBufs.erase(it);
         break;
       }
     }
-    gSlotBufs.emplace_back(new Slot[cap]);
-    r.slots = gSlotBufs.back().get();
+    gSlotBufs.emplace_back(new SlotBuf{cap, std::unique_ptr<Slot[]>(new Slot[cap])});
+    r.slots = gSlotBufs.back()->slots.get();
     r.cap = cap;
+    r.buf.store(gSlotBufs.back().get(), std::memory_order_release);
   } else {
     for (uint32_t i = 0; i < cap; i++) r.slots[i].seq.store(0, std::memory_order_relaxed);
   }
@@ -280,18 +288,25 @@ void refreshWatchLocked() {
   }
 }
 
-Value valueOf(const Rec &r, const Field &f) {
-  Value v;
-  v.type = f.type;
-  v.num = f.num;
-  if (f.type == FStr) {
-    if (f.strLen && uint64_t(f.strOff) + f.strLen <= kArenaBytes) v.str.assign(r.arena + f.strOff, f.strLen);
-  }
-  return v;
-}
+// A recording's raw contents, copied out under gMu (the slots validated by their seq, the arena's
+// strings), so the events can be built and analysed without the lock.
+struct RawSlot {
+  int64_t t;
+  uint32_t frame, name;
+  uint8_t kind;
+  uint8_t thread, n, cont;
+  Field f[kInline];
+};
+struct Snapshot {
+  Decoded d;  // tag, duration, lost, vsync, refresh rate, watched views
+  int64_t startNs = 0;
+  std::vector<RawSlot> slots;
+  std::string arena;
+};
 
-Decoded decode(Rec &r) {
-  Decoded d;
+Snapshot snapshot(Rec &r) {
+  Snapshot sn;
+  Decoded &d = sn.d;
   d.tag.assign(r.tag, r.tagLen);
   int64_t end = r.state.load() == 1 ? nowNs() : r.stopNs.load();
   d.durationMs = double(end - r.startNs) / 1e6;
@@ -299,10 +314,10 @@ Decoded decode(Rec &r) {
   d.screenW = gScreenW.load();
   d.screenH = gScreenH.load();
   d.pixel = gPixel.load();
+  sn.startNs = r.startNs;
   uint32_t vn = std::min(r.vsyncN.load(std::memory_order_acquire), kVsyncCap);
   d.vsyncMs.reserve(vn);
   for (uint32_t i = 0; i < vn; i++) d.vsyncMs.push_back(double(r.vsync[i] - r.startNs) / 1e6);
-  // Refresh rate from the measured vsync cadence (median interval) when there are enough frames.
   d.refreshHz = r.refreshHz;
   if (vn > 8) {
     std::vector<double> gaps;
@@ -311,44 +326,64 @@ Decoded decode(Rec &r) {
     double med = gaps[gaps.size() / 2];
     if (med > 0.4) d.refreshHz = std::round(1000.0 / med);
   }
-
   uint64_t W = r.w.load(std::memory_order_acquire);
   uint64_t from = 0, to = W;
   if (r.keepLast) { if (W > r.cap) from = W - r.cap; }
   else to = std::min<uint64_t>(W, r.cap);
   if (r.keepLast && W > r.cap) d.lost += W - r.cap;
-  Slot copy;
+  sn.slots.reserve(size_t(to - from));
   for (uint64_t w = from; w < to; w++) {
     Slot &s = r.slots[w % r.cap];
     uint64_t s1 = s.seq.load(std::memory_order_acquire);
     if (s1 != w + 1) continue;
-    copy.t = s.t; copy.frame = s.frame; copy.name = s.name; copy.kind = s.kind; copy.thread = s.thread;
-    copy.n = std::min<uint8_t>(s.n, kInline); copy.cont = s.cont;
-    std::memcpy(copy.f, s.f, sizeof(Field) * copy.n);
+    RawSlot c;
+    c.t = s.t; c.frame = s.frame; c.name = s.name; c.kind = s.kind; c.thread = s.thread;
+    c.n = std::min<uint8_t>(s.n, kInline); c.cont = s.cont;
+    std::memcpy(c.f, s.f, sizeof(Field) * c.n);
     std::atomic_thread_fence(std::memory_order_acquire);
     if (s.seq.load(std::memory_order_relaxed) != s1) continue;
-    if (copy.cont > 0) {
-      if (d.events.empty()) continue;
-      for (int i = 0; i < copy.n; i++) d.events.back().fields.emplace_back(keyName(copy.f[i].key), valueOf(r, copy.f[i]));
-      continue;
-    }
-    Event e;
-    e.t = double(copy.t - r.startNs) / 1e6;
-    e.frame = copy.frame;
-    e.thread = copy.thread;
-    e.kind = copy.kind;
-    e.name = keyName(copy.name);
-    for (int i = 0; i < copy.n; i++) e.fields.emplace_back(keyName(copy.f[i].key), valueOf(r, copy.f[i]));
-    d.events.push_back(std::move(e));
+    sn.slots.push_back(c);
   }
-  std::stable_sort(d.events.begin(), d.events.end(), [](const Event &a, const Event &b) { return a.t < b.t; });
+  if (r.arena) sn.arena.assign(r.arena, std::min<uint64_t>(r.arenaW.load(std::memory_order_acquire), kArenaBytes));
   for (auto &e : gWatch) {
     for (int i = 0; i < kRecs; i++) {
       if (&gRecs[i] == &r && e.props[i]) { d.watched.push_back(e.testID); break; }
     }
   }
+  return sn;
+}
+
+Value valueOf(const std::string &arena, const Field &f) {
+  Value v;
+  v.type = f.type;
+  v.num = f.num;
+  if (f.type == FStr && f.strLen && uint64_t(f.strOff) + f.strLen <= arena.size()) v.str.assign(arena, f.strOff, f.strLen);
+  return v;
+}
+
+// The events from a snapshot: no lock (names come from the lock-free intern table).
+Decoded build(Snapshot &&sn) {
+  Decoded d = std::move(sn.d);
+  d.events.reserve(sn.slots.size());
+  for (const RawSlot &c : sn.slots) {
+    if (c.cont > 0) {
+      if (d.events.empty()) continue;
+      for (int i = 0; i < c.n; i++) d.events.back().fields.emplace_back(keyName(c.f[i].key), valueOf(sn.arena, c.f[i]));
+      continue;
+    }
+    Event e;
+    e.t = double(c.t - sn.startNs) / 1e6;
+    e.frame = c.frame;
+    e.thread = c.thread;
+    e.kind = c.kind;
+    e.name = keyName(c.name);
+    for (int i = 0; i < c.n; i++) e.fields.emplace_back(keyName(c.f[i].key), valueOf(sn.arena, c.f[i]));
+    d.events.push_back(std::move(e));
+  }
+  std::stable_sort(d.events.begin(), d.events.end(), [](const Event &a, const Event &b) { return a.t < b.t; });
   return d;
 }
+
 
 Json eventJson(const Event &e) {
   Json j = Json::object();
@@ -473,9 +508,11 @@ bool append(int handle, Kind kind, uint32_t name, const Payload &p) {
     stopRec(r, 2);
     return false;
   }
+  SlotBuf *buf = r.buf.load(std::memory_order_acquire);
+  if (!buf) return false;
   int nslots = p.n == 0 ? 1 : (p.n + kInline - 1) / kInline;
   uint64_t w = r.w.fetch_add(uint64_t(nslots), std::memory_order_relaxed);
-  if (!r.keepLast && w + uint64_t(nslots) > r.cap) {
+  if (!r.keepLast && w + uint64_t(nslots) > buf->cap) {
     r.lost.fetch_add(uint64_t(nslots), std::memory_order_relaxed);
     return false;
   }
@@ -483,7 +520,7 @@ bool append(int handle, Kind kind, uint32_t name, const Payload &p) {
   uint32_t frame = gFrame.load(std::memory_order_relaxed);
   int fi = 0;
   for (int s = 0; s < nslots; s++) {
-    Slot &sl = r.slots[(w + uint64_t(s)) % r.cap];
+    Slot &sl = buf->slots[(w + uint64_t(s)) % buf->cap];
     sl.seq.store(0, std::memory_order_relaxed);
     std::atomic_thread_fence(std::memory_order_release);
     sl.t = t;
@@ -604,7 +641,7 @@ Json command(const Json &params, double nowEpochMs) {
   std::string action = a && a->isStr() ? a->s : "list";
   const Json *t = params.get("tag");
   std::string tag = t && t->isStr() ? t->s : "";
-  std::lock_guard<std::mutex> lock(gMu);
+  std::unique_lock<std::mutex> lock(gMu);
   purgeLocked(std::isfinite(nowEpochMs) ? nowEpochMs : epochMs());
 
   if (action == "start") {
@@ -665,8 +702,12 @@ Json command(const Json &params, double nowEpochMs) {
     }
     if (idx < 0) return error(tag.empty() ? "no recordings" : "no recording \"" + tag + "\"");
     Rec &r = gRecs[idx];
-    Decoded d = decode(r);
+    Snapshot sn = snapshot(r);
     Json j = summaryJson(r);
+    // The copy is taken: decoding and analysis run without the lock, which the main thread's sampler
+    // takes on every frame while a recording runs (holding it would stall drawing for the whole dump).
+    lock.unlock();
+    Decoded d = build(std::move(sn));
     j.set("ok", Json::boolean(true));
     j.set("refreshHz", Json::number(d.refreshHz));
     j.set("lost", Json::number(double(d.lost)));

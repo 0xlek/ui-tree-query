@@ -242,9 +242,18 @@ object UiTreeQueryClient {
       "fps" -> socket.send("{\"type\":\"response\",\"id\":$id,\"ok\":true,\"platform\":\"android\",\"result\":${FpsMeter.command(params)}}")
       "trace" -> {
         val payload = JSONObject(params.toString()).apply { remove("cmd") }
-        val reply = UiTreeQueryCore.traceCommand(payload.toString(), System.currentTimeMillis().toDouble())
-        FpsMeter.ensureFrameSource()
-        socket.send("{\"type\":\"response\",\"id\":$id,\"ok\":true,\"platform\":\"android\",\"result\":$reply}")
+        val run = {
+          val reply = UiTreeQueryCore.traceCommand(payload.toString(), System.currentTimeMillis().toDouble())
+          socket.send("{\"type\":\"response\",\"id\":$id,\"ok\":true,\"platform\":\"android\",\"result\":$reply}")
+        }
+        // A dump reads and analyses up to the whole buffer: off the main thread, which keeps drawing
+        // (and sampling). Start, stop and watch change what the main thread's sampler reads: on main.
+        if (payload.optString("action") == "dump") {
+          Thread({ run() }, "uitq-trace-dump").start()
+        } else {
+          run()
+          FpsMeter.ensureFrameSource()  // a recording started or stopped: frame sampling follows
+        }
       }
       "screenshot" -> Screenshot.capture(currentActivity(), Screenshot.Options(params)) { shot ->
         socket.send("{\"type\":\"response\",\"id\":$id,\"ok\":true,\"platform\":\"android\",\"result\":{\"screenshot\":$shot}}")
@@ -465,9 +474,15 @@ object UiTreeQueryClient {
         }
       }
     }
-    main.postDelayed({ finish(null, "JS thread did not respond in ${JS_TIMEOUT_MS / 1000}s") }, JS_TIMEOUT_MS)
+    // Not run once the reply said it was not (0 waiting, 1 running, 2 timed out): a retry after the
+    // timeout must not press twice. Once it runs, its own result is the reply.
+    val state = java.util.concurrent.atomic.AtomicInteger(0)
+    main.postDelayed({
+      if (state.compareAndSet(0, 2)) finish(null, "JS thread did not respond in ${JS_TIMEOUT_MS / 1000}s; the action was not performed")
+    }, JS_TIMEOUT_MS)
     try {
       runtime.schedule {
+        if (!state.compareAndSet(0, 1)) return@schedule
         try {
           val react = app.reactContext as? com.facebook.react.bridge.ReactContext
           val ptr = react?.javaScriptContextHolder?.get() ?: 0L

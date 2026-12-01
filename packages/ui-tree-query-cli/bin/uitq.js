@@ -429,7 +429,7 @@ async function main() {
       if (o.json) return console.log(JSON.stringify(res, null, 2));
       const list = r.sessions || [];
       if (!list.length) return console.log('No perf sessions stored. Start one with: uitq perf start');
-      return console.log(list.map((x) => `${x.id}  ${x.state.padEnd(9)} ${JSON.stringify(x.tag)} · ${x.device || '?'}${x.app ? ` (${x.app})` : ''} · ${x.startedAt}`).join('\n'));
+      return console.log(list.map((x) => `${x.id}  ${(x.appEnded && x.state !== 'stopped' ? 'app ended' : x.state).padEnd(9)} ${JSON.stringify(x.tag)} · ${x.device || '?'}${x.app ? ` (${x.app})` : ''} · ${x.startedAt}`).join('\n'));
     }
     if (action === 'rm') {
       if (o.json) return console.log(JSON.stringify(res, null, 2));
@@ -437,7 +437,7 @@ async function main() {
     }
     if (action === 'mark' || action === 'status') {
       if (o.json) return console.log(JSON.stringify(res, null, 2));
-      return console.log(`${res.device} · ${action === 'mark' ? `marked "${params.label}"` : r.running ? 'recording' : 'not recording'}`);
+      return console.log(`${res.device} · ${action === 'mark' ? `marked "${params.label}"` : r.running ? 'recording' : `not recording${r.appEnded && r.session ? ` (session ${r.session} is still open here: the app ended it on its side; uitq perf stop closes it)` : ''}`}`);
     }
     // stop and dump: the report, computed by the server from the session it stored.
     if (action === 'stop' && r.wasRecording === false && !r.session) {
@@ -611,6 +611,7 @@ async function main() {
       const lookAfter = look((m1.result && m1.result.joined) || []);
       const frameAfter = lookAfter.frame;
       const changes = afterDiff.diff(lookBefore.state, lookAfter.state);
+      changes.errors = afterDiff.errorsSince(m0.result, m1.result);
       return { device: res.device, gesture: r, scroll: before.map((b) => {
         const rel = atRelease.find((x) => x.tag === b.tag);
         const end = settled.find((x) => x.tag === b.tag);
@@ -869,7 +870,10 @@ async function main() {
         const end = drag || at;
         up = await ask('touch', { phase: cancel ? 'cancel' : 'up', x: end.x, y: end.y }, layer.device);
       }
-      lifted = up.result && up.result.ok === true;
+      // Another touch replaced this press before its lift: that touch has the finger now, so this
+      // press must not cancel it.
+      const replaced = !!(up.result && up.result.replaced);
+      lifted = replaced || (up.result && up.result.ok === true);
       await sleepMs(cancel ? 150 : 350);
       // Read "after" once styles stop changing (a spring back to rest), not mid-motion.
       let after = await stylesNow(layer.device);
@@ -887,6 +891,7 @@ async function main() {
       // Only Pressable / Touchable* expose who holds the touch; a plain View responder does not.
       const observable = targetTag == null || responderReadable || pressing.some((p) => p.tag === targetTag);
       const warnings = [];
+      if (replaced) warnings.push('another touch replaced this press before it lifted (that touch keeps the finger; this one was not lifted or cancelled)');
       if (heldUnseen) warnings.push(`the app answered after the ${hold} ms hold ended, so the pressed state was not observed while held (try --hold 400)`);
       const heldMs = up.result && up.result.heldMs;
       if (typeof heldMs === 'number' && (heldMs > hold + 50 || heldMs >= 500)) warnings.push(`held ${heldMs} ms instead of ${hold} ms (the UI thread was busy)${heldMs >= 500 ? ': long enough to count as a long press' : ''}`);
@@ -915,7 +920,7 @@ async function main() {
       const r = await pressOnce(id, { at, hold: Math.min(hold, 30000), drag, steps, cancel: o.cancel, tag: center && !o.at ? center.tag : undefined });
       if (o.json) return console.log(JSON.stringify(r, null, 2));
       const { c } = format;
-      const lines = [`${r.device} · ${o.cancel ? 'pressed and cancelled' : 'pressed'} ${c.cyan(id || '')} at ${Math.round(at.x * 10) / 10},${Math.round(at.y * 10) / 10} for ${r.up && r.up.heldMs} ms${drag ? `, dragged to ${drag.x},${drag.y}` : ''} · native touch on ${r.down.view || r.down.window}`];
+      const lines = [`${r.device} · ${o.cancel ? 'pressed and cancelled' : 'pressed'} ${c.cyan(id || '')} at ${Math.round(at.x * 10) / 10},${Math.round(at.y * 10) / 10} ${r.up && typeof r.up.heldMs === 'number' ? `for ${r.up.heldMs} ms` : r.up && r.up.replaced ? '(replaced before it lifted)' : ''}${drag ? `, dragged to ${drag.x},${drag.y}` : ''} · native touch on ${r.down.view || r.down.window}`];
       lines.push(...layersFmt.touchLines(r.prediction, c));
       if (r.verdict.responders.length) lines.push(`Responder while held: ${c.bold(r.verdict.responders.join(', '))}`);
       else if (!r.responderObservable) lines.push(c.dim(`Responder while held: not readable for ${id} (only Pressable / Touchable* expose it; a plain View responder does not). Judge by the style changes below.`));

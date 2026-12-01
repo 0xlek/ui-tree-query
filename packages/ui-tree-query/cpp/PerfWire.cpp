@@ -59,6 +59,7 @@ Json renderJson(const Render &r) {
     o.set("p", std::move(k));
   }
   if (!r.hosts.empty()) o.set("h", ints(r.hosts));
+  if (!r.own.empty()) o.set("w", ints(r.own));
   if (r.actualMs >= 0) o.set("a", num(r.actualMs));
   if (r.selfMs >= 0) o.set("s", num(r.selfMs));
   if (r.parent >= 0) o.set("u", num(r.parent));
@@ -76,6 +77,7 @@ Render renderOf(const Json &o) {
     if (k.isStr()) r.keys.push_back(k.s);
   }
   r.hosts = intsOf(getArr(o, "h"));
+  r.own = intsOf(getArr(o, "w"));
   r.actualMs = getNum(o, "a", -1);
   r.selfMs = getNum(o, "s", -1);
   r.parent = int(getNum(o, "u", -1));
@@ -101,6 +103,13 @@ Json commitJson(const Commit &c) {
     e.push(num(m.parent));
     e.push(Json::string(m.component));
     e.push(num(m.what));
+    if (m.move >= 0) {
+      e.push(num(std::round(double(m.move) * 100) / 100));
+      if (m.dx != 0 || m.dy != 0) {
+        e.push(num(std::round(double(m.dx) * 100) / 100));
+        e.push(num(std::round(double(m.dy) * 100) / 100));
+      }
+    }
     ms.push(std::move(e));
   }
   o.set("m", std::move(ms));
@@ -127,6 +136,11 @@ Commit commitOf(const Json &o) {
     m.parent = int(e.a[2].isNum() ? e.a[2].n : -1);
     m.component = e.a[3].isStr() ? e.a[3].s : "";
     m.what = uint8_t(e.a[4].isNum() ? e.a[4].n : 0);
+    if (e.a.size() > 5 && e.a[5].isNum() && e.a[5].n >= 0) m.move = float(e.a[5].n);
+    if (e.a.size() > 7 && e.a[6].isNum() && e.a[7].isNum() && std::isfinite(e.a[6].n) && std::isfinite(e.a[7].n)) {
+      m.dx = float(e.a[6].n);
+      m.dy = float(e.a[7].n);
+    }
     c.mutations.push_back(std::move(m));
   }
   c.touched = intsOf(getArr(o, "tc"));
@@ -227,7 +241,12 @@ Chunk chunkFromJson(const Json &o) {
       if (x.isStr()) rc.origins.push_back(x.s);
     }
     for (auto &r : getArr(e, "r")) {
-      if (r.isObj()) rc.renders.push_back(renderOf(r));
+      if (!r.isObj()) continue;
+      Render x = renderOf(r);
+      // The recorder writes a component before those inside it: a parent is an earlier one. Anything
+      // else (a corrupt or skewed chunk) would index past the list.
+      if (x.parent < 0 || size_t(x.parent) >= rc.renders.size()) x.parent = -1;
+      rc.renders.push_back(std::move(x));
     }
     c.renders.push_back(std::move(rc));
   }
@@ -258,6 +277,7 @@ Session assemble(std::vector<Chunk> chunks, uint64_t *gaps) {
   uint64_t expect = 0;
   std::vector<double> reloads;  // when each reload resumed recording (shifted)
   for (auto &c : chunks) {
+    uint64_t gap = 0;
     if (long(c.proc) != lastProc) {
       // A new process: its clock restarts; its times follow the previous process's.
       if (!first) {
@@ -269,15 +289,16 @@ Session assemble(std::vector<Chunk> chunks, uint64_t *gaps) {
       } else {
         s.start = c.t0;
       }
-      if (c.seq != 0) missing += c.seq;
+      gap = c.seq;
       lastProc = long(c.proc);
       expect = c.seq + 1;
     } else {
-      if (c.seq > expect) missing += c.seq - expect;
+      if (c.seq > expect) gap = c.seq - expect;
       expect = c.seq + 1;
       if (c.begins == "reload") reloads.push_back((c.beganT >= 0 ? c.beganT : c.t0) + shift);
     }
-    missing += c.dropped;
+    // A chunk the app could not store used up its number too: one lost chunk is one gap, not two.
+    missing += std::max<uint64_t>(gap, c.dropped);
     first = false;
     if (c.truncated) s.truncated = true;
     for (auto &m : c.marks) {

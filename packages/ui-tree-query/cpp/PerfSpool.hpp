@@ -6,6 +6,7 @@
 // is acknowledged, every earlier one was too. Pure C++ with file IO (unit-tested in a temp directory).
 #include "PerfWire.hpp"
 
+#include <chrono>
 #include <condition_variable>
 #include <optional>
 #include <set>
@@ -40,6 +41,8 @@ class Spool {
   void ack(const std::string &session, uint32_t proc, uint64_t seq);
   /// The connection was lost: what was in flight is sent again.
   void resend();
+  /// A chunk in flight this long without an ack (the server could not store it) is sent again.
+  void setAckTimeout(int ms) { ackTimeoutMs_ = ms; }
   size_t pending();
   /// The name of a chunk's file (sorts in sending order).
   static std::string nameOf(const std::string &session, uint32_t proc, uint64_t seq);
@@ -50,6 +53,8 @@ class Spool {
   std::string dir_;
   std::set<std::string> files_;  // pending chunk files, sorted = sending order
   std::string inFlight_;
+  std::chrono::steady_clock::time_point inFlightAt_;
+  int ackTimeoutMs_ = 15000;
   uint64_t bytes_ = 0, dropped_ = 0;
 };
 

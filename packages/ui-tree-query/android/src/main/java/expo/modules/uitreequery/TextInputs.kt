@@ -62,15 +62,20 @@ object TextInputs {
     activity ?: return error("No activity")
     val testID = params.optString("testID", "").ifEmpty { null }
     val imm = activity.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+    // Every window of the app: a React Native Modal can be a dialog window of its own.
+    val roots = NativeTree.rootViews(activity).filter { it.isShown }.ifEmpty { listOf(activity.window.decorView) }
     if (cmd == "blur" && testID == null) {
-      val focused = activity.currentFocus
+      val focused = roots.asReversed().firstNotNullOfOrNull { it.findFocus() } ?: activity.currentFocus
       focused?.clearFocus()
       hideKeyboard(focused ?: activity.window.decorView, imm)
       return JSONObject().put("ok", true).put("action", "blur")
     }
     testID ?: return error("testID is required")
     val matches = mutableListOf<View>()
-    collect(activity.window.decorView, testID, matches)
+    for (root in roots) collect(root, testID, matches)
+    // A view reached from two roots (the window list can hold a view and a window around it) is one.
+    val unique = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<View, Boolean>())
+    matches.retainAll { unique.add(it) }
     if (matches.isEmpty()) return error("No mounted view has testID \"$testID\"")
     val index = if (params.has("index")) params.optInt("index", -1) else null
     if (matches.size > 1 && index == null) return error("${matches.size} mounted views have testID \"$testID\"; pick one with index 0-${matches.size - 1}")

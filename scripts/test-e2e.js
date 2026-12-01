@@ -153,6 +153,52 @@ async function main() {
         assert.equal(missing.result.ok, false);
       });
 
+      // An action that timed out while the JS thread was busy does not run when it frees up (a retry
+      // after the timeout would press twice).
+      {
+      const c0 = await countText();
+      const busy = run(platform, 'tap', { testID: 'js-busy' });
+      await sleep(300);
+      const late = await run(platform, 'tap', { testID: 'press-me' });
+      await busy;
+      await sleep(2500);
+      const c1 = await countText();
+      check(`${platform}: a tap that timed out on a busy JS thread is not performed afterwards`, () => {
+        assert.equal(late.result.ok, false, JSON.stringify(late.result));
+        assert.match(String(late.result.error), /did not respond.*not performed/);
+        assert.equal(c1, c0);
+      });
+      }
+
+      // A timed press replaced by a plain one: waiting for the lift answers at once (it will not come).
+      {
+        await run(platform, 'scroll', { testID: 'main', x: 0, y: 0 });
+        await sleep(300);
+        const pm = await run(platform, 'measure', { visibleOnly: false, match: { testID: 'title' } });
+        const f = pm.result.joined[0].native.screenFrame;
+        const at = { x: f.x + f.w / 2, y: f.y + f.h / 2 };
+        const first = await run(platform, 'touch', { phase: 'down', ...at, liftAfterMs: 8000 });
+        await run(platform, 'touch', { phase: 'down', ...at });
+        const t0 = Date.now();
+        const awaited = await run(platform, 'touch', { phase: 'await' });
+        const waited = Date.now() - t0;
+        await run(platform, 'touch', { phase: 'up', ...at });
+        check(`${platform}: waiting for a lift that a new press replaced answers at once`, () => {
+          assert.equal(first.result.ok, true, JSON.stringify(first.result));
+          assert.equal(awaited.result.replaced, true, JSON.stringify(awaited.result));
+          assert.equal(awaited.result.ok, false);  // the press it waited for did not lift as planned
+          assert.ok(waited < 2000, `waited ${waited} ms`);
+        });
+      }
+
+      // open delivers only the app's own URLs: another scheme would leave the app (both platforms refuse it).
+      {
+        const away = await run(platform, 'open', { url: 'tel:5550100' });
+        check(`${platform}: open refuses a URL of another app's scheme`, () => {
+          assert.equal(away.result.ok, false, JSON.stringify(away.result));
+        });
+      }
+
       const chipX = async () => {
         const m = await run(platform, 'measure', { visibleOnly: false, match: { testID: 'chip-7' } });
         return m.result.joined[0].native.screenFrame.x;
@@ -365,6 +411,32 @@ async function main() {
         const ys = ids.result.testIDs.filter((e) => e.screenFrame).map((e) => e.screenFrame.y);
         ys.forEach((y, i) => assert.ok(i === 0 || y >= ys[i - 1] - 1, `${y} after ${ys[i - 1]}`));
       });
+
+      // A Modal is a window of its own on Android: its text field is typed into, and the screenshot shows it.
+      {
+        await run(platform, 'tap', { testID: 'modal-open' });
+        await sleep(1200);
+        // Input length counts UTF-16 units on both platforms (as the selection offsets do).
+        const emoji = await run(platform, 'type', { testID: 'modal-field', text: '\u{1F44D}\u{1F3FD}' });
+        const typed = await run(platform, 'type', { testID: 'modal-field', text: 'in modal', clear: true });
+        const field = await run(platform, 'measure', { visibleOnly: false, match: { testID: 'modal-field' } });
+        const box = await run(platform, 'measure', { visibleOnly: false, match: { testID: 'modal-box' } });
+        const modalPng = await run(platform, 'screenshot', { scale: 1, format: 'png' });
+        await run(platform, 'blur', {});
+        await run(platform, 'tap', { testID: 'modal-close' });
+        await sleep(1000);
+        check(`${platform}: a field in a Modal is typed into, and the screenshot shows the Modal`, () => {
+          assert.equal(typed.result.ok, true, JSON.stringify(typed.result));
+          assert.equal(emoji.result.input && emoji.result.input.length, 4, JSON.stringify(emoji.result.input));
+          assert.equal(typed.result.input && typed.result.input.text, 'in modal');
+          assert.ok(field.result.joined.length >= 1);
+          const f = box.result.joined[0].native.screenFrame;
+          const img = decodePng(Buffer.from(modalPng.result.screenshot.image, 'base64'));
+          const sx = img.width / modalPng.result.screenshot.w;
+          const px = pixelAt(img, (f.x + f.w / 2) * sx, (f.y + f.h / 2) * sx);
+          assert.ok(deltaE('#12A150', px) <= 5, `modal-box pixel ${px}, expected #12A150 (the screen under the Modal instead?)`);
+        });
+      }
 
       const shotTree = await run(platform, 'tree', { visibleOnly: false, screenshot: { scale: 1 } });
       const png = await run(platform, 'screenshot', { scale: 1, format: 'png' });

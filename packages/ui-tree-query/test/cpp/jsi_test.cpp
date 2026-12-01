@@ -323,6 +323,14 @@ static void perfRecordsWhyComponentsRendered() {
     var rowOld = mk(0, function Row() {}, { onPress: onA, label: 'x' });
     var rowNew = mk(0, rowOld.type, { onPress: onB, label: 'x' }, { alternate: rowOld, flags: 1 });
     rowOld.child = hostOld; rowNew.child = hostNew; hostNew.alternate = hostOld;
+    // Inside its view, through React Native's animated wrapper, a bar (41) of its own, and a component
+    // of the app (Deep) that renders its own view (42).
+    var Wrapper = function () {}; Wrapper.displayName = 'AnimatedComponent(View)';
+    var deep = mk(0, function Deep() {}, {}); deep.child = host('RCTView', 42, {});
+    // An unnamed component (an anonymous forwardRef or memo) is passed through like React Native's
+    // own: its view (43) is Row's too.
+    var anon = [function () {}][0]; var unnamed = mk(11, { render: anon }, {}); unnamed.child = host('RCTView', 43, {});
+    hostNew.child = link(mk(0, Wrapper, {}), link(host('RCTView', 41, {}), deep, unnamed));
     // Counter: its useState hook changed.
     var qOld = { memoizedState: 1, queue: {}, next: null }, qNew = { memoizedState: 2, queue: {}, next: null };
     var cOld = mk(0, function Counter() {}, {}, { memoizedState: qOld });
@@ -359,6 +367,7 @@ static void perfRecordsWhyComponentsRendered() {
   auto row = find("Row"), counter = find("Counter"), themed = find("Themed"), fresh = find("Fresh");
   CHECK(row && row->cause == uitq::perf::CProps && row->keys.size() == 1 && row->keys[0] == "f:onPress");
   CHECK(row && row->hosts.size() == 1 && row->hosts[0] == 40 && row->owner == "App");
+  CHECK(row && row->own == std::vector<int>({41, 43}));
   CHECK(counter && (counter->cause & uitq::perf::CState));
   CHECK(themed && (themed->cause & uitq::perf::CContext));
   CHECK(fresh && fresh->cause == uitq::perf::CMount && fresh->hosts.size() == 1 && fresh->hosts[0] == 70);

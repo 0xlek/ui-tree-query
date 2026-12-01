@@ -90,7 +90,8 @@ bool parse(const Json &spec, Plan &out, std::string &error) {
     const Stroke *prev = nullptr;
     for (size_t oj = 0; oj < oi; oj++) {
       const Stroke &c = out.strokes[order[oj]];
-      if (c.end() <= s.start() && (!prev || c.end() > prev->end())) prev = &c;
+      // An earlier tap: it started before this one (one landing with it is another finger).
+      if (c.start() < s.start() && c.end() <= s.start() && (!prev || c.end() > prev->end())) prev = &c;
     }
     if (prev && tapLike(*prev) && s.start() - prev->end() <= kDoubleTapGapMs &&
         std::hypot(s.points.front().x - prev->points.front().x, s.points.front().y - prev->points.front().y) <= kDoubleTapSlop) {
@@ -156,11 +157,14 @@ std::vector<Action> Player::step(double elapsed) {
     double from = std::max(lastStep_, elapsed - dt * kMaxSamplesPerStep);
     for (double k = std::floor(from / dt + 1e-6) + 1; k * dt <= elapsed + 1e-6; k++) due.push_back({k * dt, 2, 0});
   }
-  std::stable_sort(due.begin(), due.end(), [](const Due &a, const Due &b) { return a.t != b.t ? a.t < b.t : a.type < b.type; });
-  // An end and a down for the same stroke at the same time: the down comes first.
-  for (size_t k = 0; k + 1 < due.size(); k++) {
-    if (due[k].stroke == due[k + 1].stroke && due[k].type == 0 && due[k + 1].type == 1) std::swap(due[k], due[k + 1]);
-  }
+  // At one moment: fingers already down lift first (the next tap lands after), then fingers land,
+  // then strokes that also end at that moment lift (a one-point stroke; fingers landing together).
+  auto rank = [&](const Due &d) {
+    if (d.type == 2) return 3;
+    if (d.type == 1) return 1;
+    return plan_.strokes[d.stroke].start() < d.t ? 0 : 2;
+  };
+  std::stable_sort(due.begin(), due.end(), [&](const Due &a, const Due &b) { return a.t != b.t ? a.t < b.t : rank(a) < rank(b); });
   for (auto &d : due) {
     if (d.type == 2) {
       if (d.t <= lastStep_) continue;

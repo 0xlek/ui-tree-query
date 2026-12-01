@@ -1,4 +1,5 @@
 // Unit tests for the shared C++ core: JSON codec and the query/join/fit logic.
+#include "ErrorMatch.hpp"
 #include "Glob.hpp"
 #include "Gesture.hpp"
 #include "Json.hpp"
@@ -960,6 +961,7 @@ TEST(perf_analysis_names_state_held_too_high_and_merges_repeats) {
     for (int k = 0; k < 12; k++) {
       pf::Render r;
       r.type = k == 0 ? "Counter" : "Fixture" + std::to_string(k); r.kind = 0; r.cause = pf::CParent; r.parent = 0; r.hosts = {100 + k};
+      if (k == 0) r.own = {500};  // its text, inside its view
       rc.renders.push_back(r);
     }
     s.renders.push_back(rc);
@@ -1356,6 +1358,13 @@ TEST(perf_spool_writes_sends_oldest_first_and_deletes_on_ack) {
   sp.resend();
   CHECK(sp.next(10, &body));   // the same one again after a lost connection
   CHECK_EQ(pf::chunkFromJson(Json::parse(body)).session, "p-a");
+  // Sent, but never acknowledged (the server could not store it): sent again after the ack timeout.
+  sp.setAckTimeout(50);
+  CHECK(!sp.next(10, &body));
+  std::this_thread::sleep_for(std::chrono::milliseconds(80));
+  CHECK(sp.next(10, &body));
+  CHECK_EQ(pf::chunkFromJson(Json::parse(body)).session, "p-a");
+  sp.setAckTimeout(15000);
   sp.ack("p-a", 2, 10);
   CHECK_EQ(sp.pending(), 2u);
   CHECK(sp.next(10, &body));
@@ -1617,6 +1626,568 @@ TEST(perf_attribution_splits_two_animations_running_at_once_by_their_views) {
     CHECK_EQ(num(iv->a[0].get("commits")), 50);  // all of the row animation's frames
     CHECK_EQ(num(iv->a[1].get("commits")), 23);  // all of the swipe's
   }
+}
+
+TEST(perf_attribution_keeps_a_just_started_animation_and_shares_frames_carrying_both) {
+  namespace pf = uitq::perf;
+  pf::Session s;
+  s.start = 0;
+  s.stop = 1100;
+  s.marks = {{100, "swipe", 1}, {500, "tap", 2}};
+  auto frame = [&](double t, std::vector<int> tags) {
+    pf::Commit c;
+    c.t0 = t; c.t1 = t + 1; c.mountT = t + 8; c.source = 0;
+    for (int tag : tags) c.mutations.push_back({16, tag, -1, "View", 1});
+    s.commits.push_back(c);
+  };
+  for (double t = 110; t <= 318; t += 16) frame(t, {5});  // the swipe's drag
+  frame(480, {5, 6});  // its row animation starts, one frame before the tap
+  frame(512, {6});
+  for (double t : {520.0, 540.0}) {  // the tap's React commits keep the threads busy
+    pf::Commit c;
+    c.t0 = t; c.t1 = t + 2; c.mountT = t + 10; c.source = 1;
+    c.mutations = {{16, 100, -1, "View", 1}};
+    s.commits.push_back(c);
+  }
+  for (double t = 572; t <= 892; t += 16) frame(t, t >= 604 ? std::vector<int>{6, 100} : std::vector<int>{6});  // both animations in one commit
+  for (double t = 908; t <= 1000; t += 16) frame(t, {100});  // the sheet alone
+  Json a = pf::analyze(s);
+  const Json *iv = a.get("interactions");
+  CHECK(iv && iv->a.size() == 2);
+  if (iv && iv->a.size() == 2) {
+    CHECK_EQ(num(iv->a[0].get("commits")), 37);  // its drag, the row animation's start and all of its frames
+    CHECK_EQ(num(iv->a[1].get("commits")), 27);  // its commits, the shared frames and the sheet's own
+    CHECK_EQ(num(iv->a[0].get("sharedCommits")), 19);
+    CHECK_EQ(num(iv->a[1].get("sharedCommits")), 19);
+    CHECK_EQ(num(iv->a[0].get("mutations")->get("update")), 38);  // each counts the updates of its own views
+    CHECK_EQ(num(iv->a[1].get("mutations")->get("update")), 27);
+  }
+}
+
+TEST(perf_attribution_gives_a_new_gesture_the_views_an_earlier_animation_left) {
+  namespace pf = uitq::perf;
+  pf::Session s;
+  s.start = 0;
+  s.stop = 1000;
+  s.marks = {{100, "swipe", 1}, {600, "swipe", 2}};
+  auto frame = [&](double t, std::vector<int> tags) {
+    pf::Commit c;
+    c.t0 = t; c.t1 = t + 1; c.mountT = t + 8; c.source = 0;
+    for (int tag : tags) c.mutations.push_back({16, tag, -1, "View", 1});
+    s.commits.push_back(c);
+  };
+  for (double t = 110; t <= 302; t += 16) frame(t, {1, 2});  // the first drag moves the cards
+  pf::Commit swap;
+  swap.t0 = 310; swap.t1 = 312; swap.mountT = 330; swap.source = 1;
+  swap.mutations = {{16, 1, -1, "View", 1}};
+  s.commits.push_back(swap);
+  frame(400, {1, 2, 3});                                    // the cards set, the rows start
+  for (double t = 416; t <= 896; t += 16) frame(t, {3});    // the rows animate on, past the second mark
+  for (double t = 645; t <= 805; t += 16) frame(t, {1, 2}); // the second drag moves the cards again
+  std::sort(s.commits.begin(), s.commits.end(), [](const pf::Commit &a, const pf::Commit &b) { return a.t0 < b.t0; });
+  Json a = pf::analyze(s);
+  const Json *iv = a.get("interactions");
+  CHECK(iv && iv->a.size() == 2);
+  if (iv && iv->a.size() == 2) {
+    CHECK_EQ(num(iv->a[0].get("commits")), 46);
+    CHECK_EQ(num(iv->a[1].get("commits")), 11);
+  }
+}
+
+TEST(perf_wire_counts_a_chunk_lost_on_the_device_once) {
+  namespace pf = uitq::perf;
+  auto chunk = [](uint64_t seq, uint64_t dropped) {
+    pf::Chunk c;
+    c.session = "p-1"; c.tag = "t"; c.proc = 0; c.seq = seq; c.t0 = double(seq) * 300; c.t1 = c.t0 + 300; c.wall = 1e12 + c.t1;
+    c.dropped = dropped;
+    return c;
+  };
+  uint64_t gaps = 99;
+  pf::assemble({chunk(0, 0), chunk(2, 1)}, &gaps);  // seq 1 could not be stored: said by seq 2
+  CHECK_EQ(gaps, 1u);
+  pf::assemble({chunk(0, 0), chunk(2, 0)}, &gaps);  // seq 1 lost on the way
+  CHECK_EQ(gaps, 1u);
+  pf::assemble({chunk(0, 0), chunk(1, 0), chunk(4, 2)}, &gaps);  // 2 and 3 not stored
+  CHECK_EQ(gaps, 2u);
+}
+
+TEST(perf_wire_drops_render_parents_out_of_range) {
+  namespace pf = uitq::perf;
+  // A corrupt or version-skewed chunk: parents that point past the list, at themselves or forward.
+  Json j = Json::parse(R"({"v":1,"session":"p-1","tag":"t","proc":0,"seq":0,"t0":0,"t1":500,"wall":1,
+    "marks":[[100,"tap",1]],"unmarks":[],"commits":[],
+    "renders":[{"t":200,"r":[{"y":"App","k":0,"c":4,"h":[1]},{"y":"Row","k":0,"c":16,"u":99,"h":[2]},{"y":"Cell","k":0,"c":16,"u":2,"h":[3]},{"y":"Leaf","k":0,"c":16,"u":-7,"h":[4]}]}]})");
+  pf::Chunk c = pf::chunkFromJson(j);
+  const auto &rs = c.renders[0].renders;
+  CHECK_EQ(rs[1].parent, -1);
+  CHECK_EQ(rs[2].parent, -1);
+  CHECK_EQ(rs[3].parent, -1);
+  pf::Session s = pf::assemble({c});
+  Json a = pf::analyze(s);  // under ASan: no read out of bounds
+  CHECK(a.get("interactions") != nullptr);
+}
+
+TEST(perf_memo_candidate_counts_each_view_once) {
+  namespace pf = uitq::perf;
+  pf::Session s;
+  s.start = 0;
+  s.stop = 1000;
+  s.marks = {{100, "type", 1}};
+  for (int k = 0; k < 2; k++) {  // one Banner (2 views, 3 components inside) rendered twice by its parent
+    pf::RenderCommit rc;
+    rc.t = 200 + k * 50;
+    pf::Render parent;
+    parent.type = "Form"; parent.cause = pf::CState; parent.hosts = {1};
+    rc.renders.push_back(parent);
+    pf::Render h;
+    h.type = "Banner"; h.owner = "Form"; h.cause = pf::CParent; h.parent = 0; h.hosts = {10, 11};
+    rc.renders.push_back(h);
+    for (int i = 0; i < 3; i++) {
+      pf::Render icon;
+      icon.type = "Icon"; icon.owner = "Banner"; icon.cause = pf::CParent; icon.parent = 1; icon.hosts = {12 + i};
+      rc.renders.push_back(icon);
+    }
+    s.renders.push_back(rc);
+  }
+  Json a = pf::analyze(s);
+  bool found = false;
+  for (auto &f : a.get("findings")->a) {
+    if (str(f.get("rule")) != "memo-candidate" || str(f.get("message")).rfind("Banner", 0) != 0) continue;
+    found = true;
+    CHECK(str(f.get("message")).find("none of its 2 views changed") != std::string::npos);
+  }
+  CHECK(found);
+}
+
+TEST(perf_per_commit_findings_are_one_per_interaction_with_their_count) {
+  namespace pf = uitq::perf;
+  pf::Session s;
+  s.start = 0;
+  s.stop = 3000;
+  s.marks = {{100, "expand", 1}, {1500, "expand", 2}};
+  for (double base : {110.0, 1510.0}) {
+    for (int k = 0; k < 60; k++) {  // an animated height: every frame lays 150 nodes out again
+      pf::Commit c;
+      c.t0 = base + k * 16; c.t1 = c.t0 + 1; c.mountT = c.t0 + 6; c.source = 0; c.affected = 150 + k;
+      c.mutations = {{16, 9, -1, "View", 3}};
+      s.commits.push_back(c);
+    }
+  }
+  for (int k = 0; k < 10; k++) {  // and React commits slow to reach the screen
+    pf::Commit c;
+    c.t0 = 1200 + k * 20; c.t1 = c.t0 + 2; c.mountT = c.t0 + 40 + k; c.source = 1;
+    c.mutations = {{16, 3, -1, "View", 1}};
+    s.commits.push_back(c);
+  }
+  std::sort(s.commits.begin(), s.commits.end(), [](const pf::Commit &a, const pf::Commit &b) { return a.t0 < b.t0; });
+  Json a = pf::analyze(s);
+  int thrash = 0, slow = 0;
+  for (auto &f : a.get("findings")->a) {
+    std::string rule = str(f.get("rule")), msg = str(f.get("message"));
+    if (rule == "layout-thrash") {
+      thrash++;
+      CHECK(msg.find("laid out 209 existing nodes") != std::string::npos);  // the worst
+      CHECK(msg.find("The worst of 60 such commits during expand.") != std::string::npos);
+      CHECK(num(f.get("interactions")) == 2);  // the same views in both: said once
+    }
+    if (rule == "slow-commit") {
+      slow++;
+      CHECK(msg.find("The worst of 10 such commits") != std::string::npos);
+      CHECK(num(f.get("evidence")->get("commits")) == 10);
+    }
+  }
+  CHECK_EQ(thrash, 1);
+  CHECK_EQ(slow, 1);
+}
+
+TEST(perf_attribution_renders_without_a_commit_of_their_own_are_the_new_actions) {
+  namespace pf = uitq::perf;
+  pf::Session s;
+  s.start = 0;
+  s.stop = 1400;
+  s.marks = {{100, "tap a", 1}, {1000, "tap b", 2}};
+  auto anim = [&](double t) {  // tap a's animation, pushed to React through an animation wrapper
+    pf::Commit c;
+    c.t0 = t; c.t1 = t + 1; c.mountT = t + 5; c.source = 1;
+    c.mutations = {{16, 7, -1, "View", 1}};
+    s.commits.push_back(c);
+    pf::RenderCommit rc;
+    rc.t = t + 1.5;
+    rc.origins = {"AnimatedComponent(View)"};
+    s.renders.push_back(rc);
+  };
+  for (double t = 110; t <= 1200; t += 16) anim(t);
+  // tap b sets state three times: List and 12 Rows render the same output, so no Fabric commit.
+  for (double t : {1005.0, 1021.0, 1037.0}) {
+    pf::RenderCommit rc;
+    rc.t = t;
+    rc.origins = {"List"};
+    pf::Render list;
+    list.type = "List"; list.cause = pf::CState; list.hosts = {1};
+    rc.renders.push_back(list);
+    for (int k = 0; k < 12; k++) {
+      pf::Render r;
+      r.type = "Row"; r.cause = pf::CParent; r.parent = 0; r.hosts = {100 + k};
+      rc.renders.push_back(r);
+    }
+    s.renders.push_back(rc);
+  }
+  std::sort(s.renders.begin(), s.renders.end(), [](const pf::RenderCommit &a, const pf::RenderCommit &b) { return a.t < b.t; });
+  Json a = pf::analyze(s);
+  const Json *iv = a.get("interactions");
+  CHECK(iv && iv->a.size() == 2);
+  if (iv && iv->a.size() == 2) CHECK_EQ(num(iv->a[1].get("renders")), 39);
+  for (auto &f : a.get("findings")->a) CHECK(str(f.get("message")).find("during tap a") == std::string::npos || str(f.get("rule")) == "slow-commit");
+}
+
+TEST(perf_attribution_a_late_render_record_stays_with_its_commit) {
+  namespace pf = uitq::perf;
+  pf::Session s;
+  s.start = 0;
+  s.stop = 1000;
+  s.marks = {{100, "swipe", 1}, {500, "idle", 2}};
+  for (double t = 110; t <= 400; t += 16) {
+    pf::Commit c;
+    c.t0 = t; c.t1 = t + 1; c.mountT = t + 6; c.source = 0;
+    c.mutations = {{16, 5, -1, "View", 1}};
+    s.commits.push_back(c);
+  }
+  pf::Commit push;  // the animation's final values pushed to React, after the next mark
+  push.t0 = 520; push.t1 = 522; push.mountT = 530; push.source = 1;
+  push.mutations = {{16, 5, -1, "View", 1}};
+  s.commits.push_back(push);
+  pf::RenderCommit rc;  // its render record, 65 ms later (a busy JS thread)
+  rc.t = 585;
+  rc.origins = {"AnimatedComponent(View)"};
+  pf::Render card;
+  card.type = "Card"; card.cause = pf::CParent; card.hosts = {5};
+  rc.renders.push_back(card);
+  s.renders.push_back(rc);
+  Json a = pf::analyze(s);
+  const Json *iv = a.get("interactions");
+  CHECK(iv && iv->a.size() == 2);
+  if (iv && iv->a.size() == 2) {
+    CHECK_EQ(num(iv->a[1].get("commits")), 0);  // idle got nothing: the push and its record are the swipe's
+    CHECK_EQ(num(iv->a[1].get("renders")), 0);
+    CHECK_EQ(num(iv->a[0].get("commits")), 20);
+  }
+  // The same with an app component's record 65 ms after its commit: paired, so the swipe's.
+  pf::Session t2;
+  t2.start = 0;
+  t2.stop = 1000;
+  t2.marks = {{100, "swipe", 1}, {500, "idle", 2}};
+  pf::Commit own;
+  own.t0 = 480; own.t1 = 482; own.mountT = 490; own.source = 1;
+  own.mutations = {{16, 5, -1, "View", 1}};
+  t2.commits.push_back(own);
+  pf::RenderCommit late;
+  late.t = 545;
+  late.origins = {"Card"};
+  pf::Render cardOnly;
+  cardOnly.type = "Card"; cardOnly.cause = pf::CState; cardOnly.hosts = {5};
+  late.renders.push_back(cardOnly);
+  t2.renders.push_back(late);
+  Json b = pf::analyze(t2);
+  const Json *iv2 = b.get("interactions");
+  CHECK(iv2 && iv2->a.size() == 2);
+  if (iv2 && iv2->a.size() == 2) {
+    CHECK_EQ(num(iv2->a[0].get("renders")), 1);
+    CHECK_EQ(num(iv2->a[1].get("renders")), 0);
+  }
+}
+
+TEST(perf_attribution_an_animation_wrapper_rendering_alone_does_not_open_the_next_action) {
+  namespace pf = uitq::perf;
+  pf::Session s;
+  s.start = 0;
+  s.stop = 1000;
+  s.marks = {{100, "tap a", 1}, {600, "tap b", 2}};
+  for (double t = 110; t <= 590; t += 16) {
+    pf::Commit c;
+    c.t0 = t; c.t1 = t + 1; c.mountT = t + 6; c.source = 0;
+    c.mutations = {{16, 5, -1, "View", 1}};
+    s.commits.push_back(c);
+  }
+  pf::RenderCommit wrapper;  // after b's mark: an AnimatedComponent rendering again, no commit
+  wrapper.t = 612;
+  wrapper.origins = {"AnimatedComponent(View)"};
+  s.renders.push_back(wrapper);
+  pf::Commit push;  // a's final values pushed to React
+  push.t0 = 700; push.t1 = 702; push.mountT = 710; push.source = 1;
+  push.mutations = {{16, 5, -1, "View", 1}};
+  s.commits.push_back(push);
+  pf::RenderCommit rec;
+  rec.t = 703;
+  rec.origins = {"AnimatedComponent(View)"};
+  s.renders.push_back(rec);
+  Json a = pf::analyze(s);
+  const Json *iv = a.get("interactions");
+  CHECK(iv && iv->a.size() == 2);
+  if (iv && iv->a.size() == 2) CHECK_EQ(num(iv->a[1].get("commits")), 0);
+}
+
+TEST(perf_attribution_a_spring_restarted_on_the_same_view_is_the_new_actions) {
+  namespace pf = uitq::perf;
+  pf::Session s;
+  s.start = 0;
+  s.stop = 800;
+  s.marks = {{100, "tap a", 1}, {400, "tap b", 2}};
+  auto frame = [&](double t, float move) {
+    pf::Commit c;
+    c.t0 = t; c.t1 = t + 1; c.mountT = t + 6; c.source = 0;
+    c.mutations = {{16, 5, -1, "View", 1, move}};
+    s.commits.push_back(c);
+  };
+  for (double t = 110; t <= 398; t += 16) frame(t, 0.05f);  // a's spring, settling below a pixel
+  pf::Commit react;
+  react.t0 = 420; react.t1 = 422; react.mountT = 430; react.source = 1;
+  react.mutations = {{16, 9, -1, "View", 1}};
+  s.commits.push_back(react);
+  for (double t = 436; t <= 692; t += 16) frame(t, 3.0f);   // b sends the same view off again
+  Json a = pf::analyze(s);
+  const Json *iv = a.get("interactions");
+  CHECK(iv && iv->a.size() == 2);
+  if (iv && iv->a.size() == 2) {
+    CHECK_EQ(num(iv->a[0].get("commits")), 19);
+    CHECK_EQ(num(iv->a[1].get("commits")), 18);
+  }
+}
+
+TEST(perf_attribution_an_animation_reversed_mid_flight_is_the_new_actions) {
+  namespace pf = uitq::perf;
+  auto session = [](bool abrupt) {
+    pf::Session s;
+    s.start = 0;
+    s.stop = 800;
+    s.marks = {{100, "tap a", 1}, {400, "tap b", 2}};
+    auto frame = [&](double t, float dx) {
+      pf::Commit c;
+      c.t0 = t; c.t1 = t + 1; c.mountT = t + 6; c.source = 0;
+      pf::Mutation m{16, 5, -1, "View", 1, std::fabs(dx)};
+      m.dx = dx;
+      c.mutations = {m};
+      s.commits.push_back(c);
+    };
+    for (double t = 110; t <= 398; t += 16) frame(t, 6.0f);  // a slides the view right
+    pf::Commit react;  // b's React commit
+    react.t0 = 420; react.t1 = 422; react.mountT = 430; react.source = 1;
+    react.mutations = {{16, 9, -1, "View", 1}};
+    s.commits.push_back(react);
+    if (abrupt) {
+      // Reanimated's push to React between them: the view updated, its move not measured.
+      pf::Commit push;
+      push.t0 = 425; push.t1 = 426; push.mountT = 432; push.source = 0;
+      push.mutations = {{16, 5, -1, "View", 1}, {16, 6, -1, "View", 1, 30.0f}};
+      s.commits.push_back(push);
+      for (double t = 436; t <= 484; t += 16) frame(t, -6.0f);  // b sends it back at once
+      pf::Commit push2;  // Reanimated pushes b's values to React, soon after the first push
+      push2.t0 = 500; push2.t1 = 501; push2.mountT = 506; push2.source = 0;
+      push2.mutations = {{16, 5, -1, "View", 1}};
+      s.commits.push_back(push2);
+      for (double t = 516; t <= 692; t += 16) frame(t, 2.0f);  // b's spring swings back (a's direction)
+    } else {
+      // a spring of a turning around by itself: it slows, passes near zero, comes back
+      float steps[] = {4, 2, 0.5f, -0.5f, -2, -4, -6, -6, -6, -6, -6, -6, -6, -6, -6, -6, -6};
+      double t = 436;
+      for (float d : steps) { frame(t, d); t += 16; }
+    }
+    return pf::analyze(s);
+  };
+  Json a = session(true);
+  const Json *iv = a.get("interactions");
+  CHECK(iv && iv->a.size() == 2);
+  if (iv && iv->a.size() == 2) CHECK(num(iv->a[1].get("commits")) >= 17);  // its React commit, its push and its 16 frames
+  Json b = session(false);
+  const Json *iv2 = b.get("interactions");
+  CHECK(iv2 && iv2->a.size() == 2);
+  if (iv2 && iv2->a.size() == 2) CHECK_EQ(num(iv2->a[1].get("commits")), 1);  // only its React commit
+}
+
+TEST(perf_attribution_an_earlier_back_and_forth_animation_stays_its_own) {
+  // tap a starts a loader that moves 8 pt a frame and turns every 10 frames, at full speed; tap b
+  // changes another view. a's turns are its own, not b's.
+  namespace pf = uitq::perf;
+  for (double bAt : {500.0, 590.0}) {  // b's mark well before a turn, and just before one (598)
+    pf::Session s;
+    s.start = 0;
+    s.stop = 1200;
+    s.marks = {{100, "tap a", 1}, {bAt, "tap b", 2}};
+    int k = 0;
+    for (double t = 102; t <= 1100; t += 16.6, k++) {
+      pf::Commit c;
+      c.t0 = t; c.t1 = t + 1; c.mountT = t + 6; c.source = 0;
+      float dx = (k / 10) % 2 ? -8.0f : 8.0f;
+      pf::Mutation m{16, 5, -1, "View", 1, 8.0f};
+      m.dx = dx;
+      c.mutations = {m};
+      s.commits.push_back(c);
+    }
+    pf::Commit react;
+    react.t0 = bAt + 10; react.t1 = bAt + 12; react.mountT = bAt + 20; react.source = 1;
+    react.mutations = {{16, 9, -1, "View", 1}};
+    s.commits.push_back(react);
+    std::sort(s.commits.begin(), s.commits.end(), [](const pf::Commit &a, const pf::Commit &b) { return a.t0 < b.t0; });
+    Json a = pf::analyze(s);
+    const Json *iv = a.get("interactions");
+    CHECK(iv && iv->a.size() == 2);
+    if (iv && iv->a.size() == 2) CHECK_EQ(num(iv->a[1].get("commits")), 1);  // only its React commit
+  }
+}
+
+TEST(perf_findings_name_deep_views_and_flag_animation_tails) {
+  namespace pf = uitq::perf;
+  pf::Session s;
+  s.start = 0;
+  s.stop = 2300;
+  s.marks = {{100, "swipe", 1}};
+  pf::RenderCommit rc;
+  rc.t = 105;
+  pf::Render row;
+  row.type = "BudgetRow"; row.cause = pf::CProps; row.keys = {"p:id"}; row.hosts = {40}; row.own = {50};
+  rc.renders.push_back(row);
+  s.renders.push_back(rc);
+  // A bar inside the row animates its width (layout), then a spring settles far below a pixel.
+  pf::Commit bar;
+  bar.t0 = 110; bar.t1 = 111; bar.mountT = 118; bar.source = 0; bar.affected = 150;
+  bar.mutations = {{16, 50, -1, "View", 3, 4.0f}};
+  s.commits.push_back(bar);
+  for (double t = 126; t <= 2200; t += 16) {
+    pf::Commit c;
+    c.t0 = t; c.t1 = t + 1; c.mountT = t + 6; c.source = 0;
+    c.mutations = {{16, 60, -1, "View", 1, t < 300 ? 6.0f : float(0.2 * std::exp(-(t - 300) / 300))}};  // a spring's steps fading
+    s.commits.push_back(c);
+  }
+  Json a = pf::analyze(s);
+  bool named = false, tail = false;
+  for (auto &f : a.get("findings")->a) {
+    std::string rule = str(f.get("rule")), msg = str(f.get("message"));
+    if (rule == "layout-thrash") named = msg.find("BudgetRow's View ×1") != std::string::npos;
+    if (rule == "animation-tail") tail = msg.find("after it stopped visibly moving") != std::string::npos && num(f.get("evidence")->get("frames")) >= 60;
+  }
+  CHECK(named);
+  CHECK(tail);
+  // Steady slow motion (a marquee, a progress bar: 0.2 pt a frame, 48 pt in all) is seen: no tail.
+  {
+    pf::Session m;
+    m.start = 0;
+    m.stop = 2200;
+    m.marks = {{100, "load", 1}};
+    for (double t = 110; t <= 2110; t += 8.33) {
+      pf::Commit c;
+      c.t0 = t; c.t1 = t + 1; c.mountT = t + 4; c.source = 0;
+      c.mutations = {{16, 70, -1, "View", 1, 0.2f}};
+      m.commits.push_back(c);
+    }
+    Json b = pf::analyze(m);
+    for (auto &f : b.get("findings")->a) CHECK(str(f.get("rule")) != "animation-tail");
+    // The same with a hitch at its start, and an ease-out over 20 pt in 1 s: seen, no tail either.
+    m.commits[5].mutations[0].move = m.commits[6].mutations[0].move = 0.6f;
+    for (auto &c : m.commits) c.mutations[0].move = std::min(c.mutations[0].move, 0.07f);
+    m.commits[5].mutations[0].move = 0.21f;
+    b = pf::analyze(m);
+    for (auto &f : b.get("findings")->a) CHECK(str(f.get("rule")) != "animation-tail");
+    m.commits.clear();
+    for (double t = 110; t <= 1110; t += 8.33) {
+      double p0 = 1 - std::pow(1 - (t - 110) / 1000, 3), p1 = 1 - std::pow(1 - std::min(1.0, (t + 8.33 - 110) / 1000), 3);
+      pf::Commit c;
+      c.t0 = t; c.t1 = t + 1; c.mountT = t + 4; c.source = 0;
+      c.mutations = {{16, 70, -1, "View", 1, float(20 * (p1 - p0))}};
+      m.commits.push_back(c);
+    }
+    b = pf::analyze(m);
+    for (auto &f : b.get("findings")->a) CHECK(str(f.get("rule")) != "animation-tail");
+    // A progress bar filling 17 pt over 10 s (1.7 pt/s: under half a point per quarter second, but
+    // seen over time): no tail.
+    m.commits.clear();
+    m.stop = 10300;
+    for (double t = 110; t <= 10110; t += 16.67) {
+      pf::Commit c;
+      c.t0 = t; c.t1 = t + 1; c.mountT = t + 4; c.source = 0;
+      c.mutations = {{16, 70, -1, "View", 1, 0.028f}};
+      m.commits.push_back(c);
+    }
+    b = pf::analyze(m);
+    for (auto &f : b.get("findings")->a) CHECK(str(f.get("rule")) != "animation-tail");
+    // Two small nudges of 20 frames each, 2 s apart: not one 2-second tail.
+    m.commits.clear();
+    for (double base : {200.0, 2500.0}) {
+      for (int k = 0; k < 20; k++) {
+        pf::Commit c;
+        c.t0 = base + k * 16.67; c.t1 = c.t0 + 1; c.mountT = c.t0 + 4; c.source = 0;
+        c.mutations = {{16, 70, -1, "View", 1, 0.01f}};
+        m.commits.push_back(c);
+      }
+    }
+    b = pf::analyze(m);
+    for (auto &f : b.get("findings")->a) CHECK(str(f.get("rule")) != "animation-tail");
+  }
+  // Visible movement, or changes it cannot measure: no tail.
+  for (float move : {1.0f, -1.0f}) {
+    for (auto &c : s.commits) {
+      if (c.mutations[0].tag == 60) c.mutations[0].move = move;
+    }
+    Json b = pf::analyze(s);
+    for (auto &f : b.get("findings")->a) CHECK(str(f.get("rule")) != "animation-tail");
+  }
+}
+
+TEST(perf_state_too_high_counts_a_components_own_views_not_containers) {
+  namespace pf = uitq::perf;
+  pf::Session s;
+  s.start = 0;
+  s.stop = 1000;
+  s.marks = {{100, "tap"}};
+  pf::RenderCommit rc;
+  rc.t = 200;
+  pf::Render app;
+  app.type = "Screen1"; app.cause = pf::CState; app.hosts = {1};
+  rc.renders.push_back(app);
+  for (int k = 0; k < 12; k++) {
+    pf::Render r;
+    r.type = "Part" + std::to_string(k); r.cause = pf::CParent; r.parent = 0; r.hosts = {100 + k};
+    r.own = {200 + k};  // recorded by an app that notes each component's own views
+    rc.renders.push_back(r);
+  }
+  s.renders.push_back(rc);
+  pf::Commit c;
+  c.t0 = 201; c.t1 = 202; c.mountT = 205; c.source = 1;
+  c.mutations = {{4, 900, 103, "View", 0}};    // a view inserted deep inside, rendered by none of them
+  c.touched = {900, 103, 102, 101, 100, 1};     // the containers around it
+  s.commits.push_back(c);
+  Json a = pf::analyze(s);
+  bool fired = false;
+  for (auto &f : a.get("findings")->a) fired = fired || (str(f.get("rule")) == "state-too-high" && str(f.get("message")).find("only 0") != std::string::npos);
+  CHECK(fired);
+}
+
+TEST(js_errors_reported_twice_are_matched_and_unrelated_logs_are_not) {
+  CHECK(uitq::sameError("boom", "boom, js engine: hermes"));               // React Native's echo
+  CHECK(uitq::sameError("Cannot read property 'x' of undefined", "Uncaught TypeError: Cannot read property 'x' of undefined"));
+  CHECK(uitq::sameError("same", "same"));
+  CHECK(!uitq::sameError("1", "Warning: list item 1 has no key"));          // short and inside another log
+  CHECK(!uitq::sameError("undefined", "Each child should have a key (got undefined)"));
+  CHECK(!uitq::sameError("", "x"));
+}
+
+TEST(perf_wire_keeps_own_views_and_movement) {
+  namespace pf = uitq::perf;
+  pf::Chunk c;
+  c.session = "p-1"; c.tag = "t";
+  pf::RenderCommit rc;
+  pf::Render r;
+  r.type = "Row"; r.hosts = {1}; r.own = {2, 3};
+  rc.renders.push_back(r);
+  c.renders.push_back(rc);
+  pf::Commit k;
+  k.mutations = {{16, 2, -1, "View", 1, 0.123f}, {16, 3, -1, "Paragraph", 1}};
+  k.mutations[0].dx = -0.12f;
+  k.mutations[0].dy = 3.5f;
+  c.commits.push_back(k);
+  pf::Chunk back = pf::chunkFromJson(Json::parse(pf::toJson(c).dump()));
+  CHECK(back.renders[0].renders[0].own == std::vector<int>({2, 3}));
+  CHECK(std::fabs(back.commits[0].mutations[0].move - 0.12f) < 1e-4);
+  CHECK(back.commits[0].mutations[1].move < 0);
+  CHECK(std::fabs(back.commits[0].mutations[0].dx + 0.12f) < 1e-4 && std::fabs(back.commits[0].mutations[0].dy - 3.5f) < 1e-4);
 }
 
 TEST(perf_findings_skip_library_internals_and_name_memo_candidates_and_leaving_screens) {
@@ -2605,6 +3176,64 @@ TEST(trace_append_decode_and_keep_first_overflow) {
   CHECK(hasFinding(d, "lost-entries"));
   const Json *s = findSeries(d, "log:sheet.y");
   CHECK(s && s->get("last")->n == 255);
+}
+
+TEST(trace_appends_racing_a_restart_with_another_capacity_stay_in_bounds) {
+  // Writers on other threads while the same tag is stopped and started again with a different
+  // capacity: a writer must never pair the old buffer with the new capacity (under ASan: no overflow).
+  tr::reset();
+  std::atomic<bool> done{false};
+  uint32_t key = tr::intern("v", 1), name = tr::intern("race", 4);
+  std::vector<std::thread> writers;
+  for (int w = 0; w < 3; w++) {
+    writers.emplace_back([&] {
+      while (!done.load()) {
+        int h = tr::find("race", 4);
+        tr::Payload p;
+        for (int k = 0; k < 20; k++) p.num(key, k);
+        for (int i = 0; i < 50; i++) tr::append(h, tr::KLog, name, p);
+      }
+    });
+  }
+  auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(400);
+  for (int i = 0; std::chrono::steady_clock::now() < until; i++) {
+    tr::start("race", Json::parse(i % 2 ? R"J({"capacity":256,"keep":"last"})J" : R"J({"capacity":65536,"keep":"last"})J"));
+    tr::stop("race");
+  }
+  done = true;
+  for (auto &t : writers) t.join();
+  CHECK(true);
+}
+
+TEST(trace_dump_analysis_does_not_hold_the_registry_lock) {
+  // A dump of a large recording while the main thread keeps sampling (which takes the registry lock
+  // on each frame): the sampler's calls must not wait for the analysis.
+  tr::reset();
+  int h = tr::start("big", Json::parse(R"J({"capacity":262144,"keep":"last"})J"));
+  uint32_t k = tr::intern("x", 1), name = tr::intern("box", 3);
+  for (int i = 0; i < 200000; i++) {
+    tr::Payload p;
+    p.num(k, i % 300);
+    tr::append(h, tr::KLog, name, p);
+  }
+  std::atomic<bool> dumping{true};
+  double longest = 0;
+  std::thread sampler([&] {
+    while (dumping.load()) {
+      auto t0 = std::chrono::steady_clock::now();
+      Json st = traceCmd(R"J({"action":"list"})J");  // takes the registry lock, as the sampler does
+      double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      longest = std::max(longest, ms);
+    }
+  });
+  auto t0 = std::chrono::steady_clock::now();
+  Json d = traceCmd(R"J({"action":"dump","tag":"big"})J");
+  double dumpMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  dumping = false;
+  sampler.join();
+  CHECK(d.get("ok") && d.get("ok")->b);
+  CHECK(longest < std::max(100.0, dumpMs * 0.6));  // never waited out the analysis (it held the lock ~90% of the dump)
+  tr::stop("big");
 }
 
 TEST(trace_keep_last_ring_and_long_payloads) {
@@ -3694,6 +4323,23 @@ TEST(gesture_tap_counts_like_the_platforms) {
   auto all = dbl.step(300);
   CHECK_EQ(kinds(all), "down1 move up1 down2 move up2 ");
   CHECK_EQ(all[3].tapCount, 2);
+}
+
+TEST(gesture_simultaneous_strokes_land_before_they_lift) {
+  // Two one-point strokes at the same moment (a two-finger tap): both fingers down, then both up.
+  auto two = player(R"({"strokes":[{"points":[{"t":0,"x":10,"y":10}]},{"points":[{"t":0,"x":200,"y":10}]}]})");
+  auto all = two.step(0);
+  std::string k = kinds(all);
+  CHECK(k.rfind("down1 down2 ", 0) == 0);
+  CHECK(k.find("up1") != std::string::npos && k.find("up2") != std::string::npos);
+  CHECK(k.find("up") > k.find("down2"));
+  CHECK(two.done());
+  // A zero-length stroke beside one that starts with it is not its earlier tap: no double tap.
+  gs::Plan p;
+  std::string err;
+  CHECK(gs::parse(Json::parse(R"({"strokes":[{"points":[{"t":0,"x":10,"y":10}]},{"points":[{"t":0,"x":12,"y":10},{"t":60,"x":12,"y":10}]}]})"), p, err));
+  CHECK_EQ(p.strokes[0].tapCount, 1);
+  CHECK_EQ(p.strokes[1].tapCount, 1);
 }
 
 TEST(gesture_rejects_bad_specs) {

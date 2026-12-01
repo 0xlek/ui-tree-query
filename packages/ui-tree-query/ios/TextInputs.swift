@@ -55,7 +55,7 @@ enum TextInputs {
     } else {
       return nil
     }
-    out["length"] = text.count
+    out["length"] = text.utf16.count  // UTF-16 units, as Android and the selection offsets count
     if out["secure"] as? Bool != true { out["text"] = String(text.prefix(2000)) }
     out["focused"] = v.isFirstResponder
     if let input = v as? UITextInput, let range = input.selectedTextRange {

@@ -2,6 +2,7 @@
 // committed shadow trees, read off the JS thread. The walk copies each surface's root (a shared_ptr)
 // in the same JS task as the fibers; the background build computes every host node's rect as
 // nativeFabricUIManager.getBoundingClientRect does (with and without transforms), in one pass.
+#include "ErrorMatch.hpp"
 #include "FiberWalk.hpp"
 #include "Json.hpp"
 #include "Query.hpp"
@@ -20,6 +21,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -134,6 +137,110 @@ void addLayout(Walk &w) {
   }
 }
 
+// The app's JS errors, so an action can say one was raised during it (React Native shows it in
+// LogBox: a red screen, or a toast). Recorded by wrapping ErrorUtils' global handler (uncaught
+// errors) and console.error (what LogBox's toast shows), once per runtime; the last ones kept.
+struct JsError {
+  uint64_t seq;
+  std::string message;
+  bool fatal;
+  bool uncaught;  // through ErrorUtils' handler (thrown), not only logged with console.error
+  double at;      // steady clock, ms
+};
+std::mutex gErrMu;
+std::vector<JsError> gErrors;
+uint64_t gErrSeq = 0;
+// This process: numbers restart in a new one, so a reader tells the runs apart.
+const double gErrRun = double(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count());
+
+std::string errorText(jsi::Runtime &rt, const jsi::Value *args, size_t count) {
+  std::string out;
+  for (size_t i = 0; i < count && out.size() < 400; i++) {
+    std::string part;
+    try {
+      if (args[i].isString()) part = args[i].getString(rt).utf8(rt);
+      else if (args[i].isObject()) {
+        jsi::Value m = args[i].getObject(rt).getProperty(rt, "message");
+        part = m.isString() ? m.getString(rt).utf8(rt) : args[i].toString(rt).utf8(rt);
+      } else if (!args[i].isUndefined()) part = args[i].toString(rt).utf8(rt);
+    } catch (...) {
+    }
+    if (!part.empty()) out += (out.empty() ? "" : " ") + part;
+  }
+  if (auto nl = out.find('\n'); nl != std::string::npos) out.resize(nl);
+  if (out.size() > 300) out = out.substr(0, 297) + "...";
+  return out;
+}
+
+// One error reported both ways (React Native's handler logs a thrown error with console.error too,
+// as "<message>, js engine: hermes" or with a prefix): kept once, as thrown.
+void noteError(std::string message, bool fatal, bool uncaught) {
+  std::lock_guard<std::mutex> lock(gErrMu);
+  double now = nowMs();
+  for (auto it = gErrors.rbegin(); it != gErrors.rend() && now - it->at < 2000; ++it) {
+    const std::string &a = it->message, &b = message;
+    bool same = uitq::sameError(a, b);
+    if (!same || it->uncaught == uncaught) continue;
+    if (uncaught) {
+      it->uncaught = true;
+      it->fatal = it->fatal || fatal;
+      if (b.size() < a.size()) it->message = b;
+    }
+    return;
+  }
+  gErrors.push_back({++gErrSeq, std::move(message), fatal, uncaught, now});
+  if (gErrors.size() > 20) gErrors.erase(gErrors.begin());
+}
+
+void installErrorRecorder(jsi::Runtime &rt) {
+  auto global = rt.global();
+  if (global.hasProperty(rt, "__uitqErrors")) return;
+  global.setProperty(rt, "__uitqErrors", true);
+  // console.error: recorded, then passed on (to LogBox in development).
+  jsi::Value console = global.getProperty(rt, "console");
+  if (console.isObject()) {
+    jsi::Object con = console.getObject(rt);
+    jsi::Value orig = con.getProperty(rt, "error");
+    if (orig.isObject() && orig.getObject(rt).isFunction(rt)) {
+      auto original = std::make_shared<jsi::Value>(rt, orig);
+      con.setProperty(rt, "error", jsi::Function::createFromHostFunction(rt, jsi::PropNameID::forAscii(rt, "error"), 0,
+          [original](jsi::Runtime &r, const jsi::Value &thisVal, const jsi::Value *args, size_t count) -> jsi::Value {
+            noteError(errorText(r, args, count), false, false);
+            return original->getObject(r).getFunction(r).callWithThis(r, thisVal.isObject() ? thisVal.getObject(r) : r.global(), args, count);
+          }));
+    }
+  }
+  // Uncaught errors: ErrorUtils' global handler, wrapped.
+  jsi::Value eu = global.getProperty(rt, "ErrorUtils");
+  if (!eu.isObject()) return;
+  jsi::Object errorUtils = eu.getObject(rt);
+  jsi::Value get = errorUtils.getProperty(rt, "getGlobalHandler"), set = errorUtils.getProperty(rt, "setGlobalHandler");
+  if (!get.isObject() || !set.isObject() || !get.getObject(rt).isFunction(rt) || !set.getObject(rt).isFunction(rt)) return;
+  jsi::Value prev = get.getObject(rt).getFunction(rt).callWithThis(rt, errorUtils);
+  auto previous = std::make_shared<jsi::Value>(rt, prev);
+  set.getObject(rt).getFunction(rt).callWithThis(rt, errorUtils, jsi::Function::createFromHostFunction(rt, jsi::PropNameID::forAscii(rt, "uitqErrorHandler"), 2,
+      [previous](jsi::Runtime &r, const jsi::Value &, const jsi::Value *args, size_t count) -> jsi::Value {
+        noteError(errorText(r, args, count > 0 ? 1 : 0), count > 1 && args[1].isBool() && args[1].getBool(), true);
+        if (previous->isObject() && previous->getObject(r).isFunction(r)) return previous->getObject(r).getFunction(r).call(r, args, count);
+        return jsi::Value::undefined();
+      }));
+}
+
+Json errorsJson() {
+  std::lock_guard<std::mutex> lock(gErrMu);
+  Json out = Json::array();
+  for (auto &e : gErrors) {
+    Json o = Json::object();
+    o.set("seq", Json::number(double(e.seq)));
+    o.set("run", Json::number(gErrRun));
+    o.set("message", Json::string(e.message));
+    if (e.fatal) o.set("fatal", Json::boolean(true));
+    o.set("kind", Json::string(e.uncaught ? "thrown" : "logged"));
+    out.push(std::move(o));
+  }
+  return out;
+}
+
 char *copyOut(const std::string &s) {
   char *buf = static_cast<char *>(std::malloc(s.size() + 1));
   if (buf) std::memcpy(buf, s.c_str(), s.size() + 1);
@@ -152,6 +259,11 @@ extern "C" void *UiTreeQueryReactWalk(void *runtime, const char *cmd) {
   double t0 = nowMs();
   auto &rt = *static_cast<jsi::Runtime *>(runtime);
   w->react = uitq::react::walk(rt, cmd ? cmd : "");
+  try {
+    installErrorRecorder(rt);
+  } catch (...) {
+  }
+  if (w->react.isObj()) w->react.set("jsErrors", errorsJson());
   try {
     w->fabric = copyRoots(rt, *w);
   } catch (...) {

@@ -60,7 +60,10 @@ enum TouchInjector {
     // Any down, up or cancel sent by the caller replaces a scheduled lift.
     if !scheduled, let ph = params["phase"] as? String, ph != "move" {
       generation += 1
-      if ph != "down" { liftPending = false }
+      // The scheduled lift will not come: whoever awaits it is answered now (a new down's own
+      // liftAfterMs schedules a new one).
+      if liftPending && ph == "down" { finishLift(["ok": false, "action": "touch", "phase": "await", "replaced": true, "error": "another touch replaced this press before it lifted"]) }
+      liftPending = false
     }
     guard let phase = params["phase"] as? String,
           let x = (params["x"] as? NSNumber)?.doubleValue, let y = (params["y"] as? NSNumber)?.doubleValue, x.isFinite, y.isFinite

@@ -81,6 +81,10 @@ export default function App() {
           <Pressable testID="press-direct" onPress={() => setDirect(direct + 1)} style={styles.button}>
             <Text testID="press-direct-count">Direct {direct}</Text>
           </Pressable>
+          {/* Blocks the JS thread for 4.5 s: an action sent meanwhile times out and must not run later. */}
+          <Pressable testID="js-busy" onPress={() => { const end = Date.now() + 4500; while (Date.now() < end) {} }} style={styles.button}>
+            <Text>Busy JS</Text>
+          </Pressable>
           <Pressable testID="press-off" disabled onPress={() => setPresses((n) => n + 100)} style={styles.button}>
             <Text>Disabled</Text>
           </Pressable>

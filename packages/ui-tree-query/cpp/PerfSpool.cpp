@@ -157,13 +157,18 @@ bool Spool::write(Chunk c) {
 
 bool Spool::next(int timeoutMs, std::string *body) {
   std::unique_lock<std::mutex> lock(mu_);
-  auto ready = [&] { return !dir_.empty() && inFlight_.empty() && !files_.empty(); };
+  // Free to send: nothing in flight, or what was has had no ack for too long (sent again).
+  auto ready = [&] {
+    bool stale = !inFlight_.empty() && std::chrono::steady_clock::now() - inFlightAt_ > std::chrono::milliseconds(ackTimeoutMs_);
+    return !dir_.empty() && (inFlight_.empty() || stale) && !files_.empty();
+  };
   if (!cv_.wait_for(lock, std::chrono::milliseconds(timeoutMs), ready)) return false;
   while (!files_.empty()) {
     std::string name = *files_.begin();
     auto text = readFile(dir_ + "/" + name);
     if (text) {
       inFlight_ = name;
+      inFlightAt_ = std::chrono::steady_clock::now();
       if (body) *body = std::move(*text);
       return true;
     }

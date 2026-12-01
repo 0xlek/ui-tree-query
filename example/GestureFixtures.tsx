@@ -96,6 +96,7 @@ export function GestureFixtures() {
       <Modal visible={modal} animationType="slide" onRequestClose={() => setModal(false)}>
         <View style={styles.modalBody}>
           <View testID="modal-box" style={styles.modalBox} />
+          <TextInput testID="modal-field" placeholder="In the modal" style={styles.modalField} />
           <Pressable testID="modal-close" onPress={() => setModal(false)} style={styles.modalButton}>
             <Text>Close</Text>
           </Pressable>
@@ -131,5 +132,6 @@ const styles = StyleSheet.create({
   modalButton: { alignSelf: 'flex-start', padding: 10, backgroundColor: '#E8ECFF', borderRadius: 8 },
   modalBody: { flex: 1, paddingTop: 120, alignItems: 'center', gap: 20, backgroundColor: '#FFFFFF' },
   modalBox: { width: 120, height: 120, borderRadius: 16, backgroundColor: '#12A150' },
+  modalField: { width: 200, height: 40, borderWidth: 1, borderColor: '#9AA1AE', paddingHorizontal: 8 },
   zoomContent: { width: 300, height: 180, backgroundColor: '#12A150' },
 });

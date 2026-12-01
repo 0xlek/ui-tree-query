@@ -22,6 +22,15 @@ export function AnimFixtures() {
   const x = useSharedValue(0);
   const native = useRef(new RNAnimated.Value(0)).current;
   const [bench, setBench] = useState('');
+  // anim-tail-box: an underdamped spring with a tiny rest threshold, inside its own component: it
+  // keeps moving by fractions of a point for seconds (perf's animation-tail, and a deep view's name).
+  const tail = useSharedValue(0);
+  const [tailRuns, setTailRuns] = useState(0);
+  const tailStyle = useAnimatedStyle(() => ({ transform: [{ translateX: tail.value }] }));
+  const runTail = () => {
+    tail.value = withSpring(tail.value > 30 ? 0 : 60, { stiffness: 180, damping: 10, energyThreshold: 1e-12 });
+    setTailRuns((n) => n + 1);
+  };
 
   const boxStyle = useAnimatedStyle(() =>
     trace.style('anim', 'anim-box', {
@@ -99,7 +108,17 @@ export function AnimFixtures() {
         <Pressable testID="trace-bench" onPress={runBench} style={styles.button}>
           <Text>Bench</Text>
         </Pressable>
+        <Pressable testID="anim-tail-run" onPress={runTail} style={styles.button}>
+          <Text>Tail</Text>
+        </Pressable>
+        <Pressable testID="js-error" onPress={() => console.error('uitq fixture: an error during a gesture')} style={styles.button}>
+          <Text>Error</Text>
+        </Pressable>
+        <Pressable testID="js-throw" onPress={() => { throw new Error('thrown here'); }} style={styles.button}>
+          <Text>Throw</Text>
+        </Pressable>
       </View>
+      <TailBox runs={tailRuns} style={tailStyle} />
       <Animated.View testID="anim-box" style={[styles.box, boxStyle]} />
       <RNAnimated.View
         testID="anim-native"
@@ -116,7 +135,17 @@ export function AnimFixtures() {
   );
 }
 
+function TailBox({ runs, style }: { runs: number; style: object }) {
+  return (
+    <View testID="anim-tail-wrap" accessibilityLabel={`runs ${runs}`} style={styles.tailWrap}>
+      <Animated.View testID="anim-tail-box" style={[styles.tailBox, style]} />
+    </View>
+  );
+}
+
 const styles = StyleSheet.create({
+  tailWrap: { height: 24 },
+  tailBox: { width: 24, height: 24, borderRadius: 6, backgroundColor: '#9B51E0' },
   wrap: { padding: 20, gap: 12 },
   row: { flexDirection: 'row', gap: 12 },
   button: { paddingHorizontal: 14, paddingVertical: 8, borderRadius: 8, backgroundColor: '#E8ECFF' },

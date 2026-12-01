@@ -23,6 +23,7 @@ function report(res, c, { all = false } = {}) {
     lines.push(c.yellow(`  ${x.reason === 'reload' ? 'the app reloaded' : 'the app restarted'} at +${ms(x.atMs)}${down}; recording resumed`));
   }
   if (r.pendingOnDevice) lines.push(c.yellow('  some of the recording is still on the device (not sent yet): it arrives when the app connects; run uitq perf dump again then'));
+  if (r.appEnded) lines.push(c.yellow('  the app had already ended this recording on its side (it started again without resuming it, or another recording replaced it): the session ends with what it sent before'));
   if (r.endedWithoutApp) lines.push(c.yellow('  stopped while the app was closed: everything it had stored arrived, but what it recorded in its last moments before closing (up to ~0.3 s, not yet written) is lost'));
   if (n(r.missingChunks)) lines.push(c.yellow(`  ${n(r.missingChunks)} chunks of the recording are missing (lost, or the app's storage was full)`));
   for (const iv of r.interactions || []) {

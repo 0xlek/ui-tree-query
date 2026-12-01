@@ -46,7 +46,10 @@ object TouchInjector {
     if (phase != "move") {
       // Any down, up or cancel sent by the caller replaces a scheduled lift.
       generation++
-      if (liftPending && phase != "down") liftPending = false
+      // The scheduled lift will not come: whoever awaits it is answered now (a new down's own
+      // liftAfterMs schedules a new one below).
+      if (liftPending && phase == "down") finishLift(JSONObject().put("ok", false).put("action", "touch").put("phase", "await").put("replaced", true).put("error", "another touch replaced this press before it lifted").toString())
+      liftPending = false
     }
     val d = activity.resources.displayMetrics.density.takeIf { it > 0f } ?: 1f
     val sx = params.optDouble("x", Double.NaN).toFloat() * d

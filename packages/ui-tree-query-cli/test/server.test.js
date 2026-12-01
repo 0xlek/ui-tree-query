@@ -27,8 +27,9 @@ test('registers an app and answers a command through the API', async (t) => {
   assert.equal(res.body.device, devices.body[0].id);
   assert.equal(res.body.app, 'Example');
   assert.ok(Number.isFinite(res.body.ms));
+  // Commands are POST with a JSON body only (a page elsewhere cannot send one without asking first).
   const viaGet = await api(url, `/api/ping?device=${devices.body[0].id}&params=${encodeURIComponent('{"visibleOnly":true}')}`);
-  assert.equal(viaGet.status, 200);
+  assert.equal(viaGet.status, 405);
   const withShot = await api(url, '/api/tree', post({ screenshot: true }));
   assert.deepEqual(withShot.body.result.params, { screenshot: {} });
   const shot = await api(url, '/api/screenshot', post({ scale: 2, format: 'png' }));
@@ -49,7 +50,8 @@ test('rejects bad requests with clear errors', async (t) => {
     ['/api/tree', post({ match: { tag: 1.5 } }), 400, /integer/],
     ['/api/tree', post({ match: { testID: 5 } }), 400, /string/],
     ['/api/tree', post({ match: { evil: 'x' } }), 400, /Unknown match field/],
-    ['/api/tree?params=%7Bnope', undefined, 400, /must be JSON/],
+    ['/api/tree?params=%7Bnope', undefined, 405, /POST/],
+    ['/api/tree', { method: 'POST', headers: { 'content-type': 'text/plain' }, body: '{}' }, 415, /application\/json/],
     ['/api/tree', post('x'.repeat(2 << 20)), 413, /too large/],
     ['/api/tree?device=nope', post({}), 404, /No device matches/],
     ['/api/tree', post({ screenshot: 'yes' }), 400, /true or an object/],
@@ -61,7 +63,7 @@ test('rejects bad requests with clear errors', async (t) => {
     ['/api/fps', post({ action: 'read', id: '../x' }), 400, /recording id/],
     ['/api/fps', post({ action: 'start', interval: 1 }), 400, /from 50 to 10000/],
     ['/api/fps', post({ action: 'start', rate: 1 }), 400, /Unknown fps field "rate"/],
-    ['/api/tree', { method: 'PUT' }, 405, /GET or POST/],
+    ['/api/tree', { method: 'PUT' }, 405, /Use POST/],
     ['/api/devices', { method: 'PUT' }, 405, /GET or DELETE/],
     ['/nope', undefined, 404, /Not found/],
   ];
@@ -297,4 +299,106 @@ test('fuzz: arbitrary HTTP requests get JSON errors, never crash', async (t) => 
 
 test('fixtures are real responses', () => {
   assert.ok(fixture('ios-measure.json').result.joined.length > 10);
+});
+
+test('web pages elsewhere cannot drive the app: foreign Origin, Host or cross-site requests and WebSocket upgrades are refused', async (t) => {
+  const { server, port, url } = await startServer();
+  t.after(() => server.close());
+  const app = await fakeApp(port);
+  t.after(() => app.close());
+  await connectedCount(server, 1);
+  const raw = (headers, pathname = '/api/ping', method = 'POST') => new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port, path: pathname, method, headers: { 'content-type': 'application/json', ...headers } }, (res) => {
+      res.resume();
+      res.on('end', () => resolve(res.statusCode));
+    });
+    req.on('error', reject);
+    req.end(method === 'POST' ? '{}' : undefined);
+  });
+  assert.equal(await raw({ origin: 'https://evil.example' }), 403);
+  assert.equal(await raw({ 'sec-fetch-site': 'cross-site' }), 403);
+  assert.equal(await raw({ host: 'evil.example:' + port }), 403);  // DNS rebinding
+  assert.equal(await raw({ host: 'evil.example:' + port }, '/api/devices', 'GET'), 403);
+  assert.equal(await raw({ origin: `http://127.0.0.1:${port}`, 'sec-fetch-site': 'same-origin' }), 200);  // the web UI
+  assert.equal(await raw({ host: `localhost:${port}` }), 200);
+  assert.equal(await raw({ host: `10.0.2.2:${port}` }), 200);  // the Android emulator's address for this machine
+  assert.equal(await raw({ host: `[::1]:${port}` }), 200);
+  // A browser's WebSocket carries its page's Origin: refused, and no device is registered.
+  const outcome = await new Promise((resolve) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}`, { headers: { origin: 'https://evil.example' } });
+    ws.on('open', () => { ws.send(JSON.stringify(hello({ deviceId: 'evil' }))); setTimeout(() => { ws.close(); resolve('open'); }, 100); });
+    ws.on('error', () => resolve('refused'));
+    ws.on('unexpected-response', () => resolve('refused'));
+  });
+  assert.equal(outcome, 'refused');
+  assert.equal(server.devices().filter((d) => d.state === 'connected').length, 1);
+  const ok = await api(url, '/api/ping', post({}));
+  assert.equal(ok.status, 200);
+});
+
+test('a touch await waits as long as a lift can be scheduled (press --hold up to 30 s), not the default timeout', async (t) => {
+  const { server, port, url } = await startServer();  // timeoutMs 1500 in tests
+  t.after(() => server.close());
+  const app = await fakeApp(port, hello(), (m) => {
+    if (m.cmd === 'touch' && m.params.phase === 'await') return new Promise((r) => setTimeout(() => r({ type: 'response', id: m.id, ok: true, result: { ok: true, phase: 'up' } }), 2500));
+    return { type: 'response', id: m.id, ok: true, result: { ok: true } };
+  });
+  t.after(() => app.close());
+  await connectedCount(server, 1);
+  const res = await api(url, '/api/touch', post({ phase: 'await' }));
+  assert.equal(res.status, 200, JSON.stringify(res.body));
+});
+
+test('on a LAN address a page that renamed itself to this machine (DNS rebinding) is still refused', async (t) => {
+  const { server, port } = await startServer({ host: '0.0.0.0' });
+  t.after(() => server.close());
+  const raw = (headers) => new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port, path: '/api/devices', method: 'GET', headers }, (res) => {
+      res.resume();
+      res.on('end', () => resolve(res.statusCode));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+  assert.equal(await raw({ host: `evil.example:${port}`, origin: `http://evil.example:${port}`, 'sec-fetch-site': 'same-origin' }), 403);
+  assert.equal(await raw({ host: `evil.example:${port}` }), 403);
+  assert.equal(await raw({ host: `192.168.1.20:${port}` }), 200);  // a phone on the LAN, by IP
+  assert.equal(await raw({ host: `${require('os').hostname()}:${port}` }), 200);
+  assert.equal(await raw({ host: `my-mac.local:${port}` }), 200);
+  assert.equal(await raw({ host: `192.168.1.20:${port}`, origin: `http://192.168.1.20:${port}`, 'sec-fetch-site': 'same-origin' }), 200);  // the web UI on the LAN address
+  assert.equal(await raw({ host: `127.0.0.1:${port}`, origin: `http://192.168.1.66:${port}` }), 403);  // a page served from another machine's IP
+});
+
+test('a request waiting on a connection the app replaced fails at once; long non-ASCII bodies arrive whole', async (t) => {
+  const { server, port, url } = await startServer({ timeoutMs: 5000 });
+  t.after(() => server.close());
+  let seen = null;
+  const first = await fakeApp(port, hello(), () => undefined);  // never answers
+  await connectedCount(server, 1);
+  const t0 = Date.now();
+  const waiting = api(url, '/api/ping', post({}));
+  await new Promise((r) => setTimeout(r, 100));
+  const second = await fakeApp(port, hello(), (m) => {  // the same app connecting again
+    seen = m;
+    return { type: 'response', id: m.id, ok: true, result: { ok: true } };
+  });
+  t.after(() => { first.close(); second.close(); });
+  const res = await waiting;
+  assert.ok(Date.now() - t0 < 2000, `answered after ${Date.now() - t0} ms`);
+  assert.match(JSON.stringify(res.body), /disconnected before answering/);
+  // A body arriving in two pieces that split a character in the middle (é is two bytes).
+  const text = 'déjà vu 👍🏽';
+  const bytes = Buffer.from(JSON.stringify({ testID: 'f', text }));
+  const cut = bytes.indexOf(Buffer.from('é')) + 1;
+  const status = await new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port, path: '/api/type', method: 'POST', headers: { 'content-type': 'application/json', 'content-length': bytes.length } }, (r) => {
+      r.resume();
+      r.on('end', () => resolve(r.statusCode));
+    });
+    req.on('error', reject);
+    req.write(bytes.subarray(0, cut));
+    setTimeout(() => req.end(bytes.subarray(cut)), 50);
+  });
+  assert.equal(status, 200);
+  assert.equal(seen.params.text, text);
 });

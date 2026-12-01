@@ -17,11 +17,14 @@ import org.json.JSONObject
  * planned speed and timing even when a frame is late. Main thread only.
  */
 object GesturePlayer {
-  private var running = false
+  // The gesture whose fingers are on the screen (0: none). Freed when they lift, before the settle
+  // wait, as on iOS: another gesture can start while the screen still moves from this one.
+  private var playing = 0
+  private var played = 0
 
   fun play(activity: Activity?, spec: String, reply: (String) -> Unit) {
     if (activity == null) return reply(error("no activity"))
-    if (running) return reply(error("a gesture is already playing"))
+    if (playing != 0) return reply(error("a gesture is already playing"))
     UiTreeQueryCore.perfMark(try { JSONObject(spec).optString("label").ifEmpty { "gesture" } } catch (_: Throwable) { "gesture" })
     // The display's current refresh rate decides the touch sampling: a touchscreen samples at least
     // as fast as the screen draws (twice as fast on most phones: 120 Hz at 60, 240 Hz at 120).
@@ -35,7 +38,8 @@ object GesturePlayer {
     } catch (e: IllegalArgumentException) {
       return reply(error(e.message ?: "invalid gesture"))
     }
-    running = true
+    val me = ++played
+    playing = me
     val settleSpec = try { JSONObject(spec).optJSONObject("settle") } catch (_: Throwable) { null }
     val d = activity.resources.displayMetrics.density.takeIf { it > 0f } ?: 1f
     val state = State(activity, d)
@@ -51,7 +55,7 @@ object GesturePlayer {
       handler.removeCallbacks(timed)
       choreographer.removeFrameCallback(frameCallback)
       UiTreeQueryCore.gestureFree(handle)
-      running = false
+      if (playing == me) playing = 0
       reply(result)
     }
 
@@ -88,6 +92,7 @@ object GesturePlayer {
             // The fingers are up: wait natively, frame by frame, until nothing on screen moves.
             handler.removeCallbacks(timed)
             choreographer.removeFrameCallback(frameCallback)
+            if (playing == me) playing = 0
             Settle(activity, d, settle).run { r -> finish(result.put("settle", r).toString()) }
           }
           return

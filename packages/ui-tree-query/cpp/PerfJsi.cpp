@@ -21,6 +21,7 @@ namespace {
 
 constexpr size_t kMaxFibers = 5000;  // per commit
 constexpr size_t kMaxHosts = 32;     // host views noted per component
+constexpr size_t kMaxOwnHosts = 24;  // deeper host views of its own noted per component
 constexpr size_t kMaxKeys = 12;
 
 struct Ids {
@@ -186,6 +187,36 @@ class Recorder {
     return out;
   }
 
+  // The host views inside those that the component renders itself: down through host views and
+  // React Native's own components, up to the next other component (which renders its own). Names the
+  // component around a deep view (an animated bar inside a row).
+  std::vector<int> ownHosts(const jsi::Value &f, const std::vector<int> &nearest) {
+    std::vector<int> out;
+    std::vector<jsi::Value> stack;
+    jsi::Value c = read(f, n_.child);
+    if (c.isObject()) stack.push_back(std::move(c));
+    for (size_t visited = 0; !stack.empty() && out.size() < kMaxOwnHosts && visited < 300; visited++) {
+      jsi::Value x = std::move(stack.back());
+      stack.pop_back();
+      jsi::Value sib = read(x, n_.sibling);
+      if (sib.isObject()) stack.push_back(std::move(sib));
+      int kind = num(read(x, n_.tag));
+      if (kind == 6) continue;  // text
+      if (kind == 5) {
+        int t = num(read(read(read(x, n_.stateNode), n_.canonical), n_.nativeTag));
+        if (t > 0 && std::find(nearest.begin(), nearest.end(), t) == nearest.end()) out.push_back(t);
+      } else if (isComposite(kind) && kind != 14) {
+        // Another component renders its own views; an unnamed one is passed through, as the walk
+        // does ("Anonymous" is never recorded).
+        std::string t = name(read(x, n_.type));
+        if (!t.empty() && !isBuiltinComponent(t)) continue;
+      }
+      jsi::Value ch = read(x, n_.child);
+      if (ch.isObject()) stack.push_back(std::move(ch));
+    }
+    return out;
+  }
+
   void commit(const jsi::Value &fiberRoot) {
     double t0 = nowMs();
     RenderCommit rc;
@@ -249,6 +280,7 @@ class Recorder {
           r.kind = kind;
           r.cause = CMount;
           r.hosts = hosts(f);
+          r.own = ownHosts(f, r.hosts);
           r.parent = e.parent;
           r.memo = e.memo || kind == 15;
           std::string by = author(f);
@@ -274,6 +306,7 @@ class Recorder {
           jsi::Value sd = read(f, n_.selfBaseDuration);
           if (sd.isNumber() && std::isfinite(sd.getNumber()) && sd.getNumber() >= 0) r.selfMs = sd.getNumber();
           r.hosts = hosts(f);
+          r.own = ownHosts(f, r.hosts);
           r.parent = e.parent;
           r.memo = e.memo || kind == 15;
           std::string by = author(f);

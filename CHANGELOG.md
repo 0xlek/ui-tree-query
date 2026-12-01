@@ -3,6 +3,72 @@
 User-visible changes of @0xlek/ui-tree-query and @0xlek/ui-tree-query-cli, newest first. IDs refer to
 the canary.21 audit (A = bug, B = feature, C = gestures).
 
+## 0.1.0-canary.29
+
+Fixes from the canary.28 drive.
+
+### perf
+- Overlapping actions:
+  - An animation is the views its frames updated in its last 50 ms. A new action no longer takes the
+    frames of an animation that started just before it (one frame was not enough to count as running).
+  - Its frames stay its own while the new action's commits delay them.
+  - A gesture started during an earlier swipe's animation keeps its own drag frames.
+  - A commit carrying both interactions' animations (Reanimated updates all of them at once) counts for
+    both. Each counts the updates of its own views; `sharedCommits` says how many.
+- New animation-tail (info): an animation that kept running for at least 0.5 s after it stopped
+  visibly moving, each frame moving its views by under a quarter of a point (an underdamped spring
+  with a tiny rest threshold). The app now records how far each View update moved it (its frame and
+  transform; an update that changed something else, a color or opacity, is not measured).
+- A spring started again on the same view by a new action (its earlier frames moved it by a fraction
+  of a point, the new ones by far more) is the new action's animation.
+- layout-thrash and animation-tail name deep views by the component that renders them: an animated
+  bar inside a row is the row's. The app records each component's own views below its outermost
+  ones.
+- state-too-high counts a component as changing what is shown only when its own views changed, not
+  a container around another component's view. The same action now gives the same finding on iOS
+  and Android.
+- A session the app ended on its side: the app connects without resuming it (its storage was
+  cleared, or another server started a recording). The server asks the app when it connects.
+  `perf list` shows "app ended", `perf status` says so, and the stop report gives the reason
+  (`appEnded`).
+- `endedWithoutApp` and `appEnded` are always in the report JSON.
+
+- Overlapping actions: a render that changed nothing on screen is the action's that caused it (each
+  React commit is paired with its own render record); an animation restarted or reversed mid-flight by
+  a new action is that action's (the app records which way each View moved); a view a new action's
+  animation takes over leaves the earlier one.
+- animation-tail fires only when every quarter second of the tail moves the view under half a point
+  (slow progress bars, marquees and ease-outs are seen, not flagged), on the longest unbroken run.
+- layout-thrash, slow-commit and clone-without-effect: one finding per interaction (the worst commit,
+  with how many did the same), instead of one per commit.
+- `perf stop` with the app closed keeps what a later app process recorded before the stop, and only
+  that (judged by when each chunk was recorded); a start the app never answers leaves no session.
+- A chunk the device could not store counts as one missing chunk, not two; a chunk the server never
+  acknowledges is sent again after 15 s; a reload is told from a reconnect by a mark on the runtime.
+
+### server
+- Commands are `POST /api/<command>` with a JSON body only (`GET ?params=` is gone). Requests and app
+  connections from another site (Origin, Sec-Fetch-Site) or for another host name (DNS rebinding) are
+  refused with 403: a web page open in the browser can no longer drive the app.
+- A `touch` await waits up to 30 s plus the timeout (`press --hold` up to 30 s works); requests to a
+  connection the app replaced fail at once; long non-ASCII bodies are decoded whole; a selector that
+  matches only closed apps picks the one seen last.
+
+### actions
+- tap/scroll/route that time out on a busy JS thread are not performed later (a retry pressed twice).
+- Two fingers landing at the same moment (raw `gesture` strokes) go down before they lift.
+- Android: type/focus/blur and screenshots include React Native Modals (windows of their own).
+- iOS: `open`/`nav` only opens the app's own URL schemes, as on Android. Input length counts UTF-16
+  units on both platforms. A press replaced by another touch says so, and does not cancel that touch.
+- Trace dumps are decoded and analysed off the main thread and without the recorder's lock.
+- `uitq compare` measures the copy of a testID that is shown.
+- Gestures (swipe, drag, pinch, gesture) report a JS error the app raised while they ran (what
+  LogBox shows as a red screen or a toast), thrown and logged ones told apart and each reported once.
+  Reads return the app's last JS errors (`jsErrors`), recorded natively from ErrorUtils' handler and
+  console.error.
+- Android: a gesture can start while the previous one's screen is still settling (the player is
+  freed when the fingers lift, as on iOS). Before, it was refused with "a gesture is already playing".
+
 ## 0.1.0-canary.28
 
 Fixes from the canary.27 drive.

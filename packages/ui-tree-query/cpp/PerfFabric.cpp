@@ -13,6 +13,7 @@
 
 #include <jsi/jsi.h>
 #include <react/renderer/components/root/RootShadowNode.h>
+#include <react/renderer/components/view/ViewProps.h>
 #include <react/renderer/mounting/Differentiator.h>
 #include <react/renderer/mounting/ShadowTree.h>
 #include <react/renderer/uimanager/UIManager.h>
@@ -20,7 +21,9 @@
 #include <react/renderer/uimanager/UIManagerCommitHook.h>
 #include <react/renderer/uimanager/UIManagerMountHook.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
@@ -52,6 +55,36 @@ uint8_t updateWhat(const fr::ShadowView &a, const fr::ShadowView &b) {
   return w;
 }
 
+// How far a View's update moved or resized it on screen, in points: its frame, and its transform's
+// translation and scale. -1 when it changed something else (colors, opacity, state) or is not a
+// plain View (an SVG shape animates other props).
+float movement(const fr::ShadowView &a, const fr::ShadowView &b, float *dx, float *dy) {
+  if (a.state != b.state || !a.componentName || std::strcmp(a.componentName, "View") != 0) return -1;
+  const auto &fa = a.layoutMetrics.frame, &fb = b.layoutMetrics.frame;
+  double d = std::max({std::fabs(double(fa.origin.x) - fb.origin.x), std::fabs(double(fa.origin.y) - fb.origin.y),
+                       std::fabs(double(fa.size.width) - fb.size.width), std::fabs(double(fa.size.height) - fb.size.height)});
+  *dx = float(double(fb.origin.x) - fa.origin.x);
+  *dy = float(double(fb.origin.y) - fa.origin.y);
+  if (a.props == b.props) return float(d);
+  const auto *pa = dynamic_cast<const fr::ViewProps *>(a.props.get());
+  const auto *pb = dynamic_cast<const fr::ViewProps *>(b.props.get());
+  if (!pa || !pb) return -1;
+  // Translate, scale and rotate are kept as operations: the matrix is resolved with the frame size.
+  const auto ta = pa->resolveTransform(a.layoutMetrics), tb = pb->resolveTransform(b.layoutMetrics);
+  const auto &ma = ta.matrix, &mb = tb.matrix;
+  double w = std::max(double(fa.size.width), double(fb.size.width)), h = std::max(double(fa.size.height), double(fb.size.height));
+  auto dm = [&](int i) { return std::fabs(double(ma[i]) - double(mb[i])); };
+  double moved = std::max({dm(12), dm(13), (dm(0) + dm(1)) * w, (dm(4) + dm(5)) * h});
+  *dx += float(double(mb[12]) - double(ma[12]));
+  *dy += float(double(mb[13]) - double(ma[13]));
+  // React Native's library can be built with other debug flags than this module (react-android's
+  // prebuilt one, React-Core-prebuilt on iOS), which moves Props' fields: none is read here, only
+  // what its own code computes (the resolved transform). Props that changed without moving the view
+  // changed something else (a color, opacity): not measured.
+  if (moved == 0 && d == 0) return -1;
+  return float(std::max(d, moved));
+}
+
 // Settled commits to plain data: mutations, clones, changed views. Reads the trees only.
 std::vector<pf::Commit> convert(const std::vector<pf::RawCommit> &raw) {
   std::vector<pf::Commit> out;
@@ -74,7 +107,10 @@ std::vector<pf::Commit> convert(const std::vector<pf::RawCommit> &raw) {
           mu.tag = v.tag;
           mu.parent = m.parentTag;
           mu.component = v.componentName ? v.componentName : "";
-          if (m.type == fr::ShadowViewMutation::Update) mu.what = updateWhat(m.oldChildShadowView, m.newChildShadowView);
+          if (m.type == fr::ShadowViewMutation::Update) {
+            mu.what = updateWhat(m.oldChildShadowView, m.newChildShadowView);
+            mu.move = movement(m.oldChildShadowView, m.newChildShadowView, &mu.dx, &mu.dy);
+          }
           c.mutations.push_back(std::move(mu));
         }
       } catch (...) {
@@ -169,6 +205,7 @@ double gBeganT = -1;      // when that happened
 double gStopT = -1;       // stop was asked: the next chunk is the final one
 uint64_t gFlushAsked = 0, gFlushDone = 0;
 std::string gLast;        // the last chunk written: {"session","proc","seq"}
+uint32_t gRuntimeMark = 0;               // set on the runtime's global at each install
 jsi::Runtime *gRuntime = nullptr;           // the runtime the hooks are registered for (valid while gBinding is)
 std::atomic<bool> gRendersPending{false};   // the render recorder is still to be installed in it
 std::condition_variable gCv;
@@ -225,6 +262,8 @@ std::pair<bool, bool> installLocked(jsi::Runtime &rt) {
     }
   }
   gRuntime = &rt;
+  // Marks this runtime: a reload makes a new one (which may reuse the old one's address).
+  rt.global().setProperty(rt, "__uitqPerfRuntime", double(++gRuntimeMark));
   gRendersPending = fabric && !renders;
   return {renders, fabric};
 }
@@ -418,9 +457,25 @@ extern "C" char *UiTreeQueryPerfCommand(void *runtime, const char *params) {
       out.set("ok", Json::boolean(true));
       out.set("action", Json::string("resume"));
       if (!gSession.empty() && gStopT < 0 && pf::active()) {
+        // The same runtime and Fabric binding (or still none: old architecture, or not installed yet,
+        // which every reconnect asks again): recording here already, not a reload.
         auto current = fr::UIManagerBinding::getBinding(rt);
-        if (!gBinding.expired() && current && gBinding.lock() == current) {
+        jsi::Value mark = rt.global().getProperty(rt, "__uitqPerfRuntime");
+        bool sameRuntime = gRuntime == &rt && mark.isNumber() && mark.getNumber() == double(gRuntimeMark);
+        bool sameBinding = current ? (!gBinding.expired() && gBinding.lock() == current) : gBinding.expired();
+        if (sameRuntime && sameBinding) {
           out.set("resumed", Json::boolean(false));  // recording here already
+          return copyOut(out.dump());
+        }
+        if (sameRuntime) {
+          // The same runtime, whose Fabric binding appeared since (it was not there yet): hooked up
+          // now, not a reload.
+          unregisterLocked();
+          auto [renders, fabric] = installLocked(rt);
+          out.set("resumed", Json::string("attached"));
+          out.set("session", Json::string(gSession));
+          out.set("renders", Json::boolean(renders));
+          out.set("commits", Json::boolean(fabric));
           return copyOut(out.dump());
         }
         // The JS runtime was replaced (a reload): the recorded trees are kept, recording goes on.

@@ -1,6 +1,8 @@
 'use strict';
 
 const http = require('http');
+const net = require('net');
+const os = require('os');
 const fs = require('fs');
 const path = require('path');
 const { EventEmitter } = require('events');
@@ -50,7 +52,9 @@ function validateScreenshot(o, where) {
 
 const FPS_ACTIONS = ['show', 'hide', 'start', 'stop', 'read', 'list', 'status'];
 const PERF_ACTIONS = ['start', 'stop', 'status', 'mark', 'dump', 'list', 'rm'];
+const MAX_LIFT_MS = 30000;  // touch down {liftAfterMs}: the longest press the app lifts by itself
 const PERF_STOP_WAIT_MS = 10000;  // for the app's final chunk after stop
+const PERF_CHECK_DELAY_MS = 2000;  // after an app connects, before asking whether it still records its session
 
 /** fps: {action, id? (recording id), interval? (sample interval in ms, 50-10000)}. */
 function validateFps(params) {
@@ -195,7 +199,7 @@ function validateTouch(params) {
       if (typeof v !== 'string' || v.length > 200) throw httpError(400, 'label must be a string of at most 200 characters');
       out.label = v;
     } else if (k === 'liftAfterMs') {
-      if (typeof v !== 'number' || !(v >= 0 && v <= 30000)) throw httpError(400, 'liftAfterMs must be 0 to 30000');
+      if (typeof v !== 'number' || !(v >= 0 && v <= MAX_LIFT_MS)) throw httpError(400, `liftAfterMs must be 0 to ${MAX_LIFT_MS}`);
       out.liftAfterMs = v;
     } else if (k === 'liftPhase') {
       if (v !== 'up' && v !== 'cancel') throw httpError(400, 'liftPhase must be up or cancel');
@@ -383,7 +387,7 @@ function validateParams(params, cmd) {
   return out;
 }
 
-function createServer({ port = 8347, host = '127.0.0.1', timeoutMs = 10000, log = () => {}, registry = new Registry(), perfRoot, analyze = analyzer.analyze } = {}) {
+function createServer({ port = 8347, host = '127.0.0.1', timeoutMs = 10000, log = () => {}, registry = new Registry(), perfRoot, analyze = analyzer.analyze, perfCheckMs = PERF_CHECK_DELAY_MS } = {}) {
   const events = new EventEmitter();
   const pending = new Map();
   let nextId = 1;
@@ -415,7 +419,10 @@ function createServer({ port = 8347, host = '127.0.0.1', timeoutMs = 10000, log 
     } catch (e) {
       if (!selector) return null;
       const terms = String(selector).split(',').map((t) => t.trim()).filter(Boolean);
-      const r = registry.records.get(terms[0]) || [...registry.records.values()].find((x) => terms.every((t) => x.id.startsWith(t) || x.bundleId === t || x.appName === t || x.label === t || x.platform === t));
+      // None connected: of the devices it names, the one seen last (the app that just closed).
+      const matches = [...registry.records.values()].filter((x) => terms.every((t) => x.id.startsWith(t) || x.bundleId === t || x.appName === t || x.label === t || x.platform === t));
+      const seen = (x) => Date.parse(x.lastSeenAt || '') || 0;
+      const r = registry.records.get(terms[0]) || matches.sort((a, b) => seen(b) - seen(a))[0];
       if (r) return r;
       throw e;
     }
@@ -431,6 +438,8 @@ function createServer({ port = 8347, host = '127.0.0.1', timeoutMs = 10000, log 
     if (meta.state === 'stopped' || meta.state === 'stopping') out.running = false;
     // Ended here without the app's last chunk: until the app is back, some may still be on the device;
     // once it is, what it recorded just before it closed (not yet written) is known to be lost.
+    out.endedWithoutApp = false;
+    out.appEnded = !!meta.appEnded;
     if (meta.state === 'stopped' && !meta.final && !meta.appEnded) {
       if (meta.drained) out.endedWithoutApp = true;
       else out.pendingOnDevice = true;
@@ -474,23 +483,35 @@ function createServer({ port = 8347, host = '127.0.0.1', timeoutMs = 10000, log 
     if (action === 'start') {
       const prev = sessions.active(device.id);
       const meta = sessions.create({ tag: p.tag, device: device.id, app: device.appName, platform: device.platform });
-      const res = await send(device, 'perf', { action: 'start', session: meta.id, ...(p.tag ? { tag: p.tag } : {}), ...(p.force ? { force: true } : {}) });
+      let res;
+      try {
+        res = await send(device, 'perf', { action: 'start', session: meta.id, ...(p.tag ? { tag: p.tag } : {}), ...(p.force ? { force: true } : {}) });
+      } catch (e) {
+        dropUnstarted(meta.id);  // no answer: nothing was started here (a late start's chunks are adopted)
+        throw e;
+      }
       const r = res.result || {};
-      if (r.ok === false) {
-        sessions.remove(meta.id);
+      if (res.ok === false || r.ok === false) {
+        dropUnstarted(meta.id);
         return res;
       }
       // A session the app no longer records (replaced, or its storage was wiped): ended here.
       if (prev && prev.id !== meta.id) {
         const now = sessions.read(prev.id);
-        if (now && (now.state === 'recording' || now.state === 'stopping')) sessions.update(prev.id, { state: 'stopped', stoppedAt: new Date().toISOString() });
+        if (now && (now.state === 'recording' || now.state === 'stopping')) sessions.stopHere(prev.id, { appEnded: true });  // the app ended it to start this one
       }
       return { ...res, result: { ...r, session: meta.id } };
     }
     if (action === 'status') {
       const res = await send(device, 'perf', { action: 'status' });
       const meta = sessions.active(device.id);
-      return { ...res, result: { ...(res.result || {}), ...(meta ? { session: meta.id, state: meta.state } : {}) } };
+      if (!meta) return res;
+      // Whether the app still records the session it holds here (see checkPerf).
+      const ended = appEndedBy(meta.id, res);
+      if (ended === null) return res;
+      if (meta.state !== 'recording') return { ...res, result: { ...res.result, session: meta.id, state: meta.state } };
+      if (ended !== !!meta.appEnded) sessions.update(meta.id, { appEnded: ended });
+      return { ...res, result: { ...res.result, session: meta.id, state: meta.state, appEnded: ended } };
     }
     return send(device, 'perf', p);  // mark
   }
@@ -529,18 +550,59 @@ function createServer({ port = 8347, host = '127.0.0.1', timeoutMs = 10000, log 
       return res ? { ...res, result: { ...r, ...result } } : perfReply(device, result, started);
     }
     let finalArrived = !!meta.final;
+    const stopAt = sessions.now();  // when it was asked to stop (not after the wait for its final chunk)
     // The app is there but no longer records it (it ended on the app's side): no final chunk will come,
     // and nothing is left on the device (its sender keeps sending what it stored).
     const appEnded = reached && r.wasRecording === false;
+    // The app was still recording it: whatever was concluded before, it did not end it on its side.
+    if (reached && !appEnded && meta.appEnded) meta = sessions.update(meta.id, { appEnded: false });
     if (!finalArrived && reached && !appEnded) {
       if (meta.state === 'recording') sessions.update(meta.id, { state: 'stopping' });
       finalArrived = await sessions.waitFor((sid, chunk) => sid === meta.id && chunk.final, PERF_STOP_WAIT_MS);
     }
     // Ended here even when the app's last chunks are still on the device: they arrive later.
-    if (!finalArrived) sessions.update(meta.id, { state: 'stopped', stoppedAt: new Date().toISOString(), stoppedProc: sessions.maxProc(meta.id), ...(appEnded ? { appEnded: true } : {}) });
+    if (!finalArrived) sessions.stopHere(meta.id, appEnded ? { appEnded: true } : {}, stopAt);
     const rep = await report(sessions.read(meta.id));
     const result = { ...rep, action: 'stop', wasRecording: reached ? r.wasRecording !== false : true };
     return res ? { ...res, result } : perfReply(device, { ...result, device: device ? device.id : meta.device }, started);
+  }
+
+  /** A session whose start got no answer: removed, unless the app sent (and was acked) chunks for it. */
+  function dropUnstarted(id) {
+    if (sessions.chunksText(id).count) sessions.update(id, { state: 'adopted' });
+    else sessions.remove(id);
+  }
+
+  /**
+   * An app that connects while a session of its device is recording here: does it still record it? It
+   * resumes on connecting (state kept in its storage); one that did not (its storage was cleared, or
+   * another server started a recording) ended the session on its side, which list, status and stop say.
+   */
+  function checkPerf(device) {
+    const meta = sessions.active(device.id);
+    if (!meta) return;
+    setTimeout(async () => {
+      try {
+        // Only while recording: during a stop's wait the app already answers "not recording".
+        const isRecording = () => {
+          const now = sessions.read(meta.id);
+          return now && now.state === 'recording' ? now : null;
+        };
+        if (!isRecording() || !connected(device)) return;
+        const ended = appEndedBy(meta.id, await send(device, 'perf', { action: 'status' }));
+        const now = isRecording();
+        if (now && ended !== null && ended !== !!now.appEnded) sessions.update(meta.id, { appEnded: ended });
+      } catch {
+        // Gone again: asked on its next connection.
+      }
+    }, perfCheckMs).unref();
+  }
+
+  /** From the app's perf status reply: whether it no longer records `id`; null when it did not answer. */
+  function appEndedBy(id, res) {
+    const r = res && res.ok !== false ? res.result : null;
+    if (!r || typeof r !== 'object' || r.ok === false) return null;
+    return !(r.running && r.session === id);
   }
 
   /** Asks the app to write what it recorded so far, then waits until that chunk is stored here. */
@@ -559,11 +621,12 @@ function createServer({ port = 8347, host = '127.0.0.1', timeoutMs = 10000, log 
 
   function send(device, cmd, clean) {
     const socket = registry.socketOf(device.id);
-    if (!socket) return Promise.reject(httpError(409, `${device.id} is not connected`));
+    if (!socket || socket.readyState !== socket.OPEN) return Promise.reject(httpError(409, `${device.id} is not connected`));
     return new Promise((resolve, reject) => {
       const id = nextId++;
       const started = Date.now();
-      const limit = timeoutMs + (cmd === 'gesture' ? gestureMs(clean) : 0);
+      // A gesture plays for its length; a touch await waits for a lift scheduled up to MAX_LIFT_MS ahead.
+      const limit = timeoutMs + (cmd === 'gesture' ? gestureMs(clean) : cmd === 'touch' && clean.phase === 'await' ? MAX_LIFT_MS : 0);
       const timer = setTimeout(() => {
         pending.delete(id);
         reject(httpError(504, `${device.id} did not answer "${cmd}" within ${limit / 1000}s`));
@@ -590,6 +653,7 @@ function createServer({ port = 8347, host = '127.0.0.1', timeoutMs = 10000, log 
         if (result.replaced) result.replaced.terminate();
         log(`connected    ${result.record.id}  ${result.record.appName || result.record.bundleId} ${result.record.appVersion || ''} · ${result.record.os || result.record.platform} · ${result.record.deviceName || ''}`);
         changed();
+        checkPerf(result.record);
       } else if (msg.type === 'perfChunk') {
         const deviceId = registry.idOfSocket(socket);
         const rec = deviceId && registry.records.get(deviceId);
@@ -615,13 +679,15 @@ function createServer({ port = 8347, host = '127.0.0.1', timeoutMs = 10000, log 
     });
     socket.on('close', () => {
       const record = registry.disconnect(socket);
-      if (!record) return;
+      // What was asked on this socket gets no answer, whether the app left or its new connection
+      // replaced this one (then the registry already holds the new socket, and record is null).
       for (const [id, entry] of pending) {
         if (entry.socket === socket) {
           pending.delete(id);
-          entry.done({ type: 'response', id, ok: false, error: `${record.id} disconnected before answering` });
+          entry.done({ type: 'response', id, ok: false, error: `${record ? record.id : 'the app'} disconnected before answering` });
         }
       }
+      if (!record) return;
       log(`disconnected ${record.id}`);
       changed();
     });
@@ -631,7 +697,7 @@ function createServer({ port = 8347, host = '127.0.0.1', timeoutMs = 10000, log 
   // An oversized body is drained (up to a hard cap) before answering, so the client
   // receives the 413 instead of a reset connection.
   async function readBody(req) {
-    let body = '';
+    const parts = [];
     let received = 0;
     for await (const chunk of req) {
       received += chunk.length;
@@ -639,15 +705,52 @@ function createServer({ port = 8347, host = '127.0.0.1', timeoutMs = 10000, log 
         req.destroy();
         throw httpError(413, 'Request body is too large');
       }
-      if (received <= MAX_BODY) body += chunk;
+      if (received <= MAX_BODY) parts.push(chunk);
     }
     if (received > MAX_BODY) throw httpError(413, 'Request body is too large');
+    // Decoded whole: a character split between two chunks stays one character.
+    const body = Buffer.concat(parts).toString('utf8');
     if (!body) return {};
     try {
       return JSON.parse(body);
     } catch {
       throw httpError(400, 'Request body must be JSON');
     }
+  }
+
+  // Only this machine's tools, apps and the server's own web page may use it: a page on another site,
+  // open in the user's browser, must not drive the app. Browsers say where a request comes from
+  // (Origin, Sec-Fetch-Site); a page that renamed itself to this machine (DNS rebinding) still sends
+  // its own name as Host. So Host must name this machine as such: a loopback name, an IP address (the
+  // Android emulator's 10.0.2.2, a LAN address with --host), this machine's name or a .local name.
+  // Apps (native WebSockets) and the CLI send no Origin.
+  const LOOPBACK = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
+  const thisMachine = String(os.hostname() || '').toLowerCase();
+  const hostName = (h) => {
+    const v = String(h || '').toLowerCase();
+    return v.startsWith('[') ? v.slice(0, v.indexOf(']') + 1) : v.split(':')[0];
+  };
+  const ours = (name) => LOOPBACK.has(name) || net.isIP(name.replace(/^\[|\]$/g, '')) !== 0 || (thisMachine && (name === thisMachine || name === `${thisMachine.replace(/\.local$/, '')}.local`)) || name.endsWith('.local');
+  function foreign(req) {
+    if (req.headers.host !== undefined && !ours(hostName(req.headers.host))) return 'Host';
+    const site = req.headers['sec-fetch-site'];
+    if (site && site !== 'same-origin' && site !== 'none') return 'Sec-Fetch-Site';
+    const origin = req.headers.origin;
+    if (origin !== undefined) {
+      let o;
+      try {
+        o = new URL(origin);
+      } catch {
+        return 'Origin';
+      }
+      const own = String(server.address() && server.address().port);
+      const port = o.port || (o.protocol === 'https:' ? '443' : '80');
+      // The page must be this server's own (the web UI): the same host and port it asked for.
+      const asked = req.headers.host !== undefined ? hostName(req.headers.host) : null;
+      if (!ours(o.hostname.toLowerCase()) || o.hostname === '0.0.0.0' || port !== own) return 'Origin';
+      if (asked !== null && o.hostname.toLowerCase() !== asked && !(LOOPBACK.has(o.hostname.toLowerCase()) && LOOPBACK.has(asked))) return 'Origin';
+    }
+    return null;
   }
 
   const server = http.createServer(async (req, res) => {
@@ -657,6 +760,11 @@ function createServer({ port = 8347, host = '127.0.0.1', timeoutMs = 10000, log 
       res.end(JSON.stringify(body));
     };
     try {
+      const refused = foreign(req);
+      if (refused) {
+        log(`refused      ${req.method} ${req.url} from another site (${refused}: ${req.headers[refused.toLowerCase()]})`);
+        throw httpError(403, `Refused: the request comes from another site (${refused})`);
+      }
       const url = new URL(req.url, 'http://localhost');
       if (req.method === 'GET' && STATIC[url.pathname]) {
         const file = path.join(WEB_ROOT, STATIC[url.pathname]);
@@ -692,16 +800,10 @@ function createServer({ port = 8347, host = '127.0.0.1', timeoutMs = 10000, log 
       }
       const m = url.pathname.match(/^\/api\/([a-z]+)$/);
       if (m) {
-        if (req.method !== 'GET' && req.method !== 'POST') throw httpError(405, 'Use GET or POST');
-        let params = {};
-        if (req.method === 'POST') params = await readBody(req);
-        else if (url.searchParams.has('params')) {
-          try {
-            params = JSON.parse(url.searchParams.get('params'));
-          } catch {
-            throw httpError(400, 'params must be JSON');
-          }
-        }
+        // POST with a JSON body: a page elsewhere cannot send one without a CORS preflight, which is refused.
+        if (req.method !== 'POST') throw httpError(405, 'Use POST with a JSON body (content-type: application/json)');
+        if (!/^application\/json\b/i.test(String(req.headers['content-type'] || ''))) throw httpError(415, 'The body must be sent as application/json');
+        const params = await readBody(req);
         return json(200, await request(url.searchParams.get('device') || undefined, m[1], params));
       }
       throw httpError(404, 'Not found');
@@ -711,6 +813,12 @@ function createServer({ port = 8347, host = '127.0.0.1', timeoutMs = 10000, log 
   });
 
   server.on('upgrade', (req, socket, head) => {
+    const refused = foreign(req);
+    if (refused) {
+      log(`refused      a WebSocket from another site (${refused}: ${req.headers[refused.toLowerCase()]})`);
+      socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+      return;
+    }
     wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req));
   });
 

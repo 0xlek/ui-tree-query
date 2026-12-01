@@ -33,12 +33,19 @@ function glob(pattern) {
   return new RegExp(`^${re}$`, 'su');
 }
 
-/** The first frame per testID from a measure result: SVG geometry or native screen frame, else React's on-screen box. */
+const SHOWN = new Set(['visible', 'clipped', 'covered', 'keyboard']);
+
+/**
+ * One frame per testID from a measure result: SVG geometry or native screen frame, else React's
+ * on-screen box. Of several copies (an inactive tab, a screen under the top one), the first one shown.
+ */
 function appFrames(measureResult) {
   const frames = new Map();
   const joined = measureResult && Array.isArray(measureResult.joined) ? measureResult.joined : [];
   for (const j of joined) {
-    if (!j || typeof j.testID !== 'string' || frames.has(j.testID)) continue;
+    if (!j || typeof j.testID !== 'string') continue;
+    const had = frames.get(j.testID);
+    if (had && (SHOWN.has(had.status) || !SHOWN.has(j.status))) continue;
     // A Text nested in another Text is drawn by its parent paragraph: its frame is the box of its run
     // in that paragraph (measured natively), and without that it has no frame of its own.
     if (j.textSpan && j.textSpan.screenFrame) {

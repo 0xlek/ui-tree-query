@@ -44,24 +44,51 @@ object Screenshot {
       val h = (dm.heightPixels * ratio).roundToInt().coerceIn(1, 8192)
       val screen = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
       Canvas(screen).drawColor(Color.BLACK)
-      val loc = IntArray(2).also { decor.getLocationOnScreen(it) }
-      val target = Rect((loc[0] * ratio).roundToInt(), (loc[1] * ratio).roundToInt(), ((loc[0] + decor.width) * ratio).roundToInt(), ((loc[1] + decor.height) * ratio).roundToInt())
-      val windowBitmap = Bitmap.createBitmap(target.width().coerceAtLeast(1), target.height().coerceAtLeast(1), Bitmap.Config.ARGB_8888)
-      val compose: () -> Unit = {
-        Canvas(screen).drawBitmap(windowBitmap, null, target, null)
-        windowBitmap.recycle()
-        finish(encode(screen, options, dm.widthPixels / density, dm.heightPixels / density))
+      // Every window of the app in stacking order (the activity's, then dialogs such as a React Native
+      // Modal), each copied from its own surface and drawn where it is on screen, as the user sees it.
+      val roots = NativeTree.rootViews(activity).filter { it.isShown && it.width > 0 && it.height > 0 }
+        .ifEmpty { listOf(decor) }
+      fun copy(i: Int) {
+        if (i >= roots.size) return finish(encode(screen, options, dm.widthPixels / density, dm.heightPixels / density))
+        val root = roots[i]
+        val loc = IntArray(2).also { root.getLocationOnScreen(it) }
+        val target = Rect((loc[0] * ratio).roundToInt(), (loc[1] * ratio).roundToInt(), ((loc[0] + root.width) * ratio).roundToInt(), ((loc[1] + root.height) * ratio).roundToInt())
+        val bitmap = Bitmap.createBitmap(target.width().coerceAtLeast(1), target.height().coerceAtLeast(1), Bitmap.Config.ARGB_8888)
+        val compose: () -> Unit = {
+          Canvas(screen).drawBitmap(bitmap, null, target, null)
+          bitmap.recycle()
+          copy(i + 1)
+        }
+        val window = if (root === decor) activity.window else windowOf(root)
+        if (Build.VERSION.SDK_INT >= 26 && window != null) {
+          PixelCopy.request(window, bitmap, { result ->
+            if (result == PixelCopy.SUCCESS) compose() else drawFallback(root, bitmap, ratio, compose)
+          }, main)
+        } else {
+          drawFallback(root, bitmap, ratio, compose)
+        }
       }
-      if (Build.VERSION.SDK_INT >= 26) {
-        PixelCopy.request(activity.window, windowBitmap, { result ->
-          if (result == PixelCopy.SUCCESS) compose() else drawFallback(decor, windowBitmap, ratio, compose)
-        }, main)
-      } else {
-        drawFallback(decor, windowBitmap, ratio, compose)
-      }
+      copy(0)
     } catch (t: Throwable) {
       finish(JSONObject().put("error", "screenshot failed: ${t.message ?: t.javaClass.simpleName}"))
     }
+  }
+
+  /** The Window a dialog's root view (its DecorView) belongs to. */
+  private fun windowOf(root: android.view.View): android.view.Window? = try {
+    var cls: Class<*>? = root.javaClass
+    var found: android.view.Window? = null
+    while (cls != null && found == null) {
+      found = try {
+        cls.getDeclaredField("mWindow").apply { isAccessible = true }.get(root) as? android.view.Window
+      } catch (_: NoSuchFieldException) {
+        null
+      }
+      cls = cls.superclass
+    }
+    found
+  } catch (_: Throwable) {
+    null
   }
 
   private fun drawFallback(decor: android.view.View, into: Bitmap, ratio: Float, then: () -> Unit) {

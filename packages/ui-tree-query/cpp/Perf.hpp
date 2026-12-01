@@ -48,6 +48,7 @@ struct Render {
   uint8_t cause = 0;  // Cause bits
   std::vector<std::string> keys;  // changed prop keys, each prefixed with its value type: f function, o object, p other
   std::vector<int> hosts;         // native tags of the host views it renders (nearest ones, capped)
+  std::vector<int> own;           // deeper host views it renders itself (through React Native's own components), capped
   double actualMs = -1;           // React's actualDuration: this render including its children's
   double selfMs = -1;             // React's selfBaseDuration: this component alone
   int parent = -1;                // index (in the same RenderCommit) of the nearest recorded component around it
@@ -69,6 +70,8 @@ struct Mutation {
   int parent = -1;   // insert / remove: the view it went into or out of
   std::string component;
   uint8_t what = 0;  // for updates: 1 props, 2 layout, 4 state
+  float move = -1;   // for a View's update: how far it moved or resized on screen, in points; -1 when it changed something else
+  float dx = 0, dy = 0;  // with move: which way its position moved (frame origin and translation), in points
 };
 
 struct Commit {

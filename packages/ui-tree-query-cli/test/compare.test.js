@@ -148,3 +148,15 @@ test('appFrames: SVG geometry, nested Text spans, and nested Text without runs',
   assert.ok(glob('ü?').test('üé'));
   assert.ok(!glob('a.b').test('axb'));
 });
+
+test('compare measures the copy that is shown when a testID is mounted more than once', () => {
+  const measured = { joined: [
+    { testID: 'title', status: 'detached', native: { screenFrame: { x: 0, y: 0, w: 10, h: 10 } } },  // an inactive tab's copy
+    { testID: 'title', status: 'offscreen', native: { screenFrame: { x: 500, y: 0, w: 10, h: 10 } } },
+    { testID: 'title', status: 'visible', native: { screenFrame: { x: 20, y: 40, w: 100, h: 24 } } },
+    { testID: 'title', status: 'visible', native: { screenFrame: { x: 999, y: 999, w: 1, h: 1 } } },  // a later shown copy: the first shown wins
+  ] };
+  const f = appFrames(measured).get('title');
+  assert.equal(f.status, 'visible');
+  assert.deepEqual(f.rect, { x: 20, y: 40, w: 100, h: 24 });
+});

@@ -34,16 +34,35 @@ function diff(before, after) {
   return { appeared, disappeared, textChanged, screenChanged };
 }
 
+/** The app's JS errors raised between two reads (each read returns the last ones, numbered). */
+function errorsSince(before, after) {
+  const list = (r) => (r && Array.isArray(r.jsErrors) ? r.jsErrors : []);
+  // Numbered per app process (run): a process started in between numbers its errors from 1 again.
+  const seen = new Map();
+  for (const e of list(before)) seen.set(e.run, Math.max(seen.get(e.run) || 0, Number(e.seq) || 0));
+  return list(after)
+    .filter((e) => Number(e.seq) > (seen.get(e.run) || 0))
+    .map((e) => ({ message: String(e.message || ''), fatal: !!e.fatal, thrown: e.kind !== 'logged' }));
+}
+
 function lines(d, c, max = 8) {
   const out = [];
+  const errs = d.errors || [];
+  for (const e of errs.slice(0, 3)) {
+    const what = e.thrown === false ? 'the app logged an error (console.error) during it' : `the app threw a JS error during it${e.fatal ? ' (fatal)' : ''}`;
+    out.push((e.thrown === false ? c.yellow : c.red)(`  ${what}: ${e.message || '(no message)'}`));
+  }
+  if (errs.length > 3) out.push(c.dim(`  … ${errs.length - 3} more errors`));
+  if (errs.some((e) => e.thrown !== false)) out.push(c.dim('  React Native shows it in LogBox (a red screen, or a toast at the bottom) in development; what the app does after it may differ'));
+  const errorLines = out.length;
   const list = (a) => a.slice(0, max).join(', ') + (a.length > max ? ` and ${a.length - max} more` : '');
   if (d.screenChanged) out.push(c.yellow('  the screen changed (a screen was pushed, popped or switched)'));
   if (d.appeared.length) out.push(`  appeared: ${list(d.appeared)}`);
   if (d.disappeared.length) out.push(`  disappeared: ${list(d.disappeared)}`);
   for (const t of d.textChanged.slice(0, max)) out.push(`  ${t.testID} text "${t.before ?? ''}" → "${t.after ?? ''}"`);
-  if (!out.length) out.push(c.dim('  nothing else on screen changed (no test id appeared, disappeared or changed its text)'));
+  if (out.length === errorLines) out.push(c.dim('  nothing else on screen changed (no test id appeared, disappeared or changed its text)'));
   if (d.still === false) out.push(c.yellow('  the screen was still moving 3 s after the fingers lifted; read at that point'));
   return out;
 }
 
-module.exports = { state, diff, lines };
+module.exports = { state, diff, lines, errorsSince };

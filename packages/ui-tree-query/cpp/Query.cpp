@@ -481,6 +481,7 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
   bool wraps = wrapsJ && wrapsJ->t == Json::T::Bool && wrapsJ->b;  // squeezed: also list text that wraps
 
   if (auto e = str(raw.get("error"))) out.set("reactError", Json::string(*e));
+  if (auto je = raw.get("jsErrors"); je && je->isArr()) out.set("jsErrors", *je);
   if (!error.empty()) out.set("error", Json::string(error));
 
   static const Json empty = Json::array();
