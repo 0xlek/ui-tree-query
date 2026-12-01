@@ -255,7 +255,14 @@ Json analyze(const Session &s) {
   }
 
   // When it happened: "during <action>", or before any action.
-  auto during = [](const std::string &label) { return label == "before the first action" ? label : "during " + label; };
+  // After a restart or reload: "after the app restarted".
+  auto during = [](const std::string &label) {
+    const std::string resumed = ", recording resumed";
+    if (label == "before the first action") return label;
+    if (label.rfind("app re", 0) == 0 && label.size() > resumed.size() && label.compare(label.size() - resumed.size(), resumed.size(), resumed) == 0)
+      return "after the " + label.substr(0, label.size() - resumed.size());
+    return "during " + label;
+  };
   Json interactions = Json::array();
   Json findings = Json::array();
   std::vector<size_t> findingWindow;  // the window index of each finding, for merging
@@ -358,6 +365,8 @@ Json analyze(const Session &s) {
         double t;           // when its frames last updated it
         float move, dx, dy, dw, dh;  // how far that moved or resized it, and which way
         bool turned;         // it has turned around at full speed by itself (a shake, a back-and-forth loader)
+        float sx = 0, sy = 0, sw = 0, sh = 0;  // its last step that showed which way (a quarter point or more)
+        double movedT = -1e18;                  // when it last moved measurably
       };
       std::unordered_map<int, Step> views;
       double lastT = -1e18, prevT = -1e18;                       // its last two frames
@@ -370,14 +379,23 @@ Json analyze(const Session &s) {
     // running one slows down before it turns (its steps pass near zero).
     // Whether its new step goes back the way the previous one came, each at least so long. Which way:
     // position and size (a height opening, then closing, turns too).
-    auto goesBack = [](const Anim::Step &p, const Mutation &m, double before, double now) {
-      double a[4] = {p.dx, p.dy, p.dw, p.dh}, b[4] = {m.dx, m.dy, m.dw, m.dh}, pp = 0, nn = 0, dot = 0;
+    auto goesBack = [](const float (&a)[4], const Mutation &m, double before, double now) {
+      double b[4] = {m.dx, m.dy, m.dw, m.dh}, pp = 0, nn = 0, dot = 0;
       for (int i = 0; i < 4; i++) pp += a[i] * a[i], nn += b[i] * b[i], dot += a[i] * b[i];
       pp = std::sqrt(pp), nn = std::sqrt(nn);
       return pp >= before && nn >= now && dot < -0.5 * pp * nn;
     };
-    auto reverses = [&](const Anim::Step &p, const Mutation &m) { return goesBack(p, m, 0.5, 1); };    // below half a point: the re-target rule above
-    auto turnsBack = [&](const Anim::Step &p, const Mutation &m) { return goesBack(p, m, 0.25, 0.25); };  // a quarter point: above rounding
+    auto reverses = [&](const Anim::Step &p, const Mutation &m) {  // below half a point: the re-target rule above
+      float a[4] = {p.dx, p.dy, p.dw, p.dh};
+      return goesBack(a, m, 0.5, 1);
+    };
+    // A quarter point (above rounding), against its last step that showed a direction.
+    auto turnsBack = [&](const Anim::Step &p, const Mutation &m) {
+      float a[4] = {p.sx, p.sy, p.sw, p.sh};
+      return goesBack(a, m, 0.25, 0.25);
+    };
+    // How far a step shows which way it went (a rotation or an opacity change moves without one).
+    auto way = [](const Mutation &m) { return std::sqrt(m.dx * m.dx + m.dy * m.dy + m.dw * m.dw + m.dh * m.dh); };
     double markT = -1e18;  // when the action now going on was marked
     double ownT = -1e18;   // its latest own React commit (what starts a new animation)
     double nowT = 0;       // the event being placed
@@ -390,9 +408,10 @@ Json analyze(const Session &s) {
       if (was.turned) return false;
       bool nearMark = was.t >= markT - 200 && was.t < markT + 200;  // its previous step, around the mark
       if (nearMark && reverses(was, m)) return true;
-      // Its first step after the new action's own React commit turns back, even slowly (an eased
-      // animation starts at rest).
-      bool afterOwn = ownT >= markT && was.t < ownT && nowT - ownT < 60;
+      // Within 60 ms after the new action's own React commit (its new animation's first frames; the
+      // old one may draw one more before it), it turns back against its last step that showed a
+      // direction, even slowly (an eased animation starts at rest).
+      bool afterOwn = ownT >= markT && nowT - ownT < 60;
       return afterOwn && turnsBack(was, m);
     };
     auto live = [&](const Anim &a, const Mutation &m) {
@@ -414,13 +433,42 @@ Json analyze(const Session &s) {
       auto it = a.views.find(m.tag);
       if (m.move <= 0 && it != a.views.end()) a.views[m.tag].t = t;
       else {
-        bool turned = it != a.views.end() && (it->second.turned || reverses(it->second, m));
-        a.views[m.tag] = {t, m.move, m.dx, m.dy, m.dw, m.dh, turned};
+        bool had = it != a.views.end();
+        Anim::Step step{t, m.move, m.dx, m.dy, m.dw, m.dh, had && (it->second.turned || reverses(it->second, m))};
+        if (m.move > 0) step.movedT = t;
+        if (way(m) >= 0.25f) step.sx = m.dx, step.sy = m.dy, step.sw = m.dw, step.sh = m.dh;
+        else if (had) step.sx = it->second.sx, step.sy = it->second.sy, step.sw = it->second.sw, step.sh = it->second.sh;
+        a.views[m.tag] = step;
       }
       if (a.lastT != t) {
         a.prevT = a.lastT;
         a.lastT = t;
       }
+    };
+    // The views each interaction's own React commits changed (created, moved or given new props), and
+    // when its last one landed. An animation those views run (an effect animating to new values, a
+    // staggered start) is that interaction's, even when it starts after the next action's mark.
+    std::unordered_map<size_t, std::unordered_set<int>> ownTags;
+    std::unordered_map<size_t, double> ownLastT;
+    auto changedBy = [&](size_t win, int tag) {
+      auto it = ownTags.find(win);
+      return it != ownTags.end() && it->second.count(tag) > 0;
+    };
+    // Changed by win's own commits, not by other's.
+    auto startedBy = [&](size_t win, size_t other, const Mutation &m) { return changedBy(win, m.tag) && !changedBy(other, m.tag); };
+    // A frame that moves other views than the animation is moving: a new animation beside it. Only
+    // once it has moved something itself (it may have only set its first values yet).
+    auto newMotion = [&](const Anim &a, const Commit &c) {
+      bool moving = false, fresh = false;
+      for (auto &[tag, v] : a.views) moving = moving || v.movedT >= a.lastT - 50;
+      if (!moving) return false;
+      for (auto &m : c.mutations) {
+        auto it = a.views.find(m.tag);
+        bool moved = it != a.views.end() && it->second.move > 0;
+        if (moved && it->second.movedT >= a.lastT - 50) return false;
+        fresh = fresh || (!moved && m.move >= 0.5f);
+      }
+      return fresh;
     };
     double prevT = -1e18, lastReactT = -1e18;
     size_t cur = 0, lastReactAt = 0, beforeAt = 0;
@@ -457,7 +505,22 @@ Json analyze(const Session &s) {
           takenOver = takenOver || (m.move > 0 && it != befA.views.end() && it->second.t >= befA.lastT - 50 && sentBack(it->second, m));
         }
       }
-      auto liveBefore = [&](const Mutation &m) { return live(befA, m) && !(takenOver && m.move < 0.25f); };  // too small to tell which way
+      // A frame of only the earlier interaction's views (none the new action's animation moved, one
+      // still running in its animation): views its own commits changed join that animation (a
+      // staggered start).
+      bool noneNew = frameLike(k);
+      if (noneNew) {
+        bool running = false;
+        for (auto &m : s.commits[e.index].mutations) {
+          noneNew = noneNew && !curA.views.count(m.tag);
+          running = running || live(befA, m);
+        }
+        noneNew = noneNew && running && !newMotion(befA, s.commits[e.index]);
+      }
+      auto liveBefore = [&](const Mutation &m) {
+        bool l = live(befA, m) || (noneNew && startedBy(beforeAt, cur, m));
+        return l && !(takenOver && way(m) < 0.25f);  // too small (or turning, fading) to tell which way
+      };
       auto touchesBefore = [&](const Commit &c) {
         for (auto &m : c.mutations) {
           if (liveBefore(m)) return true;
@@ -474,8 +537,14 @@ Json analyze(const Session &s) {
                  touchesBefore(s.commits[e.index])) {
         // The earlier interaction's animation, still running beside the new action's (a run of frames;
         // they come late while the new action keeps the threads busy).
-        bool other = false;
-        for (auto &m : s.commits[e.index].mutations) other = other || !liveBefore(m);
+        // A view neither animation knows, changed unmeasured, goes with the frame's measured moves.
+        const Commit &c = s.commits[e.index];
+        bool mover = false, other = false;
+        for (auto &m : c.mutations) mover = mover || (m.move > 0 && liveBefore(m));
+        for (auto &m : c.mutations) {
+          bool rides = mover && m.move <= 0 && !curA.views.count(m.tag) && !befA.views.count(m.tag);
+          other = other || (!liveBefore(m) && !rides);
+        }
         if (other) shared = true;
         else at = beforeAt;
       } else if (began < w && began <= cur) {
@@ -493,10 +562,20 @@ Json analyze(const Session &s) {
           bool running = (e.t - curA.lastT < 50 || atMark) && (curA.lastT - curA.prevT < 50 || (!curA.views.empty() && touches(curA, c)));
           // Views it was not animating too: the new action's animation started in the same frame
           // (Reanimated updates every running animation in one commit).
-          bool fresh = false;
-          for (auto &m : c.mutations) fresh = fresh || !live(curA, m);
-          both = running && same && fresh && !curA.views.empty();
-          continues = (running && same && !both) || (kind == Animation && !runAhead(k));
+          bool fresh = false, mover = false;
+          for (auto &m : c.mutations) mover = mover || (m.move > 0 && live(curA, m));
+          for (auto &m : c.mutations) fresh = fresh || (!live(curA, m) && !(mover && m.move <= 0 && !curA.views.count(m.tag)));
+          // Views the current interaction's own commits changed (the new action has none yet: its
+          // own React commit takes over at once), while it is not drawing or with views it is
+          // animating: its animation starting late (waiting for its layout, a delay, a stagger).
+          // Apart from its running animation, views it changed moving again are a new action's.
+          bool mine = false;
+          for (auto &m : c.mutations) mine = mine || changedBy(cur, m.tag);
+          auto lastOwn = ownLastT.find(cur);
+          bool started = (!running || same) && mine && lastOwn != ownLastT.end() && e.t - lastOwn->second < 400;
+          bool motion = newMotion(curA, c);
+          both = running && same && fresh && !curA.views.empty() && !started && !motion;
+          continues = (running && same && !both && !motion) || (started && !motion) || (kind == Animation && !runAhead(k));
         } else if (!hard && kind == None) {
           continues = e.t - prevT < 50;
         } else if (!hard && !e.commit && kind == Animation) {
@@ -536,6 +615,10 @@ Json analyze(const Session &s) {
         }
       }
       if (e.commit && kind == Own && at == cur && w == cur) ownT = e.t;
+      if (e.commit && kind == Own && s.commits[e.index].source == 1) {
+        for (auto &m : s.commits[e.index].mutations) ownTags[at].insert(m.tag);
+        ownLastT[at] = e.t;
+      }
       if (e.commit && s.commits[e.index].source == 1) {
         lastReactT = e.t;
         lastReactAt = at;
@@ -570,7 +653,7 @@ Json analyze(const Session &s) {
   std::unordered_map<int, int> parentOf;
   for (auto &c : s.commits) {
     for (auto &m : c.mutations) {
-      if (m.type == 4 && m.parent >= 0) parentOf[m.tag] = m.parent;
+      if ((m.type == 4 || m.type == 16) && m.parent >= 0) parentOf[m.tag] = m.parent;  // inserted into, or updated in
     }
   }
   auto viewName = [&](const Mutation &m) {
@@ -1123,7 +1206,9 @@ Json analyze(const Session &s) {
         }
         bool measured = false;
         for (size_t j = i; j < u.size(); j++) measured = measured || u[j].second >= 0;
-        if (i == u.size() || !measured) continue;
+        // A tail follows visible motion: a view that never moved visibly here (updated with no
+        // measured move, while something unmeasured moved it: a scroll bounce, a scale) has none.
+        if (i == 0 || i == u.size() || !measured) continue;
         while (i < u.size() && u[i].second < 0) i++;  // it starts with a measured step
         // Motion slower than 2 pt/s for many seconds (a progress bar over a minute, a slow zoom)
         // passes the windows but is seen over time: a tail moves little in all, or fades.

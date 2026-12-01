@@ -1292,13 +1292,29 @@ async function main() {
         for (const k of ['x', 'y']) if (offset[k] > max[k] && offset[k] - max[k] < 0.5) max[k] = offset[k];
         return { offset, max, requested: params.to ? undefined : { x: params.x, y: params.y } };
       };
-      position = await readBack();
-      // --to end while the content was still growing (a list rendering more rows): go again once.
-      if (position && params.to === 'end' && (position.offset.y < position.max.y - 1 || position.offset.x < position.max.x - 1)) {
-        await query({ port, device: res.device, cmd, params, waitMs: Number(o.wait) * 1000 });
+      const short = (p) => p && (p.offset.y < p.max.y - 1 || p.offset.x < p.max.x - 1);
+      // An animated scroll is still moving when the command returns: read until it stops (up to 2 s).
+      const readSettled = async () => {
+        let p = await readBack();
+        for (let i = 0; i < 20 && params.animated && short(p); i++) {
+          await new Promise((r) => setTimeout(r, 100));
+          const next = await readBack();
+          const still = next && Math.abs(next.offset.x - p.offset.x) < 0.5 && Math.abs(next.offset.y - p.offset.y) < 0.5;
+          p = next;
+          if (still) break;
+        }
+        return p;
+      };
+      position = await readSettled();
+      // --to end while the content was still growing (a list rendering more rows): go again once,
+      // as the same interaction (not marked again in a perf recording).
+      if (params.to === 'end' && short(position)) {
+        const send = (p) => query({ port, device: res.device, cmd, params: p, waitMs: Number(o.wait) * 1000 });
+        // A server older than this CLI (not restarted since the upgrade) refuses "again": sent as before.
+        await send({ ...params, again: true }).catch((e) => (/Unknown scroll field "again"/.test(e.message) ? send(params) : Promise.reject(e)));
         if (settle) await new Promise((r) => setTimeout(r, Math.min(settle, 10000)));
-        position = await readBack();
-        if (position && (position.offset.y < position.max.y - 1 || position.offset.x < position.max.x - 1)) {
+        position = await readSettled();
+        if (short(position)) {
           warning = [warning, `stopped short of the end (${Math.round(position.offset.y * 10) / 10} of ${Math.round(position.max.y * 10) / 10}): the content may still be loading`].filter(Boolean).join('\n');
         }
       }

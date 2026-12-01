@@ -563,6 +563,77 @@ test('perf start, stop prints the report (exit 1 with warnings), nodes prints wh
   assert.match(nd.stdout, /5 deep from #21 in List/);
 });
 
+test('scroll --to end --animated waits for the scroll to stop, and goes on to a grown end as the same action', async (t) => {
+  const port = await freePort();
+  const server = await serve(port, tmpDir());
+  t.after(() => server.child.kill());
+  let mode = 'animating';
+  let reads = 0;
+  const scrolls = [];
+  const app = await fakeApp(port, hello(), (m) => {
+    const ok = (result) => ({ type: 'response', id: m.id, ok: true, result });
+    if (m.cmd === 'scroll') {
+      scrolls.push(m.params);
+      reads = 0;
+      return ok({ ok: true, action: 'scroll', testID: 'list', type: 'RCTScrollView' });
+    }
+    if (m.cmd === 'measure') {
+      reads++;
+      // animating: still moving for two reads after the command returns, then at the end (367).
+      // growing: stopped at 367 while the content grew to 600 (until the second scroll reaches it).
+      const y = mode === 'animating' ? [100, 250, 367, 367][Math.min(reads - 1, 3)] : scrolls.length > 1 ? 600 : 367;
+      const h = mode === 'animating' ? 767 : 1000;
+      return ok({ joined: [{ testID: 'list', native: { scroll: true, frame: { x: 0, y: 0, w: 390, h: 400 }, contentSize: { w: 390, h }, contentOffset: { x: 0, y } } }] });
+    }
+    return ok({});
+  });
+  t.after(() => app.close());
+  await new Promise((r) => setTimeout(r, 100));
+  const a = await uitq(['scroll', 'list', '--to', 'end', '--animated', '--port', String(port)]);
+  assert.equal(a.code, 0, a.stdout + a.stderr);
+  assert.equal(scrolls.length, 1, 'a scroll still moving is not sent again');
+  assert.match(a.stdout, /now at 0,367 of max 0,367/);
+  assert.doesNotMatch(a.stdout + a.stderr, /stopped short/);
+  mode = 'growing';
+  scrolls.length = 0;
+  const b = await uitq(['scroll', 'list', '--to', 'end', '--animated', '--port', String(port)]);
+  assert.equal(b.code, 0, b.stdout + b.stderr);
+  assert.equal(scrolls.length, 2);
+  assert.equal(scrolls[0].again, undefined);
+  assert.equal(scrolls[1].again, true, 'the second scroll is the same action: not marked again in a recording');
+  assert.match(b.stdout, /now at 0,600 of max 0,600/);
+});
+
+test('scroll on to a grown end works with a server older than the CLI (no "again")', async (t) => {
+  const http = require('http');
+  const sent = [];
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (d) => (body += d));
+    req.on('end', () => {
+      const params = JSON.parse(body || '{}');
+      const reply = (code, o) => { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(o)); };
+      const app = { device: 'ios-abcdef', app: { name: 'Example' } };
+      if (req.url.startsWith('/api/scroll')) {
+        if ('again' in params) return reply(400, { error: 'Unknown scroll field "again"' });
+        sent.push(params);
+        return reply(200, { ...app, ok: true, result: { ok: true, action: 'scroll', testID: 'list' } });
+      }
+      if (req.url.startsWith('/api/measure')) {
+        const y = sent.length > 1 ? 600 : 367;
+        return reply(200, { ...app, ok: true, result: { joined: [{ testID: 'list', native: { scroll: true, frame: { w: 390, h: 400 }, contentSize: { w: 390, h: 1000 }, contentOffset: { x: 0, y } } }] } });
+      }
+      reply(404, { error: 'not found' });
+    });
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  t.after(() => server.close());
+  const r = await uitq(['scroll', 'list', '--to', 'end', '--port', String(server.address().port)]);
+  assert.equal(r.code, 0, r.stdout + r.stderr);
+  assert.equal(sent.length, 2);
+  assert.match(r.stdout, /now at 0,600 of max 0,600/);
+});
+
 test('tap refuses when only a scroll view would take the touch, and reads again an element still mounting', async (t) => {
   const port = await freePort();
   const server = await serve(port, tmpDir());

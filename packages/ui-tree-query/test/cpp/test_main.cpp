@@ -2185,6 +2185,161 @@ TEST(perf_attribution_an_eased_close_right_after_the_actions_commit_is_its_own) 
   }
 }
 
+TEST(perf_attribution_a_staggered_start_after_the_next_mark_stays_with_its_action) {
+  // swipe a's React commit gives six rows new values; their fills animate, each starting 60 ms after
+  // the one before (withDelay(index * 60)). Most start after swipe b's mark, in frames of their own
+  // beside b's drag (separate commits). Every fill frame is a's alone; the drag is b's alone.
+  namespace pf = uitq::perf;
+  pf::Session s;
+  s.start = 0;
+  s.stop = 1400;
+  s.marks = {{100, "swipe a", 1}, {400, "swipe b", 2}};
+  pf::Commit react;
+  react.t0 = 300; react.t1 = 302; react.mountT = 308; react.source = 1;
+  for (int tag = 10; tag < 16; tag++) react.mutations.push_back({16, tag, -1, "View", 1});
+  react.mutations.push_back({16, 50, -1, "View", 1});  // the card a re-rendered: what b then drags
+  s.commits.push_back(react);
+  int fills = 0, drags = 0;
+  for (double t = 380; t <= 1000; t += 16.7) {
+    pf::Commit c;
+    c.t0 = t; c.t1 = t + 1; c.mountT = t + 6; c.source = 0;
+    c.mutations.push_back({16, 9, -1, "RNSVGCircle", 1});  // the ring: not measured
+    for (int i = 0; i < 6; i++) {
+      double from = 380 + i * 60;
+      if (t < from) continue;
+      pf::Mutation m{16, 10 + i, -1, "View", 2, float(20 * std::exp(-(t - from) / 200) + 0.5)};
+      m.dw = m.move;
+      c.mutations.push_back(m);
+    }
+    s.commits.push_back(c);
+    fills++;
+  }
+  for (double t = 430; t <= 700; t += 16.7) {
+    pf::Commit c;
+    c.t0 = t; c.t1 = t + 1; c.mountT = t + 4; c.source = 0;
+    pf::Mutation m{16, 50, -1, "View", 1, 9};
+    m.dx = 9;
+    c.mutations = {{16, 51, -1, "Paragraph", 1}, m};
+    s.commits.push_back(c);
+    drags++;
+  }
+  std::sort(s.commits.begin(), s.commits.end(), [](const pf::Commit &a, const pf::Commit &b) { return a.t0 < b.t0; });
+  Json a = pf::analyze(s);
+  const Json *iv = a.get("interactions");
+  CHECK(iv && iv->a.size() == 2);
+  if (iv && iv->a.size() == 2) {
+    CHECK_EQ(num(iv->a[0].get("commits")), 1 + fills);
+    CHECK_EQ(num(iv->a[1].get("commits")), drags);
+    CHECK(!iv->a[1].get("sharedCommits") || num(iv->a[1].get("sharedCommits")) == 0);
+  }
+}
+
+TEST(perf_attribution_an_animation_starting_just_after_the_next_mark_is_the_earlier_actions) {
+  // tap a's React commit (a row opening) lands 100 ms before tap b's mark; its open waits for layout
+  // and starts 5 ms after b's mark. Those frames are a's. Then swipe b drags a view a's commit had
+  // re-rendered, in its own commits: b's, not a's.
+  namespace pf = uitq::perf;
+  pf::Session s;
+  s.start = 0;
+  s.stop = 1200;
+  s.marks = {{100, "tap a", 1}, {400, "swipe b", 2}};
+  pf::Commit react;
+  react.t0 = 300; react.t1 = 302; react.mountT = 308; react.source = 1;
+  react.mutations = {{16, 20, -1, "View", 1}, {16, 21, -1, "View", 1}, {16, 50, -1, "View", 1}};
+  s.commits.push_back(react);
+  int opens = 0, drags = 0;
+  for (double t = 405; t <= 700; t += 16.7, opens++) {
+    pf::Commit c;
+    c.t0 = t; c.t1 = t + 1; c.mountT = t + 6; c.source = 0;
+    c.mutations = {{16, 20, -1, "View", 1}};
+    for (int tag : {22, 23}) {  // the row and the rows below it grow (their layout: not in a's commit)
+      pf::Mutation m{16, tag, -1, "View", 2, 4};
+      m.dh = 4;
+      c.mutations.push_back(m);
+    }
+    if (opens == 0) c.mutations.push_back({16, 50, -1, "View", 1});  // its first frame sets the card's values too
+    s.commits.push_back(c);
+  }
+  for (double t = 445; t <= 640; t += 16.7, drags++) {
+    pf::Commit c;
+    c.t0 = t; c.t1 = t + 1; c.mountT = t + 4; c.source = 0;
+    pf::Mutation m{16, 50, -1, "View", 1, 9};
+    m.dx = 9;
+    c.mutations = {m};
+    s.commits.push_back(c);
+  }
+  std::sort(s.commits.begin(), s.commits.end(), [](const pf::Commit &a, const pf::Commit &b) { return a.t0 < b.t0; });
+  Json a = pf::analyze(s);
+  const Json *iv = a.get("interactions");
+  CHECK(iv && iv->a.size() == 2);
+  if (iv && iv->a.size() == 2) {
+    CHECK_EQ(num(iv->a[0].get("commits")), 1 + opens);
+    CHECK_EQ(num(iv->a[1].get("commits")), drags);
+  }
+}
+
+TEST(perf_attribution_a_reversal_a_frame_after_the_actions_commit_with_a_turning_chevron) {
+  // tap a opens a row (the rows grow, a chevron rotates: a move with no direction). tap b's React
+  // commit lands; the old animation draws one more opening frame, then everything turns back. The
+  // opening frames are a's, every closing frame b's alone.
+  namespace pf = uitq::perf;
+  pf::Session s;
+  s.start = 0;
+  s.stop = 1000;
+  s.marks = {{100, "tap a", 1}, {400, "tap b", 2}};
+  auto frame = [&](double t, float d) {
+    pf::Commit c;
+    c.t0 = t; c.t1 = t + 1; c.mountT = t + 6; c.source = 0;
+    for (int tag = 10; tag < 14; tag++) {
+      pf::Mutation m{16, tag, -1, "View", 2, std::fabs(d)};
+      m.dh = d;
+      c.mutations.push_back(m);
+    }
+    c.mutations.push_back({16, 30, -1, "View", 1, 1.2f});  // the chevron's rotation
+    pf::Mutation row{16, 31, -1, "View", 1, std::fabs(d) / 8};  // a row sliding a little
+    row.dy = d / 8;
+    c.mutations.push_back(row);
+    s.commits.push_back(c);
+  };
+  int opens = 0, closes = 0;
+  for (double t = 200; t <= 460; t += 16.7, opens++) frame(t, 4);
+  pf::Commit react;  // b's React commit
+  react.t0 = 462; react.t1 = 464; react.mountT = 468; react.source = 1;
+  react.mutations = {{16, 9, -1, "View", 1}};
+  s.commits.push_back(react);
+  frame(470, 4);  // the old animation's last frame
+  opens++;
+  for (double t = 487; t <= 700; t += 16.7, closes++) frame(t, -4);
+  Json a = pf::analyze(s);
+  const Json *iv = a.get("interactions");
+  CHECK(iv && iv->a.size() == 2);
+  if (iv && iv->a.size() == 2) {
+    CHECK_EQ(num(iv->a[0].get("commits")), opens);
+    CHECK_EQ(num(iv->a[1].get("commits")), 1 + closes);
+    CHECK(!iv->a[1].get("sharedCommits") || num(iv->a[1].get("sharedCommits")) == 0);
+  }
+}
+
+TEST(perf_findings_after_a_restart_read_after_the_restart) {
+  namespace pf = uitq::perf;
+  pf::Session s;
+  s.start = 0;
+  s.stop = 2000;
+  s.marks = {{100, "swipe", 1}, {500, "app restarted, recording resumed", 0}};
+  pf::Commit c;
+  c.t0 = 600; c.t1 = 601; c.mountT = 1900; c.source = 1;
+  c.mutations = {{16, 50, -1, "View", 1}};
+  s.commits.push_back(c);
+  Json a = pf::analyze(s);
+  bool after = false;
+  for (auto &f : a.get("findings")->a) {
+    std::string msg = str(f.get("message"));
+    CHECK(msg.find("during app restarted") == std::string::npos);
+    after = after || msg.find("after the app restarted") != std::string::npos;
+  }
+  CHECK(after);
+}
+
 TEST(perf_attribution_an_earlier_back_and_forth_animation_stays_its_own) {
   // tap a starts a loader that moves 8 pt a frame and turns every 10 frames, at full speed; tap b
   // changes another view. a's turns are its own, not b's.
@@ -2276,6 +2431,27 @@ TEST(perf_findings_name_deep_views_and_flag_animation_tails) {
     }
     Json fi = pf::analyze(fadeIn);
     for (auto &f : fi.get("findings")->a) CHECK(str(f.get("rule")) != "animation-tail");
+    // Views updated every frame without ever moving measurably (a large title's wrappers while a
+    // scroll view bounces back and the title scales, neither measured): no tail to end.
+    pf::Session still = s;
+    for (auto &c : still.commits) {
+      if (c.t0 >= 126) c.mutations = {{16, 60, -1, "View", 1, 0}, {16, 63, -1, "View", 1, 0}};
+    }
+    Json st = pf::analyze(still);
+    for (auto &f : st.get("findings")->a) CHECK(str(f.get("rule")) != "animation-tail");
+    // A spring view no recorded component owns, updated inside the row's view: named by the row.
+    pf::Session inside = s;
+    for (auto &c : inside.commits) {
+      for (auto &m : c.mutations) {
+        if (m.tag == 60) m.parent = 50;
+      }
+    }
+    Json in = pf::analyze(inside);
+    bool rowNamed = false;
+    for (auto &f : in.get("findings")->a) {
+      if (str(f.get("rule")) == "animation-tail") rowNamed = str(f.get("message")).find("View inside BudgetRow") != std::string::npos;
+    }
+    CHECK(rowNamed);
   }
   // Steady slow motion (a marquee, a progress bar: 0.2 pt a frame, 48 pt in all) is seen: no tail.
   {

@@ -227,7 +227,8 @@ object UiTreeQueryClient {
 
     // Actions that are interactions in a running `uitq perf` recording (touches and gestures mark
     // themselves natively; the direct tap marks itself in the core).
-    if (cmd in setOf("open", "back", "scroll", "focus", "type", "blur")) {
+    // A scroll sent again by the same command (on to the end of a list that grew) is not a new one.
+    if (cmd in setOf("open", "back", "scroll", "focus", "type", "blur") && !params.optBoolean("again")) {
       val what = params.optString("testID").ifEmpty { params.optString("url") }
       val label = if (what.isEmpty()) cmd else "${if (cmd == "open") "nav" else cmd} $what"
       val mark = UiTreeQueryCore.perfMark(label)

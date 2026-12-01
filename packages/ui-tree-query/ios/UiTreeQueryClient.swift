@@ -183,7 +183,8 @@ final class UiTreeQueryClient: NSObject {
 
     // Actions that are interactions in a running `uitq perf` recording (touches and gestures mark
     // themselves natively; the direct tap marks itself in the core).
-    if ["open", "back", "scroll", "focus", "type", "blur"].contains(cmd) {
+    // A scroll sent again by the same command (on to the end of a list that grew) is not a new one.
+    if ["open", "back", "scroll", "focus", "type", "blur"].contains(cmd) && (params["again"] as? Bool) != true {
       let what = (params["testID"] as? String) ?? (params["url"] as? String) ?? ""
       let label = what.isEmpty ? cmd : "\(cmd == "open" ? "nav" : cmd) \(what)"
       let mark = UiTreeQueryPerfMark(label)

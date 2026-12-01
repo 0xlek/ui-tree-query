@@ -3,6 +3,32 @@
 User-visible changes of @0xlek/ui-tree-query and @0xlek/ui-tree-query-cli, newest first. IDs refer to
 the canary.21 audit (A = bug, B = feature, C = gestures).
 
+## 0.1.0-canary.32
+
+Fixes from the canary.30 drive.
+
+### perf
+- An animation an action's own React commit set going stays that action's when it starts after the
+  next action's mark: a staggered start (rows animating one after another with a delay), or an
+  animation that waits for its layout or for a slow render. Frames carrying only those views are no
+  longer given to the next action, alone or shared. A frame that moves other views than a running
+  animation is moving (a drag beside it) is a new animation, not that one's.
+- Reversals: views that turn back in the first frames after the new action's own React commit are
+  that action's, even when the old animation draws one more frame first. A move with no direction (a
+  rotation) goes with the views turning back. A view neither animation knows, changed unmeasured,
+  goes with the frame's measured moves instead of making it shared.
+- animation-tail: a view that never moved visibly in the interaction (updated every frame while a
+  scroll bounce or a scale moved it, neither measured) has no tail.
+- Views with no recorded component are named by the view they were updated in too ("View inside X"),
+  not only by the one they were inserted into.
+- Findings after a restart or reload read "after the app restarted" (was "during app restarted,
+  recording resumed").
+
+### CLI
+- `scroll --to end --animated` waits for the scroll to stop before deciding the end was not reached;
+  going on to an end that grew is the same interaction in a perf recording (the scroll is sent with
+  `again`, which the app does not mark). A server older than the CLI is sent the scroll as before.
+
 ## 0.1.0-canary.31
 
 Fixes from a review of canary.30.

@@ -77,11 +77,11 @@ function validateFps(params) {
 }
 
 /** Validates command params from the API; returns a plain object or throws a 400. */
-/** tap: { testID, index? }; scroll: { testID, index?, x?, y?, to?: "start"|"end", animated? }. */
+/** tap: { testID, index? }; scroll: { testID, index?, x?, y?, to?: "start"|"end", animated?, again? }. */
 function validateAction(params, cmd) {
   const out = {};
   for (const k of Object.keys(params)) {
-    if (!['testID', 'index', 'tag', ...(cmd === 'scroll' ? ['x', 'y', 'to', 'animated'] : [])].includes(k)) throw httpError(400, `Unknown ${cmd} field "${k}"`);
+    if (!['testID', 'index', 'tag', ...(cmd === 'scroll' ? ['x', 'y', 'to', 'animated', 'again'] : [])].includes(k)) throw httpError(400, `Unknown ${cmd} field "${k}"`);
   }
   if (typeof params.testID !== 'string' || !params.testID || params.testID.length > 256) throw httpError(400, `${cmd} needs a testID (1-256 characters)`);
   out.testID = params.testID;
@@ -106,6 +106,11 @@ function validateAction(params, cmd) {
   if (params.animated !== undefined) {
     if (typeof params.animated !== 'boolean') throw httpError(400, 'animated must be true or false');
     out.animated = params.animated;
+  }
+  // The same command going on (scrolling on to the end of a list that grew): not a new interaction.
+  if (params.again !== undefined) {
+    if (typeof params.again !== 'boolean') throw httpError(400, 'again must be true or false');
+    out.again = params.again;
   }
   return out;
 }
