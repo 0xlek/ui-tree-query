@@ -3,6 +3,24 @@
 User-visible changes of @0xlek/ui-tree-query and @0xlek/ui-tree-query-cli, newest first. IDs refer to
 the canary.21 audit (A = bug, B = feature, C = gestures).
 
+## 0.1.0-canary.34
+
+Fixes from the canary.33 drive.
+
+### perf
+- A view both animations move (a container the new action resizes while an earlier spring moves it
+  sideways) goes back to the earlier animation when its steps go the earlier one's way again: an
+  earlier animation's tail is no longer shared for the rest of its frames (a tap during a swipe's
+  settle gave the tap 110 commits).
+- Reanimated pushing every running animation's values to React (one commit, nothing measured) no
+  longer hands the earlier animation's views to the new action; a view an animation updates only now
+  and then (unmeasured) goes with the frame's measured moves.
+- Reversals: the turn counts in the first two frames after the new action's own React commit, not
+  only within 60 ms (frames come late on a busy device). A view that has swung back and forth slowly
+  by itself (a settling spring) is not taken as sent back there.
+- The names of the views on screen are taken from the first React commit when recording resumes
+  before the app has rendered anything (after a restart or reload).
+
 ## 0.1.0-canary.33
 
 ### perf

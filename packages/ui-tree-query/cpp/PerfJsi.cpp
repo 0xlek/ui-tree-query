@@ -8,6 +8,7 @@
 #include "Perf.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <optional>
 #include <string>
@@ -25,6 +26,10 @@ constexpr size_t kMaxOwnHosts = 24;  // deeper host views of its own noted per c
 constexpr size_t kMaxKeys = 12;
 constexpr size_t kMaxNameFibers = 40000;  // the whole tree, once per recording
 constexpr size_t kMaxNamedViews = 10000;
+
+// Nothing was on screen yet when recording began or resumed (the app still starting): the names
+// are taken from the first committed root instead.
+std::atomic<bool> gNamesPending{false};
 
 // Every committed React root (the DevTools hook keeps them per renderer).
 const char *kRoots =
@@ -349,18 +354,24 @@ class Recorder {
   // The app components on screen and the views each renders itself (the nearest app component
   // around a view: React Native's and libraries' own components are passed through). Once, when
   // recording begins: names the views of components that never render while recording.
-  void names() {
-    jsi::Value fn = rt_.evaluateJavaScript(std::make_shared<jsi::StringBuffer>(kRoots), "uitq-perf-roots");
-    jsi::Value roots = fn.getObject(rt_).getFunction(rt_).call(rt_);
-    if (!roots.isObject() || !roots.getObject(rt_).isArray(rt_)) return;
-    jsi::Array list = roots.getObject(rt_).getArray(rt_);
-    ViewNames out;
+  // From every root React has committed, or from the one just committed. True when it named any.
+  bool names(const jsi::Value *committed = nullptr) {
     struct Entry { jsi::Value fiber; int owner; };
     std::vector<Entry> stack;
-    for (size_t i = 0, n = list.size(rt_); i < n; i++) {
-      jsi::Value top = read(list.getValueAtIndex(rt_, i), n_.current);
+    if (committed) {
+      jsi::Value top = read(*committed, n_.current);
       if (top.isObject()) stack.push_back({std::move(top), -1});
+    } else {
+      jsi::Value fn = rt_.evaluateJavaScript(std::make_shared<jsi::StringBuffer>(kRoots), "uitq-perf-roots");
+      jsi::Value roots = fn.getObject(rt_).getFunction(rt_).call(rt_);
+      if (!roots.isObject() || !roots.getObject(rt_).isArray(rt_)) return false;
+      jsi::Array list = roots.getObject(rt_).getArray(rt_);
+      for (size_t i = 0, n = list.size(rt_); i < n; i++) {
+        jsi::Value top = read(list.getValueAtIndex(rt_, i), n_.current);
+        if (top.isObject()) stack.push_back({std::move(top), -1});
+      }
     }
+    ViewNames out;
     size_t visited = 0, tags = 0;
     while (!stack.empty() && visited++ < kMaxNameFibers && tags < kMaxNamedViews) {
       Entry e = std::move(stack.back());
@@ -387,7 +398,9 @@ class Recorder {
       if (ch.isObject()) stack.push_back({std::move(ch), owner});
     }
     out.erase(std::remove_if(out.begin(), out.end(), [](const auto &x) { return x.second.empty(); }), out.end());
-    if (!out.empty()) addNames(std::move(out));
+    if (out.empty()) return false;
+    addNames(std::move(out));
+    return true;
   }
 
  private:
@@ -415,7 +428,9 @@ bool installJsi(jsi::Runtime &rt) {
                                                                          [](jsi::Runtime &r, const jsi::Value &, const jsi::Value *args, size_t count) {
                                                                            if (count < 1 || !active()) return jsi::Value::undefined();
                                                                            try {
-                                                                             Recorder(r).commit(args[0]);
+                                                                             Recorder rec(r);
+                                                                             rec.commit(args[0]);
+                                                                             if (gNamesPending.load() && rec.names(&args[0])) gNamesPending = false;
                                                                            } catch (...) {
                                                                            }
                                                                            return jsi::Value::undefined();
@@ -429,10 +444,12 @@ bool installJsi(jsi::Runtime &rt) {
 
 void snapshotNames(jsi::Runtime &rt) {
   if (!active()) return;
+  bool named = false;
   try {
-    Recorder(rt).names();
+    named = Recorder(rt).names();
   } catch (...) {
   }
+  gNamesPending = !named;
 }
 
 void setOn(jsi::Runtime &rt, bool on) {

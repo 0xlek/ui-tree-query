@@ -2341,6 +2341,163 @@ TEST(perf_attribution_a_reversal_a_frame_after_the_actions_commit_with_a_turning
   }
 }
 
+TEST(perf_attribution_a_container_both_animations_move_goes_back_to_the_earlier_one) {
+  // swipe a's spring settles: the card (41) and its container (40) move sideways by fractions of a
+  // point. tap b opens a row below: its React commit re-renders the card; the row (50) and the
+  // container grow (height) for 12 frames, beside the spring. Then only the spring is left: those
+  // frames are a's alone, not shared.
+  namespace pf = uitq::perf;
+  pf::Session s;
+  s.start = 0;
+  s.stop = 2000;
+  s.marks = {{100, "swipe a", 1}, {600, "tap b", 2}};
+  auto mv = [](int tag, float dx, float dh) {
+    pf::Mutation m{16, tag, -1, "View", 1, std::sqrt(dx * dx + dh * dh)};
+    m.dx = dx;
+    m.dh = dh;
+    return m;
+  };
+  int k = 0, shared = 0, alone = 0;
+  for (double t = 110; t <= 1500; t += 16.7, k++) {
+    pf::Commit c;
+    c.t0 = t; c.t1 = t + 1; c.mountT = t + 6; c.source = 0;
+    float sw = float(0.8 * std::exp(-(t - 110) / 400) * std::cos((t - 110) / 120));  // the spring swinging
+    bool open = t > 640 && t < 640 + 12 * 16.7;
+    c.mutations = {{16, 42, -1, "Paragraph", 1}, mv(41, sw, 0), mv(40, sw, open ? 4.0f : 0)};
+    if (open) c.mutations.push_back(mv(50, 0, 4));
+    s.commits.push_back(c);
+    if (t > 600) (open ? shared : alone)++;
+  }
+  pf::Commit react;
+  react.t0 = 615; react.t1 = 617; react.mountT = 622; react.source = 1;
+  react.mutations = {{16, 41, -1, "View", 1}, {16, 40, -1, "View", 1}, {16, 50, -1, "View", 1}};
+  s.commits.push_back(react);
+  std::sort(s.commits.begin(), s.commits.end(), [](const pf::Commit &a, const pf::Commit &b) { return a.t0 < b.t0; });
+  Json a = pf::analyze(s);
+  const Json *iv = a.get("interactions");
+  CHECK(iv && iv->a.size() == 2);
+  if (iv && iv->a.size() == 2) {
+    CHECK_EQ(num(iv->a[1].get("commits")), 1 + shared);
+    CHECK_EQ(num(iv->a[1].get("sharedCommits")), shared);
+    CHECK(alone > 30);
+  }
+}
+
+TEST(perf_attribution_a_reversal_after_a_late_frame_of_the_old_animation) {
+  // As on a busy Android device: after tap b's React commit the old opening draws one more frame
+  // 61 ms later, then the close starts 15 ms after that (76 ms after the commit). The close is b's
+  // alone. (Its React commit lands 225 ms after its mark: a busy JS thread.)
+  namespace pf = uitq::perf;
+  pf::Session s;
+  s.start = 0;
+  s.stop = 1000;
+  s.marks = {{100, "tap a", 1}, {300, "tap b", 2}};
+  auto frame = [&](double t, float d) {
+    pf::Commit c;
+    c.t0 = t; c.t1 = t + 1; c.mountT = t + 6; c.source = 0;
+    for (int tag = 10; tag < 14; tag++) {
+      pf::Mutation m{16, tag, -1, "View", 2, std::fabs(d)};
+      m.dh = d;
+      c.mutations.push_back(m);
+    }
+    s.commits.push_back(c);
+  };
+  int opens = 0, closes = 0;
+  for (double t = 200; t <= 520; t += 16.7, opens++) frame(t, 4);
+  pf::Commit react;
+  react.t0 = 525; react.t1 = 527; react.mountT = 531; react.source = 1;
+  react.mutations = {{16, 9, -1, "View", 1}};
+  s.commits.push_back(react);
+  frame(586, 4);
+  opens++;
+  for (double t = 601; t <= 800; t += 16.7, closes++) frame(t, -3);
+  Json a = pf::analyze(s);
+  const Json *iv = a.get("interactions");
+  CHECK(iv && iv->a.size() == 2);
+  if (iv && iv->a.size() == 2) {
+    CHECK_EQ(num(iv->a[0].get("commits")), opens);
+    CHECK_EQ(num(iv->a[1].get("commits")), 1 + closes);
+    CHECK(!iv->a[1].get("sharedCommits") || num(iv->a[1].get("sharedCommits")) == 0);
+  }
+}
+
+TEST(perf_attribution_a_spring_swinging_by_itself_after_the_next_commit_is_not_sent_back) {
+  // swipe a's card swings slowly back and forth (a third of a point a frame, turning every 6 frames).
+  // tap b's React commit lands just before one of its turns: that turn is the spring's own, and its
+  // frames stay a's.
+  namespace pf = uitq::perf;
+  pf::Session s;
+  s.start = 0;
+  s.stop = 1500;
+  s.marks = {{100, "swipe a", 1}, {600, "tap b", 2}};
+  int k = 0;
+  for (double t = 110; t <= 1300; t += 16.7, k++) {
+    pf::Commit c;
+    c.t0 = t; c.t1 = t + 1; c.mountT = t + 6; c.source = 0;
+    pf::Mutation m{16, 41, -1, "View", 1, 0.35f};
+    m.dx = (k / 6) % 2 ? -0.35f : 0.35f;
+    c.mutations = {m};
+    s.commits.push_back(c);
+  }
+  pf::Commit react;
+  double turn = 110 + 16.7 * 36;  // k = 36 turns
+  react.t0 = turn - 10; react.t1 = react.t0 + 2; react.mountT = react.t0 + 5; react.source = 1;
+  react.mutations = {{16, 9, -1, "View", 1}};
+  s.commits.push_back(react);
+  std::sort(s.commits.begin(), s.commits.end(), [](const pf::Commit &a, const pf::Commit &b) { return a.t0 < b.t0; });
+  Json a = pf::analyze(s);
+  const Json *iv = a.get("interactions");
+  CHECK(iv && iv->a.size() == 2);
+  if (iv && iv->a.size() == 2) CHECK_EQ(num(iv->a[1].get("commits")), 1);  // only its React commit
+}
+
+TEST(perf_attribution_a_value_push_does_not_hand_the_earlier_animations_views_over) {
+  // swipe a's fills animate (10-12), a ring part (13) changes unmeasured every fourth frame. swipe b
+  // drags 20 in commits of its own. 160 ms in, Reanimated pushes every running animation's values
+  // to React (one commit, all unmeasured): shared. The fill frames after it stay a's alone.
+  namespace pf = uitq::perf;
+  pf::Session s;
+  s.start = 0;
+  s.stop = 1200;
+  s.marks = {{100, "swipe a", 1}, {400, "swipe b", 2}};
+  int k = 0, drags = 0;
+  for (double t = 300; t <= 800; t += 16.7, k++) {
+    pf::Commit c;
+    c.t0 = t; c.t1 = t + 1; c.mountT = t + 6; c.source = 0;
+    for (int tag = 10; tag < 13; tag++) {
+      pf::Mutation m{16, tag, -1, "View", 2, 3};
+      m.dw = 3;
+      c.mutations.push_back(m);
+    }
+    if (k % 4 == 0) c.mutations.push_back({16, 13, -1, "View", 1});
+    s.commits.push_back(c);
+  }
+  for (double t = 440; t <= 700; t += 16.7, drags++) {
+    pf::Commit c;
+    c.t0 = t + 3; c.t1 = t + 4; c.mountT = t + 8; c.source = 0;
+    pf::Mutation m{16, 20, -1, "View", 1, 9};
+    m.dx = 9;
+    c.mutations = {m};
+    s.commits.push_back(c);
+  }
+  pf::Commit push;
+  push.t0 = 561; push.t1 = 562; push.mountT = 566; push.source = 1;
+  push.mutations = {{16, 10, -1, "View", 1}, {16, 11, -1, "View", 1}, {16, 12, -1, "View", 1}, {16, 13, -1, "View", 1}, {16, 20, -1, "View", 1}};
+  s.commits.push_back(push);
+  pf::RenderCommit rc;
+  rc.t = 561.5;
+  rc.origins = {"AnimatedComponent(View)"};
+  s.renders.push_back(rc);
+  std::sort(s.commits.begin(), s.commits.end(), [](const pf::Commit &a, const pf::Commit &b) { return a.t0 < b.t0; });
+  Json a = pf::analyze(s);
+  const Json *iv = a.get("interactions");
+  CHECK(iv && iv->a.size() == 2);
+  if (iv && iv->a.size() == 2) {
+    CHECK_EQ(num(iv->a[1].get("commits")), drags + 1);
+    CHECK_EQ(num(iv->a[1].get("sharedCommits")), 1);
+  }
+}
+
 TEST(perf_findings_after_a_restart_read_after_the_restart) {
   namespace pf = uitq::perf;
   pf::Session s;

@@ -439,6 +439,20 @@ static void perfNamesTheViewsOnScreen() {
   uitq::perf::snapshotNames(*e.rt);
   CHECK(uitq::perf::takeBatch().names.empty());
   uitq::perf::end();
+  // Resumed while the app is still starting (no roots yet): named from its first commit, once.
+  e.eval("var hook = { onCommitFiberRoot: function () {}, renderers: new Map([[1, {}]]), getFiberRoots: function () { return new Set(); } }; globalThis.__REACT_DEVTOOLS_GLOBAL_HOOK__ = hook;");
+  uitq::perf::begin("p");
+  CHECK(uitq::perf::installJsi(*e.rt));
+  uitq::perf::setOn(*e.rt, true);
+  uitq::perf::snapshotNames(*e.rt);
+  CHECK(uitq::perf::takeBatch().names.empty());
+  e.eval("var first = { current: link(fiber(3, null, null), link(fiber(0, function Settings() {}, {}), host('RCTView', 30, {}))) }; hook.onCommitFiberRoot(1, first);");
+  auto p1 = uitq::perf::takeBatch();
+  CHECK(p1.names.size() == 1 && p1.names[0].first == "Settings" && p1.names[0].second == std::vector<int>({30}));
+  e.eval("hook.onCommitFiberRoot(1, first);");
+  CHECK(uitq::perf::takeBatch().names.empty());  // once
+  uitq::perf::setOn(*e.rt, false);
+  uitq::perf::end();
 }
 
 int main() {
