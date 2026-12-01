@@ -9,6 +9,10 @@ namespace uitq::perf {
 /// missing (no renders can be recorded then).
 bool installJsi(facebook::jsi::Runtime &rt);
 
+/// Notes the app components on screen and their views (names for views whose component never
+/// renders while recording). JS thread, once when recording begins or resumes.
+void snapshotNames(facebook::jsi::Runtime &rt);
+
 /// Turns render recording on or off in the runtime (JS thread).
 void setOn(facebook::jsi::Runtime &rt, bool on);
 

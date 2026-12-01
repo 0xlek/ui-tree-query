@@ -89,6 +89,12 @@ void addRenders(RenderCommit &&rc) {
   gBatch.renders.push_back(std::move(rc));
 }
 
+void addNames(ViewNames &&names) {
+  std::lock_guard<std::mutex> lock(gMu);
+  if (!gActive) return;
+  for (auto &n : names) gBatch.names.push_back(std::move(n));
+}
+
 Batch takeBatch() {
   std::lock_guard<std::mutex> lock(gMu);
   Batch out = std::move(gBatch);

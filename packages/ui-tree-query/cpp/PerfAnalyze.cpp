@@ -634,6 +634,9 @@ Json analyze(const Session &s) {
   for (auto &rc : s.renders) {
     for (auto &r : rc.renders) ownViews = ownViews || !r.own.empty();
   }
+  // First the app components on screen when recording began (their views, for components that never
+  // render while recording); then what rendered, which is exact and newer.
+  for (auto &[tag, type] : s.names) hostOwner[tag] = type;
   for (auto &rc : s.renders) {
     for (auto &r : rc.renders) {
       for (int h : r.own) hostOwner[h] = r.type;  // exact: the views it renders itself

@@ -3,6 +3,15 @@
 User-visible changes of @0xlek/ui-tree-query and @0xlek/ui-tree-query-cli, newest first. IDs refer to
 the canary.21 audit (A = bug, B = feature, C = gestures).
 
+## 0.1.0-canary.33
+
+### perf
+- Views whose component never renders while recording are named by it: when recording begins (or
+  resumes after a restart or reload) the app notes the app components on screen and the views each
+  renders itself (React Native's and libraries' own components passed through), so a finding says
+  "MonthCard's View" instead of a bare "View". Sent once, under a chunk key of its own ("names"),
+  which an older analyzer ignores.
+
 ## 0.1.0-canary.32
 
 Fixes from the canary.30 drive.

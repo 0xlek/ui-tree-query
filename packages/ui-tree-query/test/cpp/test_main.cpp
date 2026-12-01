@@ -1711,6 +1711,27 @@ TEST(perf_wire_counts_a_chunk_lost_on_the_device_once) {
   CHECK_EQ(gaps, 2u);
 }
 
+TEST(perf_wire_carries_the_names_of_the_views_on_screen) {
+  namespace pf = uitq::perf;
+  pf::Chunk c;
+  c.session = "p-1"; c.tag = "t"; c.proc = 0; c.seq = 0; c.t0 = 0; c.t1 = 300; c.wall = 1e12;
+  c.names = {{"MonthCard", {20, 21}}, {"App", {10}}};
+  pf::Chunk back = pf::chunkFromJson(Json::parse(pf::toJson(c).dump()));
+  CHECK(back.names == c.names);
+  CHECK(back.renders.empty());  // a key of their own: never renders
+  // After a restart the new process's snapshot wins (tags are reused).
+  pf::Chunk r = c;
+  r.proc = 1; r.seq = 0; r.wall = 1e12 + 2000;
+  r.names = {{"Settings", {21}}};
+  pf::Session s = pf::assemble({c, r});
+  CHECK_EQ(s.names.size(), 3u);
+  CHECK(s.names[20] == "MonthCard" && s.names[21] == "Settings" && s.names[10] == "App");
+  // Malformed entries are skipped.
+  Json j = Json::parse(R"({"v":1,"session":"p-1","tag":"t","proc":0,"seq":0,"t0":0,"t1":5,"wall":1,"marks":[],"unmarks":[],"renders":[],"commits":[],
+    "names":[["A",[1,2]],["B"],[3,[4]],["",[5]],"x"]})");
+  CHECK((pf::chunkFromJson(j).names == pf::ViewNames{{"A", {1, 2}}}));
+}
+
 TEST(perf_wire_drops_render_parents_out_of_range) {
   namespace pf = uitq::perf;
   // A corrupt or version-skewed chunk: parents that point past the list, at themselves or forward.
@@ -2452,6 +2473,16 @@ TEST(perf_findings_name_deep_views_and_flag_animation_tails) {
       if (str(f.get("rule")) == "animation-tail") rowNamed = str(f.get("message")).find("View inside BudgetRow") != std::string::npos;
     }
     CHECK(rowNamed);
+    // A spring view whose component never rendered while recording: named by the snapshot taken when
+    // recording began.
+    pf::Session snap = s;
+    snap.names[60] = "MonthCard";
+    Json sn = pf::analyze(snap);
+    bool cardNamed = false;
+    for (auto &f : sn.get("findings")->a) {
+      if (str(f.get("rule")) == "animation-tail") cardNamed = str(f.get("message")).find("MonthCard's View") != std::string::npos;
+    }
+    CHECK(cardNamed);
   }
   // Steady slow motion (a marquee, a progress bar: 0.2 pt a frame, 48 pt in all) is seen: no tail.
   {

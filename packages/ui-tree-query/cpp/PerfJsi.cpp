@@ -23,6 +23,13 @@ constexpr size_t kMaxFibers = 5000;  // per commit
 constexpr size_t kMaxHosts = 32;     // host views noted per component
 constexpr size_t kMaxOwnHosts = 24;  // deeper host views of its own noted per component
 constexpr size_t kMaxKeys = 12;
+constexpr size_t kMaxNameFibers = 40000;  // the whole tree, once per recording
+constexpr size_t kMaxNamedViews = 10000;
+
+// Every committed React root (the DevTools hook keeps them per renderer).
+const char *kRoots =
+    "(function(){var h=globalThis.__REACT_DEVTOOLS_GLOBAL_HOOK__,out=[];if(!h||!h.renderers||typeof h.getFiberRoots!=='function')return out;"
+    "h.renderers.forEach(function(_,id){var s=h.getFiberRoots(id);if(s)s.forEach(function(r){out.push(r);});});return out;})";
 
 struct Ids {
   jsi::PropNameID tag, child, sibling, alternate, flags, memoizedProps, memoizedState, next, queue, dependencies, firstContext,
@@ -339,6 +346,50 @@ class Recorder {
     addRenders(std::move(rc));
   }
 
+  // The app components on screen and the views each renders itself (the nearest app component
+  // around a view: React Native's and libraries' own components are passed through). Once, when
+  // recording begins: names the views of components that never render while recording.
+  void names() {
+    jsi::Value fn = rt_.evaluateJavaScript(std::make_shared<jsi::StringBuffer>(kRoots), "uitq-perf-roots");
+    jsi::Value roots = fn.getObject(rt_).getFunction(rt_).call(rt_);
+    if (!roots.isObject() || !roots.getObject(rt_).isArray(rt_)) return;
+    jsi::Array list = roots.getObject(rt_).getArray(rt_);
+    ViewNames out;
+    struct Entry { jsi::Value fiber; int owner; };
+    std::vector<Entry> stack;
+    for (size_t i = 0, n = list.size(rt_); i < n; i++) {
+      jsi::Value top = read(list.getValueAtIndex(rt_, i), n_.current);
+      if (top.isObject()) stack.push_back({std::move(top), -1});
+    }
+    size_t visited = 0, tags = 0;
+    while (!stack.empty() && visited++ < kMaxNameFibers && tags < kMaxNamedViews) {
+      Entry e = std::move(stack.back());
+      stack.pop_back();
+      const jsi::Value &f = e.fiber;
+      jsi::Value sib = read(f, n_.sibling);
+      if (sib.isObject()) stack.push_back({std::move(sib), e.owner});  // beside it: the same owner
+      int kind = num(read(f, n_.tag));
+      int owner = e.owner;
+      if (isComposite(kind) && kind != 14) {
+        std::string type = name(read(f, n_.type));
+        if (!type.empty() && !isBuiltinComponent(type) && !isLibraryComponent(type)) {
+          out.push_back({type, {}});
+          owner = int(out.size()) - 1;
+        }
+      } else if (kind == 5 && owner >= 0) {
+        int t = num(read(read(read(f, n_.stateNode), n_.canonical), n_.nativeTag));
+        if (t > 0) {
+          out[size_t(owner)].second.push_back(t);
+          tags++;
+        }
+      }
+      jsi::Value ch = read(f, n_.child);
+      if (ch.isObject()) stack.push_back({std::move(ch), owner});
+    }
+    out.erase(std::remove_if(out.begin(), out.end(), [](const auto &x) { return x.second.empty(); }), out.end());
+    if (!out.empty()) addNames(std::move(out));
+  }
+
  private:
   jsi::Runtime &rt_;
   Ids n_;
@@ -374,6 +425,14 @@ bool installJsi(jsi::Runtime &rt) {
   jsi::Value patch = rt.evaluateJavaScript(std::make_shared<jsi::StringBuffer>(kPatch), "uitq-perf");
   jsi::Value ok = patch.getObject(rt).getFunction(rt).call(rt, perf);
   return ok.isBool() && ok.getBool();
+}
+
+void snapshotNames(jsi::Runtime &rt) {
+  if (!active()) return;
+  try {
+    Recorder(rt).names();
+  } catch (...) {
+  }
 }
 
 void setOn(jsi::Runtime &rt, bool on) {

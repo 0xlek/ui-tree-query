@@ -99,6 +99,10 @@ struct Restart {
   std::string reason;  // "restart" or "reload"
 };
 
+/// The app components around the views on screen, each with its own views (for naming views no
+/// recorded render names: their component never rendered while recording).
+using ViewNames = std::vector<std::pair<std::string, std::vector<int>>>;
+
 struct Session {
   std::string tag;
   double start = 0, stop = -1;
@@ -109,6 +113,7 @@ struct Session {
   std::vector<Restart> restarts;
   bool truncated = false;
   bool reloaded = false;  // recording could not resume after the app's JS runtime was replaced
+  std::unordered_map<int, std::string> names;  // view tag -> the app component around it, when recording began (or resumed)
 };
 
 /// Recording state (thread-safe). begin() clears the previous recording.
@@ -123,14 +128,17 @@ uint64_t mark(const std::string &what);
 /// the next batch (its chunk then carries the id in `unmarks`).
 void unmark(uint64_t id);
 void addRenders(RenderCommit &&rc);
+/// The components on screen when recording began or resumed (sent once, in the next chunk).
+void addNames(ViewNames &&names);
 
 /// What was recorded since the previous call: the next chunk's marks and renders.
 struct Batch {
   std::vector<Mark> marks;
   std::vector<uint64_t> unmarks;
   std::vector<RenderCommit> renders;
+  ViewNames names;
   bool truncated = false;
-  bool empty() const { return marks.empty() && unmarks.empty() && renders.empty() && !truncated; }
+  bool empty() const { return marks.empty() && unmarks.empty() && renders.empty() && names.empty() && !truncated; }
 };
 Batch takeBatch();
 void reset();

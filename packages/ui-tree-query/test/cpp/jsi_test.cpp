@@ -414,12 +414,39 @@ static void perfMemoIsOneRender() {
   uitq::perf::end();
 }
 
+static void perfNamesTheViewsOnScreen() {
+  Env e;
+  e.eval(R"JS(
+    // App > [Header (a library's) > 10, MonthCard > AnimatedComponent(View) > 20 > 21, Fresh > (nothing)]
+    var card = link(fiber(0, function MonthCard() {}, {}), link(fiber(11, { render: function () {} , displayName: 'AnimatedComponent(View)' }, {}), link(host('RCTView', 20, {}), host('RCTView', 21, {}))));
+    var header = link(fiber(0, function Header() {}, {}), host('RCTView', 10, {}));
+    var app = link(fiber(0, function App() {}, {}), header, card, fiber(0, function Empty() {}, {}));
+    globalThis.__REACT_DEVTOOLS_GLOBAL_HOOK__ = hookWith({ current: link(fiber(3, null, null), app) });
+  )JS");
+  uitq::perf::snapshotNames(*e.rt);
+  CHECK(uitq::perf::takeBatch().names.empty());  // not recording: nothing
+  uitq::perf::begin("n");
+  uitq::perf::snapshotNames(*e.rt);
+  auto b = uitq::perf::takeBatch();
+  CHECK(b.renders.empty());  // names only: never renders
+  CHECK(b.names.size() == 2);
+  for (auto &[type, tags] : b.names) {
+    if (type == "App") CHECK(tags == std::vector<int>({10}));  // Header is a library's: passed through
+    else CHECK(type == "MonthCard" && tags == std::vector<int>({20, 21}));
+  }
+  // No hook, or a hook without roots: nothing, and no throw.
+  e.eval("globalThis.__REACT_DEVTOOLS_GLOBAL_HOOK__ = { renderers: new Map([[1, {}]]), getFiberRoots: function () { throw new Error('x'); } };");
+  uitq::perf::snapshotNames(*e.rt);
+  CHECK(uitq::perf::takeBatch().names.empty());
+  uitq::perf::end();
+}
+
 int main() {
   struct T { const char *name; void (*fn)(); };
   T tests[] = {{"missing_hook", missingHook}, {"roots_from_commits", rootsFromCommits}, {"preorder_shapes", preorderShapes},
                {"hostile_objects", hostileObjects}, {"broken_hook", brokenHook}, {"caps", caps},
                {"app_getters_and_data", appGettersAndData}, {"press_state_only_when_needed", pressStateOnlyWhenNeeded},
-               {"handlers_past_the_props_cap", handlersPastThePropsCap}, {"tap_uses_the_committed_fiber", tapUsesTheCommittedFiber}, {"tap_refusals", tapRefusals}, {"route_state", routeState}, {"perf_records_why_components_rendered", perfRecordsWhyComponentsRendered}, {"perf_memo_is_one_render", perfMemoIsOneRender}};
+               {"handlers_past_the_props_cap", handlersPastThePropsCap}, {"tap_uses_the_committed_fiber", tapUsesTheCommittedFiber}, {"tap_refusals", tapRefusals}, {"route_state", routeState}, {"perf_records_why_components_rendered", perfRecordsWhyComponentsRendered}, {"perf_memo_is_one_render", perfMemoIsOneRender}, {"perf_names_the_views_on_screen", perfNamesTheViewsOnScreen}};
   for (auto &t : tests) {
     int before = failures;
     try {

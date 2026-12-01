@@ -251,6 +251,7 @@ std::pair<bool, bool> installLocked(jsi::Runtime &rt) {
   try {
     renders = pf::installJsi(rt);
     pf::setOn(rt, true);
+    if (renders) pf::snapshotNames(rt);
   } catch (...) {
   }
   bool fabric = false;
@@ -280,6 +281,7 @@ void installRendersLate() {
   try {
     if (pf::installJsi(*gRuntime)) {
       pf::setOn(*gRuntime, true);
+      pf::snapshotNames(*gRuntime);
       gRendersPending = false;
     }
   } catch (...) {
@@ -318,6 +320,7 @@ void drainOnce() {
   c.marks = std::move(b.marks);
   c.unmarks = std::move(b.unmarks);
   c.renders = std::move(b.renders);
+  c.names = std::move(b.names);
   {
     std::lock_guard<std::mutex> lock(gMu);
     if (gSession != c.session) return;  // replaced meanwhile (start --force wrote the old one's end)

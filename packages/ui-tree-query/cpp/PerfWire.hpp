@@ -23,6 +23,7 @@ struct Chunk {
   std::vector<uint64_t> unmarks;
   std::vector<RenderCommit> renders;
   std::vector<Commit> commits;
+  ViewNames names;  // a key of its own: an older reader ignores it (never counted as renders)
 };
 
 Json toJson(const Chunk &c);

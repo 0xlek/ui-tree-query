@@ -206,6 +206,16 @@ Json toJson(const Chunk &c) {
     rs.push(std::move(e));
   }
   o.set("renders", std::move(rs));
+  if (!c.names.empty()) {
+    Json ns = Json::array();
+    for (auto &[type, tags] : c.names) {
+      Json e = Json::array();
+      e.push(Json::string(type));
+      e.push(ints(tags));
+      ns.push(std::move(e));
+    }
+    o.set("names", std::move(ns));
+  }
   Json cs = Json::array();
   for (auto &cm : c.commits) cs.push(commitJson(cm));
   o.set("commits", std::move(cs));
@@ -261,6 +271,11 @@ Chunk chunkFromJson(const Json &o) {
   for (auto &e : getArr(o, "commits")) {
     if (e.isObj()) c.commits.push_back(commitOf(e));
   }
+  for (auto &e : getArr(o, "names")) {
+    if (!e.isArr() || e.a.size() < 2 || !e.a[0].isStr() || !e.a[1].isArr()) continue;
+    std::string type = componentName(e.a[0].s);
+    if (!type.empty()) c.names.push_back({type, intsOf(e.a[1].a)});
+  }
   return c;
 }
 
@@ -311,6 +326,9 @@ Session assemble(std::vector<Chunk> chunks, uint64_t *gaps) {
     if (c.truncated) s.truncated = true;
     for (auto &m : c.marks) {
       if (!unmarked.count(m.id)) s.marks.push_back({m.t + shift, m.what, m.id});
+    }
+    for (auto &[type, tags] : c.names) {
+      for (int t : tags) s.names[t] = type;  // a later snapshot (after a restart) wins: tags are reused
     }
     for (auto &rc : c.renders) {
       RenderCommit r = rc;
