@@ -133,6 +133,13 @@ struct Window {
 
 // Animation wrappers (Reanimated's, React Native's Animated): a React render they start pushes an
 // animation's values back to React, it is not an action's own work.
+// What apps write themselves of the libraries' components.
+bool isPublicLibraryComponent(const std::string &o) {
+  static const std::set<std::string> kPublic = {"StackScreen", "Screen", "TabsScreen", "DrawerScreen", "GestureDetector", "Stack",
+                                                "Tabs", "Drawer", "Slot", "NavigationContainer", "Link", "Redirect"};
+  return kPublic.count(o) > 0;
+}
+
 bool isAnimationComponent(const std::string &o) {
   return o.rfind("AnimatedComponent", 0) == 0 || o.rfind("Animated(", 0) == 0;
 }
@@ -247,6 +254,8 @@ Json analyze(const Session &s) {
     }
   }
 
+  // When it happened: "during <action>", or before any action.
+  auto during = [](const std::string &label) { return label == "before the first action" ? label : "during " + label; };
   Json interactions = Json::array();
   Json findings = Json::array();
   std::vector<size_t> findingWindow;  // the window index of each finding, for merging
@@ -286,6 +295,9 @@ Json analyze(const Session &s) {
     return animation ? Animation : Own;
   };
   std::vector<Kind> kinds(evs.size(), None);
+  // When a React commit's render began: React's own time for its outermost renders before the commit
+  // (the render took at least that long; a busy JS thread stretches it further).
+  std::vector<double> renderStart(s.commits.size(), -1);
   for (size_t k = 0; k < evs.size(); k++) {
     const Ev &e = evs[k];
     if (!e.commit) {
@@ -308,6 +320,11 @@ Json analyze(const Session &s) {
       if (rc.surface >= 0 && rc.surface != c.surface) continue;
       Kind rk = renderKind(rc);
       if (rk != None) kind = rk;
+      double took = -1;
+      for (auto &r : rc.renders) {
+        if (r.parent < 0 && r.actualMs > took) took = r.actualMs;
+      }
+      if (took > 0) renderStart[e.index] = c.t0 - took;
       break;
     }
     kinds[k] = kind;
@@ -339,7 +356,7 @@ Json analyze(const Session &s) {
     struct Anim {
       struct Step {
         double t;           // when its frames last updated it
-        float move, dx, dy;  // how far that moved it, and which way
+        float move, dx, dy, dw, dh;  // how far that moved or resized it, and which way
         bool turned;         // it has turned around at full speed by itself (a shake, a back-and-forth loader)
       };
       std::unordered_map<int, Step> views;
@@ -351,23 +368,42 @@ Json analyze(const Session &s) {
     // same view (a spring's own frames grow at most about 3 times from one to the next).
     // An animation sent the other way at full speed (a toggle reversed mid-flight) is new too: a
     // running one slows down before it turns (its steps pass near zero).
-    auto reverses = [](float pdx, float pdy, float ndx, float ndy) {
-      double p = std::hypot(double(pdx), double(pdy)), n = std::hypot(double(ndx), double(ndy));
-      return p >= 1 && n >= 1 && double(pdx) * ndx + double(pdy) * ndy < -0.5 * p * n;
+    auto turnsBack = [](const Anim::Step &p, const Mutation &m) {
+      double a[4] = {p.dx, p.dy, p.dw, p.dh}, b[4] = {m.dx, m.dy, m.dw, m.dh}, pp = 0, nn = 0, dot = 0;
+      for (int i = 0; i < 4; i++) pp += a[i] * a[i], nn += b[i] * b[i], dot += a[i] * b[i];
+      pp = std::sqrt(pp), nn = std::sqrt(nn);
+      return pp >= 0.25 && nn >= 0.25 && dot < -0.5 * pp * nn;  // a quarter point: above rounding
+    };
+    // Which way: position and size (a height opening, then closing, turns too).
+    auto reverses = [](const Anim::Step &p, const Mutation &m) {
+      double a[4] = {p.dx, p.dy, p.dw, p.dh}, b[4] = {m.dx, m.dy, m.dw, m.dh}, pp = 0, nn = 0, dot = 0;
+      for (int i = 0; i < 4; i++) pp += a[i] * a[i], nn += b[i] * b[i], dot += a[i] * b[i];
+      pp = std::sqrt(pp), nn = std::sqrt(nn);
+      return pp >= 0.5 && nn >= 1 && dot < -0.5 * pp * nn;  // below half a point: the re-target rule above
     };
     double markT = -1e18;  // when the action now going on was marked
+    double ownT = -1e18;   // its latest own React commit (what starts a new animation)
+    double nowT = 0;       // the event being placed
     // The reversal counts only right after an action began (within 200 ms of its mark), and not for
     // a view that already turned that way by itself. An earlier animation whose first full-speed turn
     // falls within 200 ms after a new mark looks exactly like a reversal by that action, and is taken
     // as one: the recording cannot tell them apart.
+    // Sent back by the new action.
+    auto sentBack = [&](const Anim::Step &was, const Mutation &m) {
+      if (was.turned) return false;
+      bool nearMark = was.t >= markT - 200 && was.t < markT + 200;  // its previous step, around the mark
+      if (nearMark && reverses(was, m)) return true;
+      // Its first step after the new action's own React commit turns back, even slowly (an eased
+      // animation starts at rest).
+      bool afterOwn = ownT >= markT && was.t < ownT && nowT - ownT < 60;
+      return afterOwn && turnsBack(was, m);
+    };
     auto live = [&](const Anim &a, const Mutation &m) {
       auto it = a.views.find(m.tag);
       if (it == a.views.end() || it->second.t < a.lastT - 50) return false;
       const auto &was = it->second;
       if (was.move >= 0 && was.move < 0.5f && m.move >= 1 && m.move >= 8 * was.move) return false;
-      bool nearMark = was.t >= markT - 200 && was.t < markT + 200;  // its previous step, around the mark
-      if (!was.turned && nearMark && reverses(was.dx, was.dy, m.dx, m.dy)) return false;
-      return true;
+      return !sentBack(was, m);
     };
     auto touches = [&](const Anim &a, const Commit &c) {
       for (auto &m : c.mutations) {
@@ -381,8 +417,8 @@ Json analyze(const Session &s) {
       auto it = a.views.find(m.tag);
       if (m.move <= 0 && it != a.views.end()) a.views[m.tag].t = t;
       else {
-        bool turned = it != a.views.end() && (it->second.turned || reverses(it->second.dx, it->second.dy, m.dx, m.dy));
-        a.views[m.tag] = {t, m.move, m.dx, m.dy, turned};
+        bool turned = it != a.views.end() && (it->second.turned || reverses(it->second, m));
+        a.views[m.tag] = {t, m.move, m.dx, m.dy, m.dw, m.dh, turned};
       }
       if (a.lastT != t) {
         a.prevT = a.lastT;
@@ -398,8 +434,39 @@ Json analyze(const Session &s) {
       Kind kind = kinds[k];
       size_t w = timeWindow(e.t);
       markT = windows[w].t0;
+      nowT = e.t;
       size_t at = cur;
       bool shared = false;
+      // A React commit of a render that began before this action: its work, not the new action's
+      // (nothing can be caused by an action before it), unless the app restarted or reloaded between.
+      size_t began = w;
+      if (e.commit && kind == Own && renderStart[e.index] >= 0) {
+        began = timeWindow(renderStart[e.index]);
+        for (size_t i = began + 1; i <= w && began < w; i++) {
+          if (windows[i].hard) began = w;
+        }
+        if (began < w && began > cur) {  // it opens the action it began in
+          w = began;
+          markT = windows[w].t0;
+        }
+      }
+      // The earlier animation's views this frame still moves. Not those a new animation took over,
+      // nor, when the new action sent views back, what changes with them in the same frame
+      // unmeasured or by too little to tell which way it goes.
+      bool takenOver = false;
+      if (frameLike(k)) {
+        for (auto &m : s.commits[e.index].mutations) {
+          auto it = befA.views.find(m.tag);
+          takenOver = takenOver || (m.move > 0 && it != befA.views.end() && it->second.t >= befA.lastT - 50 && sentBack(it->second, m));
+        }
+      }
+      auto liveBefore = [&](const Mutation &m) { return live(befA, m) && !(takenOver && m.move < 0.25f); };  // too small to tell which way
+      auto touchesBefore = [&](const Commit &c) {
+        for (auto &m : c.mutations) {
+          if (liveBefore(m)) return true;
+        }
+        return false;
+      };
       if (!e.commit && !lastReactPaired && e.t - lastReactT < kRecordAfterCommitMs &&
           (s.renders[e.index].surface < 0 || lastReactSurface < 0 || s.renders[e.index].surface == lastReactSurface)) {
         // The record of the React commit just before it (late when the JS thread is busy). A record
@@ -407,13 +474,15 @@ Json analyze(const Session &s) {
         at = lastReactAt;
         lastReactPaired = true;
       } else if (w == cur && cur > 0 && frameLike(k) && beforeAt < cur && e.t - befA.lastT < 100 && befA.lastT - befA.prevT < 100 &&
-                 touches(befA, s.commits[e.index])) {
+                 touchesBefore(s.commits[e.index])) {
         // The earlier interaction's animation, still running beside the new action's (a run of frames;
         // they come late while the new action keeps the threads busy).
         bool other = false;
-        for (auto &m : s.commits[e.index].mutations) other = other || !live(befA, m);
+        for (auto &m : s.commits[e.index].mutations) other = other || !liveBefore(m);
         if (other) shared = true;
         else at = beforeAt;
+      } else if (began < w && began <= cur) {
+        at = began;
       } else if (w > cur) {
         bool hard = false;
         for (size_t i = cur + 1; i <= w; i++) hard = hard || windows[i].hard;
@@ -421,7 +490,10 @@ Json analyze(const Session &s) {
         if (!hard && frameLike(k)) {
           const Commit &c = s.commits[e.index];
           bool same = curA.views.empty() || c.mutations.empty() || touches(curA, c);
-          bool running = e.t - curA.lastT < 50 && (curA.lastT - curA.prevT < 50 || (!curA.views.empty() && touches(curA, c)));
+          // Running: its last frame within 50 ms, or within 100 ms when it was still drawing frames
+          // right up to the mark, frame after frame (the new action's touch delays the next frame).
+          bool atMark = curA.lastT >= windows[w].t0 - 50 && e.t - curA.lastT < 100 && curA.lastT - curA.prevT < 50;
+          bool running = (e.t - curA.lastT < 50 || atMark) && (curA.lastT - curA.prevT < 50 || (!curA.views.empty() && touches(curA, c)));
           // Views it was not animating too: the new action's animation started in the same frame
           // (Reanimated updates every running animation in one commit).
           bool fresh = false;
@@ -454,7 +526,7 @@ Json analyze(const Session &s) {
           commitAlso[e.index] = beforeAt;
           auto &tags = alsoTags[e.index];
           for (auto &m : c.mutations) {
-            if (live(befA, m)) tags.insert(m.tag);
+            if (liveBefore(m)) tags.insert(m.tag);
           }
           for (auto &m : c.mutations) note(tags.count(m.tag) ? befA : curA, m, e.t);
         } else {
@@ -466,6 +538,7 @@ Json analyze(const Session &s) {
           if (c.mutations.empty() && at == cur) note(curA, Mutation{16, -1, -1, "", 0, -1}, e.t);
         }
       }
+      if (e.commit && kind == Own && at == cur && w == cur) ownT = e.t;
       if (e.commit && s.commits[e.index].source == 1) {
         lastReactT = e.t;
         lastReactAt = at;
@@ -494,6 +567,28 @@ Json analyze(const Session &s) {
       }
     }
   }
+
+  // A view no recorded component reported (its component did not render while recording; an
+  // animated view updated by its wrapper): named by the nearest reported view around it.
+  std::unordered_map<int, int> parentOf;
+  for (auto &c : s.commits) {
+    for (auto &m : c.mutations) {
+      if (m.type == 4 && m.parent >= 0) parentOf[m.tag] = m.parent;
+    }
+  }
+  auto viewName = [&](const Mutation &m) {
+    auto ho = hostOwner.find(m.tag);
+    if (ho != hostOwner.end()) return ho->second + "'s " + m.component;
+    int t = m.tag;
+    for (int depth = 0; depth < 8; depth++) {
+      auto p = parentOf.find(t);
+      if (p == parentOf.end()) break;
+      t = p->second;
+      auto o = hostOwner.find(t);
+      if (o != hostOwner.end()) return m.component + " inside " + o->second;
+    }
+    return m.component;
+  };
 
   for (size_t wi = 0; wi < windows.size(); wi++) {
     const Window &w = windows[wi];
@@ -534,7 +629,15 @@ Json analyze(const Session &s) {
       }
       // What a component "changed": its content (a view created, removed or given new props or
       // state, or anything inside it), not a layout shift caused elsewhere (Android reports many).
+      // A view removed and inserted again in the same commit only moved to another parent (Android
+      // reports it when a wrapper around it starts or stops being flattened): not its own change.
+      std::unordered_set<int> removed, inserted;
       for (auto &m : c->mutations) {
+        if (m.type == 8) removed.insert(m.tag);
+        if (m.type == 4) inserted.insert(m.tag);
+      }
+      for (auto &m : c->mutations) {
+        if ((m.type == 4 || m.type == 8) && removed.count(m.tag) && inserted.count(m.tag)) continue;
         if (!(m.type == 16 && m.what == 2) && mine(c, m)) {
           changed.insert(m.tag);
           direct.insert(m.tag);
@@ -578,6 +681,19 @@ Json analyze(const Session &s) {
       for (size_t i = 0; i < rs.size(); i++) {
         const Render &o = rs[i];
         if (!(o.cause & (CState | CContext)) || (o.cause & CMount) || isLibraryComponent(o.type)) continue;
+        // The app's own component: written by the app, or creating the app's components (a tab bar the
+        // navigator renders) or what apps write themselves (a layout's Stack). A library's internal
+        // provider (expo-router's RoutingQueueProvider, its navigator's Content) is none of these,
+        // whatever its name: the app cannot move that state.
+        if (!o.owner.empty() && (isLibraryComponent(o.owner) || isBuiltinComponent(o.owner))) {
+          bool app = false;
+          for (size_t j = 0; j < rs.size() && !app; j++) {
+            const Render &c = rs[j];
+            if (c.parent != int(i) || c.owner != o.type) continue;
+            app = isPublicLibraryComponent(c.type) || (!isLibraryComponent(c.type) && !isBuiltinComponent(c.type));
+          }
+          if (!app) continue;
+        }
         std::vector<size_t> under;
         for (size_t j = 0; j < rs.size(); j++) {
           if (j == i) continue;
@@ -622,7 +738,7 @@ Json analyze(const Session &s) {
         std::string what = (o.cause & CState) ? "state" : "context";
         push(finding("state-too-high", "warning",
                      o.type + "'s " + what + " change rendered " + std::to_string(inside) + " components inside it" +
-                         (o.actualMs >= 0 ? " (" + fmt(o.actualMs) + " ms with them)" : std::string()) + " during " + w.label + ", and only " +
+                         (o.actualMs >= 0 ? " (" + fmt(o.actualMs) + " ms with them)" : std::string()) + " " + during(w.label) + ", and only " +
                          std::to_string(useful) + (showing.empty() ? std::string() : " (" + joinKeys(showing, 3) + ")") +
                          " changed what is shown: move the " + what + " down into the component that shows it, or memoize the others." +
                          (fresh.empty() ? std::string()
@@ -642,9 +758,7 @@ Json analyze(const Session &s) {
         for (auto &r : rc->renders) {
           // Only what apps write themselves (the libraries' public components): internals hand each
           // other new objects all the time, and no app can change that.
-          static const std::set<std::string> kPublic = {"StackScreen", "Screen", "TabsScreen", "DrawerScreen", "GestureDetector", "Stack",
-                                                        "Tabs", "Drawer", "Slot", "NavigationContainer", "Link", "Redirect"};
-          if (!kPublic.count(r.type) || !(r.cause & CProps) || (r.cause & CMount) || r.keys.empty() || r.owner.empty()) continue;
+          if (!isPublicLibraryComponent(r.type) || !(r.cause & CProps) || (r.cause & CMount) || r.keys.empty() || r.owner.empty()) continue;
           if (isLibraryComponent(r.owner) || isBuiltinComponent(r.owner)) continue;
           std::set<std::string> ks;
           for (auto &k : r.keys) {
@@ -671,7 +785,7 @@ Json analyze(const Session &s) {
         else cost = type + " renders again, and whatever depends on " + std::string(plain.size() > 1 ? "those props" : "that prop") + " runs again";
         push(finding("unstable-prop", "info",
                      owner + " gives " + type + " a new " + joinKeys(kv.second.second) + " each time it renders (" + std::to_string(kv.second.first) +
-                         " during " + w.label + "): " + type + " cannot tell it is the same, so " + cost + ". Create it once: outside the component, or with useMemo / useCallback.",
+                         " " + during(w.label) + "): " + type + " cannot tell it is the same, so " + cost + ". Create it once: outside the component, or with useMemo / useCallback.",
                      std::move(ev)),
              wi);
       }
@@ -696,7 +810,7 @@ Json analyze(const Session &s) {
         std::string fix = fromProps ? "wrap it in React.memo" + std::string(a.owner.empty() ? "" : " and keep the props " + a.owner + " passes stable (useCallback / useMemo)")
                                     : "find what changes in its " + std::string(a.causes.count(CContext) ? "context" : "state") + " without changing what it shows";
         push(finding("wasted-render", "warning",
-                     "one " + a.type + " rendered " + std::to_string(a.renders) + " times during " + w.label + " and none of its " +
+                     "one " + a.type + " rendered " + std::to_string(a.renders) + " times " + during(w.label) + " and none of its " +
                          std::to_string(a.hosts.size()) + " views changed (" + causeText(a) + "): " + fix + ".",
                      std::move(ev)),
              wi);
@@ -732,7 +846,7 @@ Json analyze(const Session &s) {
           ev.set("stateCommitsInOneSecond", Json::number(best));
           push(finding("animation-on-js", "warning",
                        "one " + a.type + " re-rendered from its own state " + std::to_string(best) + " times within a second (about every " +
-                           std::to_string(int(1000 / best)) + " ms) during " + w.label +
+                           std::to_string(int(1000 / best)) + " ms) " + during(w.label) +
                            ": state updated at animation speed runs the JS thread each time; drive the motion with Animated (native driver) or Reanimated, or update less often.",
                        std::move(ev)),
                wi);
@@ -776,7 +890,7 @@ Json analyze(const Session &s) {
         ev.set("renders", Json::number(m.renders));
         ev.set("inside", Json::number(m.inside));
         push(finding("memo-candidate", "info",
-                     kv.first + " rendered " + std::to_string(m.renders) + " times during " + w.label + " with the same props, only because " +
+                     kv.first + " rendered " + std::to_string(m.renders) + " times " + during(w.label) + " with the same props, only because " +
                          (m.owner.empty() ? std::string("its parent") : m.owner) + " rendered" +
                          (m.inside ? ", with " + std::to_string(m.inside) + " components inside it (" + joinKeys(m.kids, 3) + ")" : std::string()) +
                          ", and none of its " + std::to_string(m.views.size()) + " views changed: React.memo(" + kv.first + ") would skip all of it.",
@@ -848,7 +962,7 @@ Json analyze(const Session &s) {
         ev.set("cloned", Json::number(double(c->cloned)));
         keep("clone-without-effect",
              finding("clone-without-effect", "info",
-                     "a React commit during " + w.label + " cloned " + std::to_string(c->cloned) +
+                     "a React commit " + during(w.label) + " cloned " + std::to_string(c->cloned) +
                          " existing shadow nodes and changed nothing on screen: a render that produced the same output (memoize the subtree).",
                      std::move(ev)),
              double(c->cloned));
@@ -859,8 +973,7 @@ Json analyze(const Session &s) {
         std::map<std::string, int> propViews;
         for (auto &m : c->mutations) {
           if (m.type != 16 || !(m.what & 1) || !propTags.insert(m.tag).second) continue;
-          auto ho = hostOwner.find(m.tag);
-          propViews[ho != hostOwner.end() ? ho->second + "'s " + m.component : m.component]++;
+          propViews[viewName(m)]++;
         }
         // Animated: a native commit, or a React commit an animation wrapper started (Reanimated on Fabric).
         bool animated = c->source != 1 || commitKind[size_t(c - s.commits.data())] == Animation;
@@ -885,7 +998,7 @@ Json analyze(const Session &s) {
           why = "React changed the props of " + std::to_string(propTags.size()) + " views (" + listed +
                 ") in it, and their new size moved the layout around them (text, images, or a container without a fixed size).";
         keep(std::string("layout-thrash") + (animated ? "/animated" : "/react"),
-             finding("layout-thrash", "info", "one commit during " + w.label + " laid out " + std::to_string(c->affected) + " existing nodes again: " + why,
+             finding("layout-thrash", "info", "one commit " + during(w.label) + " laid out " + std::to_string(c->affected) + " existing nodes again: " + why,
                      std::move(ev)),
              double(c->affected));
       }
@@ -901,7 +1014,7 @@ Json analyze(const Session &s) {
         // Commit to screen, not frame time: the wait until the mount includes the rest of the JS task
         // after React committed (layout effects, other updates) and the UI thread's queue.
         keep("slow-commit", finding("slow-commit", total > 100 ? "warning" : "info",
-                     "a commit during " + w.label + " reached the screen " + fmt(total) + " ms after React started committing it (commit " +
+                     "a commit " + during(w.label) + " reached the screen " + fmt(total) + " ms after React started committing it (commit " +
                          fmt(c->t1 - c->t0) + " ms, then " + fmt(mount) + " ms until the mount: the JS work after the commit, layout effects, or a busy UI thread; uitq's own time left out). " +
                          std::to_string(c->mutations.size()) + " mutations, " + std::to_string(c->affected) + " layout nodes. A trace (uitq trace) shows whether frames dropped.",
                      std::move(ev)),
@@ -911,7 +1024,7 @@ Json analyze(const Session &s) {
     for (auto &kv : worst) {
       Json f = std::move(kv.second.f);
       if (kv.second.n > 1) {
-        f.set("message", Json::string(f.get("message")->s + " The worst of " + std::to_string(kv.second.n) + " such commits during " + w.label + "."));
+        f.set("message", Json::string(f.get("message")->s + " The worst of " + std::to_string(kv.second.n) + " such commits " + during(w.label) + "."));
         if (Json *ev = const_cast<Json *>(f.get("evidence"))) ev->set("commits", Json::number(kv.second.n));
       }
       push(std::move(f), wi);
@@ -921,7 +1034,7 @@ Json analyze(const Session &s) {
         Json ev = Json::object();
         ev.set("commits", Json::number(kv.second));
         push(finding("commits-before-mount", "info",
-                     std::to_string(kv.second) + " React commits reached the screen in one mount during " + w.label +
+                     std::to_string(kv.second) + " React commits reached the screen in one mount " + during(w.label) +
                          ": a render followed at once by another (onLayout or an effect that sets state).",
                      std::move(ev)),
              wi);
@@ -974,7 +1087,7 @@ Json analyze(const Session &s) {
                               ? ": shown only briefly, like a loading placeholder replaced by the content. What both show (a header, a title) is built twice: render it once, outside the condition."
                               : ": views that were there already were destroyed and created again: a remount (a changing key, or a different component type at the same place) or a prop that toggles view flattening (opacity, a handler, overflow).";
         push(finding("views-recreated", "info",
-                     std::to_string(flapping) + " native views (" + joinKeys(which, 4) + ") were created and destroyed again during " + w.label + why,
+                     std::to_string(flapping) + " native views (" + joinKeys(which, 4) + ") were created and destroyed again " + during(w.label) + why,
                      std::move(ev)),
              wi);
       }
@@ -992,7 +1105,9 @@ Json analyze(const Session &s) {
           if (m.type == 16 && mine(c, m)) byView[m.tag].push_back({c->t0, m.move});
         }
       }
-      // Where each view's tail starts: after its last update that moved it visibly or changed it otherwise.
+      // Where each view's tail starts: after its last update that moved it visibly. Changes not
+      // measured (a radius, a color, a text style driven by the same spring) ride along: they are
+      // left out of the sums, and a view counts only with measured moves in its tail.
       std::unordered_map<int, double> tailFrom;
       for (auto &kv : byView) {
         auto &u = kv.second;
@@ -1003,20 +1118,24 @@ Json analyze(const Session &s) {
         size_t i = u.size();
         while (i > 0) {
           const auto &p = u[i - 1];
-          if (p.second < 0 || p.second >= kTailMove) break;
+          if (p.second >= kTailMove) break;
           double sum = 0;
-          for (size_t j = i - 1; j < u.size() && u[j].first - p.first < kTailWindowMs; j++) sum += u[j].second;
+          for (size_t j = i - 1; j < u.size() && u[j].first - p.first < kTailWindowMs; j++) sum += std::max(0.0f, u[j].second);
           if (sum >= kTailTravel) break;
           i--;
         }
-        if (i == u.size()) continue;
+        bool measured = false;
+        for (size_t j = i; j < u.size(); j++) measured = measured || u[j].second >= 0;
+        if (i == u.size() || !measured) continue;
+        while (i < u.size() && u[i].second < 0) i++;  // it starts with a measured step
         // Motion slower than 2 pt/s for many seconds (a progress bar over a minute, a slow zoom)
         // passes the windows but is seen over time: a tail moves little in all, or fades.
         double travel = 0, head = 0, end = 0;
         for (size_t j = i; j < u.size(); j++) {
-          travel += u[j].second;
-          if (u[j].first - u[i].first < kTailWindowMs) head += u[j].second;
-          if (u.back().first - u[j].first < kTailWindowMs) end += u[j].second;
+          float d = std::max(0.0f, u[j].second);
+          travel += d;
+          if (u[j].first - u[i].first < kTailWindowMs) head += d;
+          if (u.back().first - u[j].first < kTailWindowMs) end += d;
         }
         if (travel > kTailTravelAll && end >= head * 0.5) continue;
         tailFrom[kv.first] = u[i].first;
@@ -1027,13 +1146,15 @@ Json analyze(const Session &s) {
       double from = 1e18, to = -1e18, runFrom = 0, last = -1e18;
       std::map<std::string, int> names, runNames;
       for (auto *c : frames) {
-        bool only = false;
+        // Tail moves only, with at least one measured: unmeasured updates ride along.
+        bool only = true, moved = false;
         for (auto &m : c->mutations) {
           if (!mine(c, m)) continue;
           auto it = tailFrom.find(m.tag);
-          only = m.type == 16 && it != tailFrom.end() && c->t0 >= it->second;
-          if (!only) break;
+          if (m.type == 16 && it != tailFrom.end() && c->t0 >= it->second) moved = moved || m.move >= 0;
+          else if (m.type != 16 || m.move >= 0) only = false;
         }
+        only = only && moved;
         if (!only) continue;
         if (c->t0 - last > kTailGapMs) {
           run = 0;
@@ -1043,9 +1164,8 @@ Json analyze(const Session &s) {
         last = c->t0;
         run++;
         for (auto &m : c->mutations) {
-          if (!mine(c, m)) continue;
-          auto ho = hostOwner.find(m.tag);
-          runNames[ho != hostOwner.end() ? ho->second + "'s " + m.component : m.component] |= 1;
+          if (!mine(c, m) || m.move < 0) continue;
+          runNames[viewName(m)] |= 1;
         }
         if (c->t0 - runFrom > to - from || (c->t0 - runFrom == to - from && run > tail)) {
           tail = run;
@@ -1062,7 +1182,7 @@ Json analyze(const Session &s) {
         ev.set("frames", Json::number(double(tail)));
         ev.set("tailMs", Json::number(r2(to - from)));
         push(finding("animation-tail", "info",
-                     "during " + w.label + ", an animation went on for " + fmt(to - from) + " ms (" + std::to_string(tail) +
+                     during(w.label) + ", an animation went on for " + fmt(to - from) + " ms (" + std::to_string(tail) +
                          " frames) after it stopped visibly moving: it moved " + joinKeys(which, 3) + " by less than half a point in any quarter of a second, at the cost of a frame of work each time. Typically a spring settling far below a pixel: end it sooner with a higher rest threshold (Reanimated 4: energyThreshold; earlier: restDisplacementThreshold, restSpeedThreshold), more damping, or overshootClamping. Or an easing curve's long flat end: shorten it.",
                      std::move(ev)),
              wi);
@@ -1127,11 +1247,14 @@ Json analyze(const Session &s) {
     const Json *subj = ev ? ev->get("subject") : nullptr;
     std::string key = (f.get("rule") ? f.get("rule")->s : "") + "|" + (subj && subj->isStr() ? subj->s : "#" + std::to_string(k));
     auto it = at.find(key);
+    auto launch = [&](size_t w) { return windows[w].label == "before the first action"; };
     if (it == at.end()) {
       at[key] = merged.a.size();
       merged.push(f);
       seenIn.push_back({findingWindow[k]});
     } else {
+      // Said with an action's example rather than the app's launch.
+      if (launch(*seenIn[it->second].begin()) && seenIn[it->second].size() == 1 && !launch(findingWindow[k])) merged.a[it->second] = f;
       seenIn[it->second].insert(findingWindow[k]);
     }
   }

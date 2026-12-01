@@ -105,9 +105,13 @@ Json commitJson(const Commit &c) {
     e.push(num(m.what));
     if (m.move >= 0) {
       e.push(num(std::round(double(m.move) * 100) / 100));
-      if (m.dx != 0 || m.dy != 0) {
+      if (m.dx != 0 || m.dy != 0 || m.dw != 0 || m.dh != 0) {
         e.push(num(std::round(double(m.dx) * 100) / 100));
         e.push(num(std::round(double(m.dy) * 100) / 100));
+      }
+      if (m.dw != 0 || m.dh != 0) {
+        e.push(num(std::round(double(m.dw) * 100) / 100));
+        e.push(num(std::round(double(m.dh) * 100) / 100));
       }
     }
     ms.push(std::move(e));
@@ -140,6 +144,10 @@ Commit commitOf(const Json &o) {
     if (e.a.size() > 7 && e.a[6].isNum() && e.a[7].isNum() && std::isfinite(e.a[6].n) && std::isfinite(e.a[7].n)) {
       m.dx = float(e.a[6].n);
       m.dy = float(e.a[7].n);
+    }
+    if (e.a.size() > 9 && e.a[8].isNum() && e.a[9].isNum() && std::isfinite(e.a[8].n) && std::isfinite(e.a[9].n)) {
+      m.dw = float(e.a[8].n);
+      m.dh = float(e.a[9].n);
     }
     c.mutations.push_back(std::move(m));
   }

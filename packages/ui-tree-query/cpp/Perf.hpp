@@ -72,6 +72,7 @@ struct Mutation {
   uint8_t what = 0;  // for updates: 1 props, 2 layout, 4 state
   float move = -1;   // for a View's update: how far it moved or resized on screen, in points; -1 when it changed something else
   float dx = 0, dy = 0;  // with move: which way its position moved (frame origin and translation), in points
+  float dw = 0, dh = 0;  // with move: how its size changed (frame size and scale), in points
 };
 
 struct Commit {

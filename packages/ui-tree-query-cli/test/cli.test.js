@@ -191,6 +191,11 @@ test('a failed or partial React walk is never reported as a pass (exit 2)', asyn
     assert.equal(j.code, 2);
     assert.ok(JSON.parse(j.stdout).incomplete, j.stdout);
   }
+  // A tap whose read failed first was never sent, and says so.
+  answer = { error: 'JS thread did not respond in 3s', nodes: [] };
+  const tap = await uitq(['tap', 'row', '--port', String(port)]);
+  assert.equal(tap.code, 2, tap.stdout + tap.stderr);
+  assert.match(tap.stderr, /did not respond in 3s; the tap was not performed/);
 });
 
 test('tap refuses an element a user cannot reach, and reports finger warnings in JSON', async (t) => {
@@ -436,6 +441,33 @@ test('back on an iOS presented sheet pulls it down instead of the edge swipe; a 
   const f = await uitq(['back', '--port', String(port)]);
   assert.equal(f.code, 1, f.stdout + f.stderr);
   assert.match(f.stderr, /presented by UIKit as fullScreen.*no system gesture closes it/);
+});
+
+test('a gesture during which the app threw exits 1; one during which it only logged exits 0', async (t) => {
+  const port = await freePort();
+  const server = await serve(port, tmpDir());
+  t.after(() => server.child.kill());
+  let reads = 0, kind = 'thrown';
+  const app = await fakeApp(port, hello({ platform: 'ios', os: 'iOS 27' }), (m) => {
+    const ok = (result) => ({ type: 'response', id: m.id, ok: true, result });
+    if (m.cmd === 'measure') {
+      reads++;
+      const jsErrors = reads % 2 === 0 ? [{ seq: 1, run: 1, message: 'boom', fatal: kind === 'thrown', kind }] : [];
+      return ok({ joined: [], jsErrors });
+    }
+    if (m.cmd === 'layers') return ok({ screen: { w: 390, h: 844 } });
+    if (m.cmd === 'gesture') return ok({ ok: true, action: 'gesture', durationMs: 250, events: 30, frames: 15 });
+    return ok({});
+  });
+  t.after(() => app.close());
+  await new Promise((r) => setTimeout(r, 100));
+  const thrown = await uitq(['swipe', '--from', '300,400', '--to', '100,400', '--port', String(port)]);
+  assert.equal(thrown.code, 1, thrown.stdout + thrown.stderr);
+  assert.match(thrown.stdout, /threw a JS error during it \(fatal\): boom/);
+  kind = 'logged';
+  const logged = await uitq(['swipe', '--from', '300,400', '--to', '100,400', '--port', String(port)]);
+  assert.equal(logged.code, 0, logged.stdout + logged.stderr);
+  assert.match(logged.stdout, /logged an error/);
 });
 
 test('perf start, stop prints the report (exit 1 with warnings), nodes prints why views are native', async (t) => {

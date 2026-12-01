@@ -2003,6 +2003,188 @@ TEST(perf_attribution_an_animation_reversed_mid_flight_is_the_new_actions) {
   if (iv2 && iv2->a.size() == 2) CHECK_EQ(num(iv2->a[1].get("commits")), 1);  // only its React commit
 }
 
+TEST(perf_findings_name_a_view_no_component_reported_by_the_view_around_it) {
+  // An animated icon wrapper inside a card: its component never rendered while recording, only its
+  // wrapper pushed new props. Named by the card around it, not as a bare View.
+  namespace pf = uitq::perf;
+  pf::Session s;
+  s.start = 0;
+  s.stop = 1000;
+  s.marks = {{100, "tap", 1}};
+  pf::RenderCommit rc;
+  rc.t = 50;
+  pf::Render card;
+  card.type = "Card"; card.cause = pf::CMount; card.hosts = {1};
+  rc.renders.push_back(card);
+  s.renders.push_back(rc);
+  pf::Commit mount;
+  mount.t0 = 45; mount.t1 = 46; mount.mountT = 52; mount.source = 1;
+  mount.mutations = {{1, 5, -1, "View", 0}, {4, 5, 1, "View", 0}};
+  s.commits.push_back(mount);
+  pf::Commit c;
+  c.t0 = 200; c.t1 = 202; c.mountT = 210; c.source = 1; c.affected = 150;
+  c.mutations = {{16, 5, -1, "View", 1}};
+  s.commits.push_back(c);
+  Json a = pf::analyze(s);
+  bool found = false;
+  for (auto &f : a.get("findings")->a) {
+    if (str(f.get("rule")) != "layout-thrash") continue;
+    found = true;
+    CHECK(str(f.get("message")).find("View inside Card ×1") != std::string::npos);
+  }
+  CHECK(found);
+}
+
+TEST(perf_findings_seen_at_launch_are_said_with_an_actions_example) {
+  namespace pf = uitq::perf;
+  pf::Session s;
+  s.start = 0;
+  s.stop = 1000;
+  s.marks = {{300, "swipe", 1}};
+  auto bar = [&](double t, size_t affected) {
+    pf::Commit c;
+    c.t0 = t; c.t1 = t + 1; c.mountT = t + 8; c.source = 0; c.affected = affected;
+    c.mutations = {{16, 50, -1, "View", 3, 4.0f}};
+    s.commits.push_back(c);
+  };
+  bar(50, 140);   // the launch animation
+  bar(400, 170);  // the swipe's
+  Json a = pf::analyze(s);
+  bool found = false;
+  for (auto &f : a.get("findings")->a) {
+    if (str(f.get("rule")) != "layout-thrash") continue;
+    found = true;
+    std::string msg = str(f.get("message"));
+    CHECK(msg.find("one commit during swipe laid out 170") != std::string::npos);
+    CHECK(msg.find("during before") == std::string::npos);
+  }
+  CHECK(found);
+  s.commits.pop_back();  // only at launch
+  Json b = pf::analyze(s);
+  for (auto &f : b.get("findings")->a) {
+    if (str(f.get("rule")) == "layout-thrash") CHECK(str(f.get("message")).find("one commit before the first action laid out") != std::string::npos);
+  }
+}
+
+TEST(perf_attribution_a_render_begun_before_an_action_is_not_its_work) {
+  // On a slow device swipe a's month render takes 600 ms and commits after swipe b's mark: a's work.
+  // b's own render (begun after its mark) is b's. Across a reload, nothing carries over.
+  namespace pf = uitq::perf;
+  auto session = [](bool reload) {
+    pf::Session s;
+    s.start = 0;
+    s.stop = 3000;
+    s.marks = {{100, "swipe a", 1}, {700, reload ? "app reloaded" : "swipe b", reload ? 0u : 2u}};
+    auto react = [&](double t, double took, const std::string &type) {
+      pf::Commit c;
+      c.t0 = t; c.t1 = t + 2; c.mountT = t + 10; c.source = 1;
+      c.mutations = {{1, int(t), -1, "View", 0}};
+      s.commits.push_back(c);
+      pf::RenderCommit rc;
+      rc.t = t + 3;
+      pf::Render r;
+      r.type = type; r.cause = pf::CState; r.actualMs = took; r.hosts = {1};
+      rc.renders.push_back(r);
+      s.renders.push_back(rc);
+    };
+    react(1000, 600, "MonthA");  // began at 400
+    react(1500, 300, "MonthB");  // began at 1200
+    return pf::analyze(s);
+  };
+  Json a = session(false);
+  const Json *iv = a.get("interactions");
+  CHECK(iv && iv->a.size() == 2);
+  if (iv && iv->a.size() == 2) {
+    CHECK_EQ(num(iv->a[0].get("commits")), 1);
+    CHECK_EQ(num(iv->a[1].get("commits")), 1);
+    CHECK_EQ(num(iv->a[0].get("renders")), 1);
+  }
+  Json b = session(true);
+  const Json *iv2 = b.get("interactions");
+  CHECK(iv2 && iv2->a.size() == 2);
+  if (iv2 && iv2->a.size() == 2) CHECK_EQ(num(iv2->a[1].get("commits")), 2);
+}
+
+TEST(perf_attribution_a_height_reversed_mid_flight_is_the_new_actions) {
+  // tap a opens a row's details: the row and the rows below grow (their size changes, not their
+  // position), one view below slides down. 300 ms in, tap b closes them: every view turns back.
+  namespace pf = uitq::perf;
+  pf::Session s;
+  s.start = 0;
+  s.stop = 900;
+  s.marks = {{100, "tap a", 1}, {400, "tap b", 2}};
+  auto frame = [&](double t, float d) {
+    pf::Commit c;
+    c.t0 = t; c.t1 = t + 1; c.mountT = t + 6; c.source = 0;
+    for (int tag = 10; tag < 16; tag++) {
+      pf::Mutation m{16, tag, -1, "View", 1, std::fabs(d)};
+      m.dh = d;
+      c.mutations.push_back(m);
+    }
+    pf::Mutation slide{16, 20, -1, "View", 1, std::fabs(d)};
+    slide.dy = d;
+    c.mutations.push_back(slide);
+    s.commits.push_back(c);
+  };
+  for (double t = 150; t <= 390; t += 16) frame(t, 4.0f);  // a: 16 frames opening
+  pf::Commit react;  // b's React commit
+  react.t0 = 405; react.t1 = 407; react.mountT = 412; react.source = 1;
+  react.mutations = {{16, 9, -1, "View", 1}};
+  s.commits.push_back(react);
+  for (double t = 418; t <= 642; t += 16) frame(t, -4.0f);  // b: 15 frames closing
+  Json a = pf::analyze(s);
+  const Json *iv = a.get("interactions");
+  CHECK(iv && iv->a.size() == 2);
+  if (iv && iv->a.size() == 2) {
+    CHECK_EQ(num(iv->a[0].get("commits")), 16);
+    CHECK_EQ(num(iv->a[1].get("commits")), 16);
+    CHECK(!iv->a[1].get("sharedCommits") || num(iv->a[1].get("sharedCommits")) == 0);
+  }
+}
+
+TEST(perf_attribution_an_eased_close_right_after_the_actions_commit_is_its_own) {
+  // tap a opens details: the rows grow, decelerating to a stop; a list view and a fading row change
+  // by tiny amounts with them. tap b's React commit closes them: the close starts at rest (-0.6, then
+  // faster), the tiny ones turn too. All of the closing frames are b's alone.
+  namespace pf = uitq::perf;
+  pf::Session s;
+  s.start = 0;
+  s.stop = 1200;
+  s.marks = {{100, "tap a", 1}, {400, "tap b", 2}};
+  auto frame = [&](double t, float d, float tiny) {
+    pf::Commit c;
+    c.t0 = t; c.t1 = t + 1; c.mountT = t + 6; c.source = 0;
+    for (int tag = 10; tag < 14; tag++) {
+      pf::Mutation m{16, tag, -1, "View", 2, std::fabs(d)};
+      m.dh = d;
+      c.mutations.push_back(m);
+    }
+    c.mutations.push_back({16, 30, -1, "ScrollView", 1});  // its content size: not measured
+    pf::Mutation fade{16, 31, -1, "View", 1, std::fabs(tiny)};
+    fade.dy = tiny;
+    c.mutations.push_back(fade);
+    s.commits.push_back(c);
+  };
+  float open[] = {1, 4, 7, 10, 13, 15, 13, 10, 7, 4, 2};
+  double t = 250;
+  for (float d : open) { frame(t, d, -0.3f); t += 16; }  // a: 250 to 410, past b's mark
+  pf::Commit react;  // b's React commit
+  react.t0 = 430; react.t1 = 432; react.mountT = 436; react.source = 1;
+  react.mutations = {{16, 9, -1, "View", 1}};
+  s.commits.push_back(react);
+  float close[] = {-0.6f, -5, -10, -15, -18, -15, -10, -5, -1};
+  t = 448;
+  for (float d : close) { frame(t, d, 0.1f); t += 16; }
+  Json a = pf::analyze(s);
+  const Json *iv = a.get("interactions");
+  CHECK(iv && iv->a.size() == 2);
+  if (iv && iv->a.size() == 2) {
+    CHECK_EQ(num(iv->a[0].get("commits")), 11);
+    CHECK_EQ(num(iv->a[1].get("commits")), 10);
+    CHECK(!iv->a[1].get("sharedCommits") || num(iv->a[1].get("sharedCommits")) == 0);
+  }
+}
+
 TEST(perf_attribution_an_earlier_back_and_forth_animation_stays_its_own) {
   // tap a starts a loader that moves 8 pt a frame and turns every 10 frames, at full speed; tap b
   // changes another view. a's turns are its own, not b's.
@@ -2066,6 +2248,28 @@ TEST(perf_findings_name_deep_views_and_flag_animation_tails) {
   }
   CHECK(named);
   CHECK(tail);
+  // The same spring also driving a radius and a label's style (updates not measured): still a tail,
+  // named by the view it moves. A fade alone (nothing measured) never is.
+  {
+    pf::Session r = s;
+    for (auto &c : r.commits) {
+      if (c.t0 < 126) continue;
+      c.mutations.push_back({16, 61, -1, "Paragraph", 1});
+      if (int(c.t0) % 3 == 0) c.mutations[0].move = -1;  // some frames only change its radius
+    }
+    Json ra = pf::analyze(r);
+    bool rideTail = false;
+    for (auto &f : ra.get("findings")->a) {
+      if (str(f.get("rule")) != "animation-tail") continue;
+      rideTail = num(f.get("evidence")->get("frames")) >= 40 && str(f.get("message")).find("Paragraph") == std::string::npos;
+    }
+    CHECK(rideTail);
+    for (auto &c : r.commits) {
+      if (c.t0 >= 126) c.mutations[0].move = -1;
+    }
+    Json fade = pf::analyze(r);
+    for (auto &f : fade.get("findings")->a) CHECK(str(f.get("rule")) != "animation-tail");
+  }
   // Steady slow motion (a marquee, a progress bar: 0.2 pt a frame, 48 pt in all) is seen: no tail.
   {
     pf::Session m;
@@ -2167,6 +2371,17 @@ TEST(js_errors_reported_twice_are_matched_and_unrelated_logs_are_not) {
   CHECK(!uitq::sameError("1", "Warning: list item 1 has no key"));          // short and inside another log
   CHECK(!uitq::sameError("undefined", "Each child should have a key (got undefined)"));
   CHECK(!uitq::sameError("", "x"));
+  // React's warnings are format strings: printed as the console does.
+  CHECK_EQ(uitq::consoleText({"Each child in a list should have a unique \"key\" prop.%s%s See https://react.dev/link/warning-keys.",
+                              "\n\nCheck the render method of `MonthBody`.", ""}),
+           std::string("Each child in a list should have a unique \"key\" prop.\n\nCheck the render method of `MonthBody`. See https://react.dev/link/warning-keys."));
+  CHECK_EQ(uitq::consoleText({"%cstyled%c %d%% done", "color: red", "", "40", "extra"}), std::string("styled 40% done extra"));
+  CHECK_EQ(uitq::consoleText({"no args %s"}), std::string("no args %s"));
+  CHECK_EQ(uitq::consoleText({"a", "b"}), std::string("a b"));
+  CHECK_EQ(uitq::errorLine("Each child should have a key.\n\nCheck the render method of `MonthBody`.\n    in Tile (at MonthBody.tsx:12)\n    in MonthBody"),
+           std::string("Each child should have a key. Check the render method of `MonthBody`."));
+  CHECK_EQ(uitq::errorLine("TypeError: x is undefined\n    at foo (bundle.js:1)"), std::string("TypeError: x is undefined"));
+  CHECK_EQ(uitq::errorLine("  in the middle\nof it"), std::string("in the middle of it"));
 }
 
 TEST(perf_wire_keeps_own_views_and_movement) {
@@ -2188,6 +2403,87 @@ TEST(perf_wire_keeps_own_views_and_movement) {
   CHECK(std::fabs(back.commits[0].mutations[0].move - 0.12f) < 1e-4);
   CHECK(back.commits[0].mutations[1].move < 0);
   CHECK(std::fabs(back.commits[0].mutations[0].dx + 0.12f) < 1e-4 && std::fabs(back.commits[0].mutations[0].dy - 3.5f) < 1e-4);
+  // A resize alone: position unchanged, size changed.
+  pf::Commit r2;
+  r2.mutations = {{16, 4, -1, "View", 1, 2.5f}};
+  r2.mutations[0].dh = -2.5f;
+  c.commits = {r2};
+  pf::Chunk back2 = pf::chunkFromJson(Json::parse(pf::toJson(c).dump()));
+  const auto &m2 = back2.commits[0].mutations[0];
+  CHECK(m2.dx == 0 && m2.dy == 0 && m2.dw == 0 && std::fabs(m2.dh + 2.5f) < 1e-4);
+}
+
+TEST(perf_state_too_high_skips_a_librarys_internal_provider_whatever_its_name) {
+  // expo-router's RoutingQueueProvider (written by ExpoRoot) and its navigator's Content (written by
+  // ContextNavigator, the same name as an app component) change state on a tab switch and render the
+  // navigation tree. Not the app's to move. The app's TabBar (written by the navigator, creating the
+  // app's icons) is.
+  namespace pf = uitq::perf;
+  auto session = [](const std::string &type, const std::string &owner, const std::string &childType) {
+    pf::Session s;
+    s.start = 0;
+    s.stop = 1000;
+    s.marks = {{100, "tap tab", 1}};
+    pf::RenderCommit rc;
+    rc.t = 120;
+    pf::Render top;
+    top.type = type; top.owner = owner; top.cause = pf::CState; top.hosts = {1};
+    rc.renders.push_back(top);
+    for (int k = 0; k < 14; k++) {
+      pf::Render r;
+      r.type = k == 0 ? childType : "Item" + std::to_string(k);
+      r.owner = k == 0 ? type : childType;
+      r.cause = pf::CParent; r.parent = k == 0 ? 0 : 1; r.hosts = {100 + k};
+      rc.renders.push_back(r);
+    }
+    s.renders.push_back(rc);
+    return pf::analyze(s);
+  };
+  auto fires = [](const Json &a, const std::string &subject) {
+    for (auto &f : a.get("findings")->a) {
+      if (str(f.get("rule")) == "state-too-high" && str(f.get("evidence")->get("subject")) == subject) return true;
+    }
+    return false;
+  };
+  CHECK(!fires(session("RoutingQueueProvider", "ExpoRoot", "BaseNavigationContainer"), "RoutingQueueProvider"));
+  CHECK(!fires(session("Content", "ContextNavigator", "NavigationContent"), "Content"));
+  CHECK(fires(session("TabBar", "BottomTabView", "CardsIcon"), "TabBar"));
+  CHECK(fires(session("Content", "BudgetsScreen", "MonthCard"), "Content"));
+  CHECK(fires(session("RootLayout", "ExpoRoot", "Stack"), "RootLayout"));
+}
+
+TEST(perf_state_too_high_does_not_count_a_view_only_moved_to_another_parent) {
+  // Android reports a scroll view removed and inserted again when a wrapper around it starts being
+  // flattened: the scroll view did not change what is shown (iOS reports nothing).
+  namespace pf = uitq::perf;
+  pf::Session s;
+  s.start = 0;
+  s.stop = 1000;
+  s.marks = {{100, "tap row", 1}};
+  pf::RenderCommit rc;
+  rc.t = 125;
+  pf::Render top;
+  top.type = "Screen1"; top.cause = pf::CState; top.hosts = {1};
+  rc.renders.push_back(top);
+  for (int k = 0; k < 14; k++) {
+    pf::Render r;
+    r.type = k == 0 ? "List" : "Item" + std::to_string(k);
+    r.cause = pf::CParent; r.parent = 0; r.hosts = {100 + k}; r.own = {200 + k};
+    rc.renders.push_back(r);
+  }
+  s.renders.push_back(rc);
+  pf::Commit c;
+  c.t0 = 120; c.t1 = 122; c.mountT = 130; c.source = 1;
+  c.mutations = {{8, 100, 50, "ScrollView", 0}, {4, 100, 46, "ScrollView", 0}, {16, 113, -1, "View", 1}};
+  s.commits.push_back(c);
+  bool found = false;
+  Json a = pf::analyze(s);
+  for (auto &f : a.get("findings")->a) {
+    if (str(f.get("rule")) != "state-too-high") continue;
+    found = true;
+    CHECK_EQ(num(f.get("evidence")->get("changedSomething")), 1);  // Item13 only, not List
+  }
+  CHECK(found);
 }
 
 TEST(perf_findings_skip_library_internals_and_name_memo_candidates_and_leaving_screens) {

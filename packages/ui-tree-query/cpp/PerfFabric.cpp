@@ -58,13 +58,15 @@ uint8_t updateWhat(const fr::ShadowView &a, const fr::ShadowView &b) {
 // How far a View's update moved or resized it on screen, in points: its frame, and its transform's
 // translation and scale. -1 when it changed something else (colors, opacity, state) or is not a
 // plain View (an SVG shape animates other props).
-float movement(const fr::ShadowView &a, const fr::ShadowView &b, float *dx, float *dy) {
+float movement(const fr::ShadowView &a, const fr::ShadowView &b, float *dx, float *dy, float *dw, float *dh) {
   if (a.state != b.state || !a.componentName || std::strcmp(a.componentName, "View") != 0) return -1;
   const auto &fa = a.layoutMetrics.frame, &fb = b.layoutMetrics.frame;
   double d = std::max({std::fabs(double(fa.origin.x) - fb.origin.x), std::fabs(double(fa.origin.y) - fb.origin.y),
                        std::fabs(double(fa.size.width) - fb.size.width), std::fabs(double(fa.size.height) - fb.size.height)});
   *dx = float(double(fb.origin.x) - fa.origin.x);
   *dy = float(double(fb.origin.y) - fa.origin.y);
+  *dw = float(double(fb.size.width) - fa.size.width);
+  *dh = float(double(fb.size.height) - fa.size.height);
   if (a.props == b.props) return float(d);
   const auto *pa = dynamic_cast<const fr::ViewProps *>(a.props.get());
   const auto *pb = dynamic_cast<const fr::ViewProps *>(b.props.get());
@@ -77,6 +79,8 @@ float movement(const fr::ShadowView &a, const fr::ShadowView &b, float *dx, floa
   double moved = std::max({dm(12), dm(13), (dm(0) + dm(1)) * w, (dm(4) + dm(5)) * h});
   *dx += float(double(mb[12]) - double(ma[12]));
   *dy += float(double(mb[13]) - double(ma[13]));
+  *dw += float((double(mb[0]) - double(ma[0])) * w);
+  *dh += float((double(mb[5]) - double(ma[5])) * h);
   // React Native's library can be built with other debug flags than this module (react-android's
   // prebuilt one, React-Core-prebuilt on iOS), which moves Props' fields: none is read here, only
   // what its own code computes (the resolved transform). Props that changed without moving the view
@@ -109,7 +113,7 @@ std::vector<pf::Commit> convert(const std::vector<pf::RawCommit> &raw) {
           mu.component = v.componentName ? v.componentName : "";
           if (m.type == fr::ShadowViewMutation::Update) {
             mu.what = updateWhat(m.oldChildShadowView, m.newChildShadowView);
-            mu.move = movement(m.oldChildShadowView, m.newChildShadowView, &mu.dx, &mu.dy);
+            mu.move = movement(m.oldChildShadowView, m.newChildShadowView, &mu.dx, &mu.dy, &mu.dw, &mu.dh);
           }
           c.mutations.push_back(std::move(mu));
         }

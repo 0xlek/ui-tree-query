@@ -26,13 +26,16 @@ function refusal(message, extra = {}) {
   e.details = extra;
   return e;
 }
+const ACTIONS = new Set(['tap', 'press', 'scroll', 'type', 'focus', 'blur', 'swipe', 'pinch', 'gesture', 'nav', 'back', 'open']);
 let jsonOutput = false;
 let userCommand = null;
 async function query(args) {
   const res = await rawQuery(args);
   const why = incomplete(args.cmd, res);
   if (why) {
-    if (!jsonOutput || args.internal) throw new Incomplete(`${res.device || 'the app'} could not give a complete answer to "${userCommand || args.cmd}": ${why}`);
+    // A read an action needed first failed: the action was never sent (its own timeout says so itself).
+    const notDone = ACTIONS.has(userCommand) && args.cmd !== userCommand && !/not performed/.test(why) ? `; the ${userCommand} was not performed` : '';
+    if (!jsonOutput || args.internal) throw new Incomplete(`${res.device || 'the app'} could not give a complete answer to "${userCommand || args.cmd}": ${why}${notDone}`);
     res.incomplete = why;
     process.exitCode = 2;
   }
@@ -612,6 +615,9 @@ async function main() {
       const frameAfter = lookAfter.frame;
       const changes = afterDiff.diff(lookBefore.state, lookAfter.state);
       changes.errors = afterDiff.errorsSince(m0.result, m1.result);
+      // The app threw during it (a red screen in development): a finding, exit 1. Logged errors
+      // (console.error, React's warnings) are printed only.
+      if (changes.errors.some((e) => e.thrown) && !process.exitCode) process.exitCode = 1;
       return { device: res.device, gesture: r, scroll: before.map((b) => {
         const rel = atRelease.find((x) => x.tag === b.tag);
         const end = settled.find((x) => x.tag === b.tag);

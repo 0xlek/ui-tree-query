@@ -3,6 +3,41 @@
 User-visible changes of @0xlek/ui-tree-query and @0xlek/ui-tree-query-cli, newest first. IDs refer to
 the canary.21 audit (A = bug, B = feature, C = gestures).
 
+## 0.1.0-canary.30
+
+Fixes from the canary.29 drive.
+
+### perf
+- Two animations at once: an earlier animation that was drawing frames right up to a new action's
+  mark keeps them when the action's touch delays the next frame (Android gave a second swipe the
+  first one's whole tail, with no shared frames).
+- An animation sent back by a new action (details opened, then closed mid-flight) is the action's
+  alone, not shared: a size change has a direction now (dw/dh per View update, wire elements 8 and 9),
+  so a height that opens and then closes turns too, and a view whose first step after the action's
+  own React commit turns back is the action's even when the new animation starts at rest. What
+  changes in the same frame unmeasured or by a fraction of a point goes with it.
+- A React render that began before an action (its commit came after the mark on a slow device) is
+  the earlier action's work: React's own render time dates it.
+- animation-tail fires when the spring also drives something not measured (a radius, a color, a
+  text style), named by the views it moves; a change with nothing measured (a fade) never is.
+- state-too-high skips a library's own providers whatever their name (expo-router's
+  RoutingQueueProvider, its navigator's Content): a subject must be written by the app or create the
+  app's components. The memo-candidates these findings were hiding (a tab bar's icons) are back.
+- A view only moved to another parent (Android reports a remove and an insert when a wrapper's
+  flattening changes) is not counted as changing what is shown: iOS and Android give the same
+  state-too-high list.
+- Findings at launch read "before the first action", not "during before the first action"; a
+  finding seen at launch and in actions is said with an action's example.
+- A view no recorded component reported (an animated wrapper's view) is named by the view around it
+  ("View inside MonthCard") instead of a bare "View".
+
+### actions and gestures
+- A JS error's text is formatted as the console prints it (React's warnings are format strings:
+  "%s" placeholders filled in) and keeps its lines up to the stack (the component name of React's
+  key warning).
+- A gesture during which the app threw a JS error exits 1 (logged errors are only printed).
+- An action whose read failed first (a busy JS thread) says the action was not performed.
+
 ## 0.1.0-canary.29
 
 Fixes from the canary.28 drive.
@@ -49,7 +84,8 @@ Fixes from the canary.28 drive.
 ### server
 - Commands are `POST /api/<command>` with a JSON body only (`GET ?params=` is gone). Requests and app
   connections from another site (Origin, Sec-Fetch-Site) or for another host name (DNS rebinding) are
-  refused with 403: a web page open in the browser can no longer drive the app.
+  refused with 403: a web page open in the browser can no longer drive the app. A GET of a command
+  answers 405; the device selector stays in the query (`?device=`).
 - A `touch` await waits up to 30 s plus the timeout (`press --hold` up to 30 s works); requests to a
   connection the app replaced fail at once; long non-ASCII bodies are decoded whole; a selector that
   matches only closed apps picks the one seen last.

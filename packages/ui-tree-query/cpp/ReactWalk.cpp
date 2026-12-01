@@ -154,8 +154,9 @@ uint64_t gErrSeq = 0;
 const double gErrRun = double(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count());
 
 std::string errorText(jsi::Runtime &rt, const jsi::Value *args, size_t count) {
-  std::string out;
-  for (size_t i = 0; i < count && out.size() < 400; i++) {
+  std::vector<std::string> parts;
+  size_t size = 0;
+  for (size_t i = 0; i < count && size < 2000; i++) {
     std::string part;
     try {
       if (args[i].isString()) part = args[i].getString(rt).utf8(rt);
@@ -165,9 +166,11 @@ std::string errorText(jsi::Runtime &rt, const jsi::Value *args, size_t count) {
       } else if (!args[i].isUndefined()) part = args[i].toString(rt).utf8(rt);
     } catch (...) {
     }
-    if (!part.empty()) out += (out.empty() ? "" : " ") + part;
+    if (part.size() > 600) part.resize(600);
+    size += part.size();
+    parts.push_back(std::move(part));
   }
-  if (auto nl = out.find('\n'); nl != std::string::npos) out.resize(nl);
+  std::string out = uitq::errorLine(uitq::consoleText(parts));
   if (out.size() > 300) out = out.substr(0, 297) + "...";
   return out;
 }
