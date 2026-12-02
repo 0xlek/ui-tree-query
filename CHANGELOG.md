@@ -3,6 +3,16 @@
 User-visible changes of @0xlek/ui-tree-query and @0xlek/ui-tree-query-cli, newest first. IDs refer to
 the canary.21 audit (A = bug, B = feature, C = gestures).
 
+## 0.1.0-canary.54
+
+Fixes from the bottom-sheet round (@swmansion/react-native-bottom-sheet).
+- covered: a full-screen layer that draws nothing but takes the touches over the app (a modal
+  sheet's transparent scrim) is listed as an overlay: "draws nothing, but takes the touches".
+- covered (Android): a view drawing only a shadow (a sheet's card shadow host spanning the screen)
+  no longer "may hide" everything under it.
+- A native RedBox (a fatal native error in development) is named in measure, covered, layers and
+  the other reads, with its first text.
+
 ## 0.1.0-canary.53
 
 Fixes from a review of the C++ core.

@@ -85,7 +85,10 @@ object NativeTree {
     if (v.isOpaque && v !is ViewGroup) return "opaque"
     if (v is android.view.TextureView || v is android.view.SurfaceView || v is android.webkit.WebView) return "unknown"
     // A leaf view whose class draws itself (overrides onDraw) and is not text, an image or React's own.
-    if (v !is ViewGroup && v !is android.widget.TextView && !v.javaClass.name.startsWith("com.facebook.react.") && drawsItself(v.javaClass)) return "unknown"
+    // A shadow view (a bottom sheet's card shadow host spans the screen) draws only a soft shadow at
+    // its content's edges: nothing that hides what is under it.
+    if (v !is ViewGroup && v !is android.widget.TextView && !v.javaClass.name.startsWith("com.facebook.react.") &&
+        !v.javaClass.simpleName.contains("Shadow") && drawsItself(v.javaClass)) return "unknown"
     return null
   }
 

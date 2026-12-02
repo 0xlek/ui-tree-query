@@ -130,6 +130,9 @@ function inputText(input) {
 function errors(res) {
   const result = obj(obj(res).result);
   const list = [result.reactError, result.error].map(clean).filter(Boolean);
+  // React Native's native RedBox (a fatal native error, development) covers the app.
+  const rb = obj(result.redBox);
+  if (result.redBox) list.push(`A React Native RedBox (a native error, dev only) is over the app${rb.message ? `: ${clean(rb.message)}` : ''}`);
   return list.length ? '\n' + c.red(list.join('\n')) : '';
 }
 

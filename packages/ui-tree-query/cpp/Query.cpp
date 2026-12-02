@@ -517,6 +517,33 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
   if (auto e = str(raw.get("error"))) out.set("reactError", Json::string(*e));
   if (auto je = raw.get("jsErrors"); je && je->isArr()) out.set("jsErrors", *je);
   if (!error.empty()) out.set("error", Json::string(error));
+  // React Native's native RedBox (a fatal native error in development) over the app: it has no React
+  // host, so it is named from the native views (its testID or class), with the first of its texts.
+  {
+    std::function<const Json *(const Json &, int)> findBox = [&](const Json &n, int depth) -> const Json * {
+      if (depth > 60) return nullptr;
+      auto id = str(n.get("testID")), cls = str(n.get("cls"));
+      if ((id && *id == "redbox-error") || (cls && cls->rfind("RCTRedBox", 0) == 0)) return &n;
+      if (auto kids = n.get("children"); kids && kids->isArr()) for (auto &c : kids->a) if (auto f = findBox(c, depth + 1)) return f;
+      return nullptr;
+    };
+    const Json *box = nullptr;
+    if (auto ws = native.get("windows"); ws && ws->isArr()) for (auto &w : ws->a) if (!box) box = findBox(w, 0);
+    if (box) {
+      std::string text;
+      std::function<void(const Json &, int)> texts = [&](const Json &n, int depth) {
+        if (depth > 40 || text.size() > 300) return;
+        const Json *t = at(n, "textMetrics", "text");
+        if (!t || !t->isStr()) t = n.get("label");
+        if (t && t->isStr() && !t->s.empty()) text += (text.empty() ? "" : " · ") + t->s;
+        if (auto kids = n.get("children"); kids && kids->isArr()) for (auto &c : kids->a) texts(c, depth + 1);
+      };
+      texts(*box, 0);
+      Json rb = Json::object();
+      rb.set("message", Json::string(uitq::utf8Prefix(text, 300)));
+      out.set("redBox", std::move(rb));
+    }
+  }
 
   static const Json empty = Json::array();
   auto nodesJ = raw.get("nodes");
@@ -2246,6 +2273,7 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
         }
       }
       double screenArea = lm.screen->area();
+      std::set<size_t> listed;
       for (auto &[v, n] : hides) {
         const layers::Painted &p = lm.nodes[v];
         if (!p.vis || p.vis->area() < 0.9 * screenArea || n < g * g / 4) continue;
@@ -2268,6 +2296,39 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
           break;
         }
         d.set("blocksTouches", Json::boolean(blocks));
+        overlays.push(std::move(d));
+        listed.insert(v);
+      }
+      // A full-screen layer that draws nothing but takes the touches over the app (a modal sheet's
+      // transparent scrim): nothing is drawn over the content, yet a finger reaches none of it.
+      double cx = lm.screen->x + lm.screen->w / 2, cy = lm.screen->y + lm.screen->h / 2;
+      long first = -1;
+      for (size_t w : layers::touchStackAt(lm, cx, cy)) {
+        if (hittable(w)) {
+          first = (long)w;
+          break;
+        }
+      }
+      // Its outermost full-screen container that something painted below it (and outside it) lies under.
+      long catcher = -1;
+      for (long k = first; k >= 0; k = lm.nodes[(size_t)k].parent) {
+        const layers::Painted &p = lm.nodes[(size_t)k];
+        if (!p.vis || p.vis->area() < 0.9 * screenArea) continue;
+        bool over = false;
+        for (size_t q : layers::stackAt(lm, cx, cy)) {
+          if (q == (size_t)k || lm.inside((size_t)k, q) || lm.inside(q, (size_t)k) || !lm.nodes[q].paints()) continue;
+          if (lm.nodes[q].order < p.order) over = true;
+        }
+        if (over) catcher = k;
+      }
+      bool covered = false;
+      for (size_t v : listed) covered = covered || catcher == (long)v || (catcher >= 0 && (lm.inside(v, (size_t)catcher) || lm.inside((size_t)catcher, v)));
+      if (catcher >= 0 && !covered && !lm.nodes[(size_t)catcher].paints()) {
+        Json d = describeView((size_t)catcher);
+        d.set("coversScreen", Json::number(std::round(lm.nodes[(size_t)catcher].vis->area() / screenArea * 1000) / 1000));
+        d.set("drawnOverContent", Json::number(0));
+        d.set("transparent", Json::boolean(true));
+        d.set("blocksTouches", Json::boolean(true));
         overlays.push(std::move(d));
       }
     }

@@ -19,6 +19,13 @@ function who(d) {
 }
 
 /** `uitq layers`: the stack at a point and where a touch goes. */
+/** React Native's native RedBox (a fatal native error, dev only) over the app: said in every view of it. */
+function redBoxLines(r, c) {
+  if (!r || !r.redBox) return [];
+  const m = typeof r.redBox.message === 'string' && r.redBox.message ? `: ${r.redBox.message.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ')}` : '';
+  return ['', c.red(`A React Native RedBox (a native error, dev only) is over the app${m}`)];
+}
+
 function layers(res, c) {
   const r = (res && res.result) || {};
   const lines = [`${res.device} · stack at ${r1(r.at && r.at.x)},${r1(r.at && r.at.y)}, top first`];
@@ -34,6 +41,7 @@ function layers(res, c) {
     lines.push(`  ${String(i + 1).padStart(2)}. ${c.cyan(who(v))} ${c.dim(`${v.view} #${v.order}`)}  ${rect(v.rect)}  ${bits.join(' · ')}`);
   }
   lines.push(...touchLines(r.touch, c));
+  lines.push(...redBoxLines(r, c));
   return lines.join('\n');
 }
 
@@ -90,12 +98,17 @@ function covered(res, c, { allowed = 0 } = {}) {
   const dev = nodes.flatMap((n) => ((n.coverage || {}).by || []).filter((b) => b.devOverlay));
   if (dev.length) lines.push(c.yellow(`${dev[0].devOverlay} covers ${new Set(nodes.filter((n) => ((n.coverage || {}).by || []).some((b) => b.devOverlay)).map((n) => n.testID || n.type)).size} element(s): dismiss it for clean results.`));
   for (const o of r.overlays || []) {
+    if (o.transparent) {
+      lines.push('', `${c.bold('Overlay')} ${c.cyan(who(o))} covers ${pct(o.coversScreen)} of the screen and draws nothing, but ${c.yellow('takes the touches')}: nothing under it can be tapped (a transparent scrim)`);
+      continue;
+    }
     lines.push('', `${c.bold('Overlay')} ${c.cyan(who(o))} covers ${pct(o.coversScreen)} of the screen and is drawn over content on ${pct(o.drawnOverContent)} of it · ${o.opaque ? 'opaque' : `translucent (background ${o.background || 0})`} · ${o.blocksTouches ? c.yellow('takes the touches') : 'lets touches through'}`);
   }
   for (const z of r.zConflicts || []) {
     lines.push('', `${c.yellow('z-order')} ${c.cyan(who(z.drawnAbove))} (zIndex ${z.drawnAbove.zIndex}${fin(z.drawnAbove.z) ? `, native z ${z.drawnAbove.z}` : ''}) is drawn over ${c.cyan(who(z.declaredAbove))} (zIndex ${z.declaredAbove.zIndex}): ${z.reason}`);
   }
   if (allowed) lines.push(c.dim(`${allowed} allowed by --allow`));
+  lines.push(...redBoxLines(r, c));
   return `${res.device} · covered\n${lines.join('\n')}`;
 }
 
