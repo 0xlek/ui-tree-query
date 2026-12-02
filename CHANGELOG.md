@@ -3,6 +3,11 @@
 User-visible changes of @0xlek/ui-tree-query and @0xlek/ui-tree-query-cli, newest first. IDs refer to
 the canary.21 audit (A = bug, B = feature, C = gestures).
 
+## 0.1.0-canary.68
+
+- A cover without a test id and nothing with one inside it (a sheet's card or scrim) is named by the
+  first test id inside its parent or grandparent: "RCTView near add-money-sheet".
+
 ## 0.1.0-canary.67
 
 - An overflow is said once, at the innermost host whose child sits outside it: its ancestors no

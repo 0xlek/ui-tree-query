@@ -1060,17 +1060,34 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
     } else if (auto id = p.node->get("testID")) {
       d.set("testID", *id);
     }
-    // A view without a test id (a sheet's card) is named by the first test id inside it.
-    if (h >= 0 && !d.get("testID")) {
-      std::vector<long> todo{h};
-      for (size_t seen = 0, at = 0; at < todo.size() && seen < 300; at++, seen++) {
-        if (todo[at] != h) {
-          if (auto id = str(reactNodes[(size_t)todo[at]].get("testID")); id && !id->empty()) {
-            d.set("around", Json::string(*id));
-            break;
-          }
+    // A view without a test id is named by the first test id inside it (a sheet's content wrapper),
+    // else by the first one inside its parent or grandparent (a sheet's card or scrim, a sibling of the
+    // content): "around" and "near".
+    auto firstIdIn = [&](long root, long skip) -> const std::string * {
+      std::vector<long> todo{root};
+      for (size_t at = 0; at < todo.size() && at < 300; at++) {
+        if (todo[at] == skip) continue;
+        if (todo[at] != root) {
+          if (auto id = str(reactNodes[(size_t)todo[at]].get("testID")); id && !id->empty()) return id;
         }
         if (auto ch = hostChildren.find(todo[at]); ch != hostChildren.end()) todo.insert(todo.end(), ch->second.begin(), ch->second.end());
+      }
+      return nullptr;
+    };
+    if (h >= 0 && !d.get("testID")) {
+      if (auto id = firstIdIn(h, -1)) d.set("around", Json::string(*id));
+      else {
+        long a = h;
+        for (int up = 0; up < 2 && !d.get("near"); up++) {
+          long parent = hostParent[(size_t)a];
+          if (parent < 0) break;
+          if (auto pid = str(reactNodes[(size_t)parent].get("testID")); pid && !pid->empty()) {
+            d.set("near", Json::string(*pid));
+            break;
+          }
+          if (auto id = firstIdIn(parent, a)) d.set("near", Json::string(*id));
+          a = parent;
+        }
       }
     }
     d.set("view", Json::string(p.cls));

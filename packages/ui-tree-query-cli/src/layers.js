@@ -13,7 +13,7 @@ const rect = (r) => (r && fin(r.x) ? `${r1(r.x)},${r1(r.y)} ${r1(r.w)}×${r1(r.h
 function who(d) {
   if (!d) return '-';
   if (d.devOverlay) return String(d.devOverlay);
-  const id = d.testID ? d.testID : d.label ? `${d.type || 'view'} around ${d.label}` : d.around ? `${d.type || 'view'} around ${d.around}` : d.type || d.view || '?';
+  const id = d.testID ? d.testID : d.label ? `${d.type || 'view'} around ${d.label}` : d.around ? `${d.type || 'view'} around ${d.around}` : d.near ? `${d.type || 'view'} near ${d.near}` : d.type || d.view || '?';
   const extra = [d.owner, d.testID && d.type].filter(Boolean);
   return extra.length ? `${id} (${extra.join(', ')})` : id;
 }

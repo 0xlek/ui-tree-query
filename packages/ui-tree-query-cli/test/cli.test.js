@@ -462,7 +462,7 @@ test('check says elements under the same open sheet in one line', async (t) => {
   const port = await freePort();
   const server = await serve(port, tmpDir());
   t.after(() => server.child.kill());
-  const under = (id) => ({ testID: id, type: 'RCTView', coverage: { opaque: 1, by: [{ testID: 'add-money-sheet', type: 'RCTView', opaque: true, share: 1 }] } });
+  const under = (id) => ({ testID: id, type: 'RCTView', coverage: { opaque: 1, by: [{ near: 'add-money-sheet', type: 'RCTView', opaque: true, share: 1 }] } });
   const app = await fakeApp(port, hello({ platform: 'ios', os: 'iOS 26' }), (m) => {
     const ok = (result) => ({ type: 'response', id: m.id, ok: true, result });
     if (m.cmd === 'squeezed') return ok({ nodes: [] });
@@ -476,7 +476,7 @@ test('check says elements under the same open sheet in one line', async (t) => {
   assert.equal(r.code, 1, r.stdout + r.stderr);
   assert.match(r.stdout, /check · 2 problems\b/);
   assert.match(r.stdout, /a11y\s+5 elements\s+no accessibilityRole: s-1, s-2, s-3, s-4 and 1 more/);
-  assert.match(r.stdout, /covered\s+6 elements\s+hidden under add-money-sheet \(RCTView\): a, b, c, d and 2 more/);
+  assert.match(r.stdout, /covered\s+6 elements\s+hidden under RCTView near add-money-sheet: a, b, c, d and 2 more/);
   const a = await uitq(['check', '--port', String(port), '--allow', 'a', '--allow', 'b', '--allow', 'c', '--allow', 's-*']);
   assert.match(a.stdout, /check · 3 problems[\s\S]*8 allowed/);
 });

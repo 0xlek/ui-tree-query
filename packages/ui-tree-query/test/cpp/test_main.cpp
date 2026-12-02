@@ -723,6 +723,20 @@ TEST(a_cover_without_a_test_id_is_named_by_the_first_one_inside) {
   const Json *by = at(find(*f.get("nodes"), "row-a"), {"coverage", "by"});
   CHECK(by && by->isArr() && !by->a.empty());
   if (by && by->isArr() && !by->a.empty()) CHECK_EQ(str(by->a[0].get("around")), "add-money-sheet");
+  // The card itself has nothing with a test id inside; its sibling, the content, does: "near".
+  std::string n2 = window(nv(9, 0, 0, 390, 844, R"(,"order":1,"backgroundColor":"#FFFFFFFF")",
+                             nv(10, 0, 500, 390, 60, R"(,"order":2,"backgroundColor":"#EEEEEEFF")") + "," +
+                             nv(13, 0, 400, 390, 444, R"(,"order":3)", nv(11, 0, 400, 390, 444, R"(,"order":4,"backgroundColor":"#FFFFFFFF")") + "," +
+                                nv(12, 0, 410, 390, 400, R"(,"order":5)"))), 390, 844);
+  std::string r2 = react({fiber(-1, 3, nullptr, 0, "null"), fiber(0, 5, "RCTView", 9, R"({"testID":"home"})", arr4(0, 0, 390, 844)),
+                          fiber(1, 5, "RCTView", 10, R"({"testID":"row-a"})", arr4(0, 500, 390, 60)),
+                          fiber(1, 5, "BottomSheetView", 13, "{}", arr4(0, 400, 390, 444)),
+                          fiber(3, 5, "RCTView", 11, "{}", arr4(0, 400, 390, 444)),
+                          fiber(3, 5, "RCTView", 12, R"({"testID":"add-money-sheet"})", arr4(0, 410, 390, 400))});
+  Json f2 = query("covered", R"({"min":0.01,"match":{"testID":"row-a"}})", n2, r2);
+  const Json *by2 = at(find(*f2.get("nodes"), "row-a"), {"coverage", "by"});
+  CHECK(by2 && by2->isArr() && !by2->a.empty());
+  if (by2 && by2->isArr() && !by2->a.empty()) CHECK_EQ(str(by2->a[0].get("near")), "add-money-sheet");
 }
 
 TEST(text_nobody_can_read_is_invisible_text) {
