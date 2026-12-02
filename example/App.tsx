@@ -109,6 +109,12 @@ export default function App() {
             </G>
             <SvgText testID="chart-label" x={60} y={12} fontSize={10} textAnchor="middle" fill="#0E1726">Q1</SvgText>
           </Svg>
+          {/* Scaled by its viewBox (2x): a rotated group's child must still land where it is drawn. */}
+          <Svg testID="chart2" width={100} height={50} viewBox="0 0 50 25">
+            <G transform="rotate(45 25 12.5)">
+              <Rect testID="chart2-diamond" x={20} y={7.5} width={10} height={10} fill="#8A94A6" />
+            </G>
+          </Svg>
           <BlurView testID="blur" intensity={50} tint="dark" style={styles.effect} />
           <GlassView testID="glass" glassEffectStyle="regular" isInteractive tintColor="#3B5BFD" style={styles.effect} />
           <View testID="rotated" style={styles.rotated} />

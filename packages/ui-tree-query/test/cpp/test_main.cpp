@@ -481,7 +481,8 @@ TEST(styles_flag_declared_effects_the_platform_never_draws) {
     CHECK(at(find(*st.get("nodes"), "bright"), {"diffs"})->a.empty());
   }
   CHECK(diffsOf("android", "vs-blur").find("filter") == std::string::npos);
-  CHECK(diffsOf("android", "vs-shadow").find("shadow") != std::string::npos);
+  CHECK(diffsOf("android", "vs-shadow").find("shadow.color") != std::string::npos);  // one per printed line
+  CHECK(diffsOf("android", "vs-shadow").find("shadow.radius") != std::string::npos);
   CHECK(diffsOf("ios", "vs-shadow").find("shadow") == std::string::npos);
 }
 

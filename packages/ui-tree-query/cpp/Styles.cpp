@@ -483,8 +483,9 @@ Json styleDiffs(const Json &react, const Json &native, bool isText, const std::s
   // boxShadow beside them is the cross-platform way, and is not flagged); iOS draws only brightness
   // and opacity filters (not blur, contrast, ...).
   if (platform == "android" && react.get("shadow") && !native.get("shadow") && !react.get("elevation") && !react.get("boxShadow")) {
+    // One line per shadow property (styles prints them so), each declared and not drawn.
     Json none = Json::string("not drawn on Android (use elevation or boxShadow)");
-    add("shadow", react.get("shadow"), &none);
+    for (auto &kv : react.get("shadow")->o) add("shadow." + kv.first, &kv.second, &none);
   }
   if (auto f = react.get("filter"); platform == "ios" && f && (f->isArr() || f->isStr())) {
     // An array of {name: value}, or a CSS string ("blur(6px) brightness(1.2)").

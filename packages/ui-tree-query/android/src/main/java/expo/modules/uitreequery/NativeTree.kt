@@ -268,9 +268,23 @@ object NativeTree {
     var root: View? = v.parent as? View
     while (root != null && root.javaClass.simpleName != "SvgView") root = root.parent as? View
     if (root == null) return null
-    val drawn = (reflect(v, "mClientRect") as? RectF)?.let { RectF(it) } ?: return null
+    // A shape's transform from its own box to the SvgView: the viewBox, then every element's own
+    // matrix from the outermost down. react-native-svg's mCTM (and so its client rect) composes them
+    // the other way round, which misplaces a shape inside a rotated group.
+    val box = reflect(v, "mBox") as? RectF
+    var ctm = reflect(v, "mCTM") as? android.graphics.Matrix
+    val inv = reflect(root, "mInvViewBoxMatrix") as? android.graphics.Matrix
+    if (box != null && inv != null) {
+      val m = android.graphics.Matrix()
+      if (inv.invert(m)) {
+        val chain = generateSequence(v) { it.parent as? View }.takeWhile { it !== root }.toList().asReversed()
+        for (n in chain) (reflect(n, "mMatrix") as? android.graphics.Matrix)?.let { m.preConcat(it) }
+        ctm = m
+      }
+    }
+    val drawn = if (box != null && ctm != null) RectF(box).also { ctm.mapRect(it) }
+      else (reflect(v, "mClientRect") as? RectF)?.let { RectF(it) } ?: return null
     val stroke = reflect(v, "mStrokePath") as? android.graphics.Path
-    val ctm = reflect(v, "mCTM") as? android.graphics.Matrix
     if (stroke != null && ctm != null) {
       val b = RectF()
       stroke.computeBounds(b, true)

@@ -3,6 +3,14 @@
 User-visible changes of @0xlek/ui-tree-query and @0xlek/ui-tree-query-cli, newest first. IDs refer to
 the canary.21 audit (A = bug, B = feature, C = gestures).
 
+## 0.1.0-canary.49
+
+- Android SVG: a shape inside a transformed group in a scaled SVG (viewBox) is placed where it is
+  drawn: react-native-svg's own transform composes the group's rotation on the wrong side, so the
+  frame is computed from the viewBox and each element's own transform instead.
+- `styles` on Android flags each iOS-only shadow property on its own line (canary.46 counted the
+  difference but marked no line).
+
 ## 0.1.0-canary.48
 
 Fixes from the hunt5 rounds 4-11.

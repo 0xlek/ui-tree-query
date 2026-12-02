@@ -119,7 +119,7 @@ async function main() {
       });
       check(`${platform}: box equals layout except where transformed`, () => {
         // SVG shapes are laid out at the canvas size by React; their native views are the shapes.
-        const differs = measure.result.joined.filter((j) => j.testID && !j.testID.startsWith('chart-') && j.react.box && Math.abs(j.react.box.y - j.react.layout.y) > 0.5).map((j) => j.testID);
+        const differs = measure.result.joined.filter((j) => j.testID && !/^chart2?-/.test(j.testID) && j.react.box && Math.abs(j.react.box.y - j.react.layout.y) > 0.5).map((j) => j.testID);
         assert.deepEqual(differs, ['rotated']);
       });
       check(`${platform}: tree returns both hierarchies`, () => {
@@ -369,6 +369,12 @@ async function main() {
         const dia = rel('chart-diamond');  // a 10x10 square turned 45 degrees about 130,30: 14.1 across
         assert.ok(Math.abs(dia.x + dia.w / 2 - 130) <= 1.5 && Math.abs(dia.y + dia.h / 2 - 30) <= 1.5, JSON.stringify(dia));
         assert.ok(Math.abs(dia.w - 14.1) <= 1.5 && Math.abs(dia.h - 14.1) <= 1.5, JSON.stringify(dia));
+        {  // in a 2x viewBox: a 10x10 square turned 45 degrees about its centre (25,12.5 there: 50,25 here), 28.3 across
+          const c2 = svgM.result.joined.find((j) => j.testID === 'chart2' && j.native).native.screenFrame;
+          const f = svgM.result.joined.find((j) => j.testID === 'chart2-diamond').native.screenFrame;
+          const cx = f.x - c2.x + f.w / 2, cy = f.y - c2.y + f.h / 2;
+          assert.ok(Math.abs(cx - 50) <= 1.5 && Math.abs(cy - 25) <= 1.5 && Math.abs(f.w - 28.3) <= 2, JSON.stringify({ cx, cy, f }));
+        }
         const label = rel('chart-label');  // "Q1" at 10 pt, centred on x 60, baseline 12
         assert.ok(label.w > 5 && label.w < 30 && label.h > 4 && label.h < 16, JSON.stringify(label));
         assert.ok(Math.abs(label.x + label.w / 2 - 60) <= 3 && label.y + label.h <= 15, JSON.stringify(label));
