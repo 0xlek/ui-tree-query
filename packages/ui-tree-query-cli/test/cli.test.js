@@ -198,6 +198,39 @@ test('a failed or partial React walk is never reported as a pass (exit 2)', asyn
   assert.match(tap.stderr, /did not respond in 3s; the tap was not performed/);
 });
 
+test('pinch keeps both fingers on screen, refuses one off screen, and fails when nothing was delivered', async (t) => {
+  const port = await freePort();
+  const server = await serve(port, tmpDir());
+  t.after(() => server.child.kill());
+  const played = [];
+  let events = 40;
+  const box = { testID: 'gs-pinch', tag: 7, status: 'visible', native: { screenFrame: { x: 16, y: 300, w: 132, h: 132 }, screenVisibleRect: { x: 16, y: 300, w: 132, h: 132 } } };
+  const app = await fakeApp(port, hello({ platform: 'ios', os: 'iOS 27' }), (m) => {
+    const ok = (result) => ({ type: 'response', id: m.id, ok: true, result });
+    if (m.cmd === 'measure') return ok({ screen: { w: 390, h: 844 }, joined: [box] });
+    if (m.cmd === 'layers') return ok({ screen: { w: 390, h: 844 } });
+    if (m.cmd === 'gesture') { played.push(m.params); return ok({ ok: true, action: 'gesture', durationMs: 500, events, frames: 30 }); }
+    return ok({});
+  });
+  t.after(() => app.close());
+  await new Promise((r) => setTimeout(r, 100));
+  // finance-sample's gs-pinch: the default 180 span at its middle (x 82) put a finger at x -8.
+  const r = await uitq(['pinch', 'gs-pinch', '--scale', '2', '--port', String(port)]);
+  assert.equal(r.code, 0, r.stdout + r.stderr);
+  const xs = played[0].strokes.flatMap((st) => st.points.map((p) => p.x));
+  assert.ok(Math.min(...xs) >= 0 && Math.max(...xs) <= 390, JSON.stringify(xs));
+  // An explicit point that puts a finger off screen is refused, and nothing is played.
+  const off = await uitq(['pinch', '--at', '20,400', '--span', '180', '--port', String(port)]);
+  assert.equal(off.code, 1, off.stdout + off.stderr);
+  assert.match(off.stderr, /off screen at -70,400/);
+  assert.equal(played.length, 1);
+  // Played, but the platform delivered no touch event: exit 1, said so.
+  events = 0;
+  const none = await uitq(['pinch', 'gs-pinch', '--port', String(port)]);
+  assert.equal(none.code, 1, none.stdout + none.stderr);
+  assert.match(none.stdout, /no touch event was delivered/);
+});
+
 test('a read that fails after the action was sent does not say the action was not performed', async (t) => {
   const port = await freePort();
   const server = await serve(port, tmpDir());

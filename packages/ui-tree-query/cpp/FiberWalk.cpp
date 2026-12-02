@@ -564,6 +564,28 @@ std::string route(Walker &w, std::vector<jsi::Object> &roots) {
     auto index = whole(w.read(cur, indexK));
     Json nav = Json::object();
     jsi::Value type = w.read(cur, n.type);
+    if (!type.isString()) {
+      // A partial state (expo-router's root has no type): the navigator's view below holds the full
+      // one, with the same routes, as its `state` prop (a native stack's NativeStackView).
+      auto sameRoutes = [&](const jsi::Value &st) {
+        jsi::Value rs = w.read(st, routesK);
+        if (!rs.isObject() || !rs.getObject(rt).isArray(rt)) return false;
+        jsi::Array a = rs.getObject(rt).getArray(rt);
+        if (a.size(rt) != size) return false;
+        for (size_t i = 0; i < size && i < 50; i++) {
+          if (w.text(w.read(a.getValueAtIndex(rt, i), n.name)) != w.text(w.read(routes.getValueAtIndex(rt, i), n.name))) return false;
+        }
+        return true;
+      };
+      auto typed = [&](const jsi::Object &f, int, long, long) {
+        jsi::Value st = w.read(w.read(f, n.memoizedProps), stateK);
+        jsi::Value t = isState(st) ? w.read(st, n.type) : jsi::Value::undefined();
+        if (!t.isString() || !sameRoutes(st)) return true;
+        type = std::move(t);
+        return false;
+      };
+      if (w.visit(roots, false, typed) == Walker::Visit::Cycle) w.visit(roots, true, typed);
+    }
     nav.set("type", Json::string(type.isString() ? w.text(type) : "unknown"));
     nav.set("index", index ? Json::number(double(*index)) : Json());
     nav.set("routes", std::move(list));

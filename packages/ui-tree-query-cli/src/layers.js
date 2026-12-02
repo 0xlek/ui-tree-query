@@ -37,7 +37,7 @@ function layers(res, c) {
   return lines.join('\n');
 }
 
-function touchLines(t, c) {
+function touchLines(t, c, { holdMs } = {}) {
   const out = [];
   if (!t || !t.hit) return [c.yellow('A touch here reaches nothing that takes touches.')];
   const via = t.viaHitSlop ? ' (within its hitSlop: the view itself is not under the point)' : '';
@@ -51,7 +51,14 @@ function touchLines(t, c) {
     out.push(c.dim(`  (UIKit's own hit test; uitq's model would have said ${who(t.model.hit)}, which a native container passes through)`));
   }
   if (t.alsoFires) out.push(c.yellow(`  the same tap also fires ${who(t.alsoFires)} (${t.alsoFires.decidedIn}): both handlers run`));
-  if (t.dragTakers && t.dragTakers.length) out.push(c.dim(`  a drag here goes to ${t.dragTakers.map((d) => `${who(d)} (${d.gesture})`).join(', ')}`));
+  // A long press is no drag: held past its delay (Gesture Handler's default is 500 ms), it takes the touch.
+  const longs = (t.dragTakers || []).filter((d) => d.gesture === 'longPress');
+  const drags = (t.dragTakers || []).filter((d) => d.gesture !== 'longPress');
+  if (drags.length) out.push(c.dim(`  a drag here goes to ${drags.map((d) => `${who(d)} (${d.gesture})`).join(', ')}`));
+  if (longs.length) {
+    const held = holdMs >= 500;
+    out.push((held ? c.yellow : c.dim)(`  ${held ? `held ${holdMs} ms, it goes to` : 'held past its delay (500 ms by default), it goes to'} ${longs.map((d) => `${who(d)} (longPress)`).join(', ')}${held && t.receiver ? `, not ${who(t.receiver)}` : ''}`));
+  }
   if (t.mayCapture && t.mayCapture.length) out.push(c.yellow(`  may be captured first by ${t.mayCapture.map(who).join(', ')} (onStartShouldSetResponderCapture); press it to see`));
   if (t.competitors && t.competitors.length) out.push(c.dim(`  also listening on the way: ${t.competitors.map(who).join(', ')}`));
   return out;

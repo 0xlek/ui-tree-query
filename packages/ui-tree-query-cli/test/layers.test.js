@@ -95,6 +95,18 @@ test('verdict: a tap that fires two handlers is a conflict', () => {
   assert.match(touchLines({ ...prediction, hit: { testID: 'rb' }, dragTakers: [{ testID: 'row', gesture: 'pan' }] }, c).join('\n'), /also fires card[\s\S]*drag here goes to row \(pan\)/);
 });
 
+test('a held press goes to a Gesture Handler long press, not "a drag"', () => {
+  // finance-sample's gs-long (RNGH LongPress, 500 ms) inside gs-scroll: press --hold 800 fires it.
+  const { touchLines } = require('../src/layers');
+  const c = new Proxy({}, { get: () => (s) => s });
+  const t = { hit: { testID: 'gs-long' }, receiver: { testID: 'gs-scroll', decidedIn: 'bubble' }, dragTakers: [{ testID: 'gs-long', gesture: 'longPress' }, { testID: 'gs-scroll', gesture: 'pan' }] };
+  const held = touchLines(t, c, { holdMs: 800 }).join('\n');
+  assert.match(held, /held 800 ms, it goes to gs-long \(longPress\), not gs-scroll/);
+  assert.match(held, /a drag here goes to gs-scroll \(pan\)/);
+  assert.doesNotMatch(held, /drag here goes to gs-long/);
+  assert.match(touchLines(t, c, { holdMs: 90 }).join('\n'), /held past its delay \(500 ms by default\), it goes to gs-long/);
+});
+
 test('the LogBox toast is named as a dev overlay, with one banner', () => {
   const { covered, who } = require('../src/layers');
   const plain = new Proxy({}, { get: () => (x) => x });

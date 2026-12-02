@@ -309,6 +309,17 @@ static void routeState() {
   const Json &top = r.get("navigators")->a[0].get("routes")->a[1];
   CHECK(top.get("params")->dump() == R"({"_id":"42","when":"1970-01-01T00:00:00.000Z"})");  // as JSON.stringify gives it
   CHECK(!r.get("navigators")->a[1].get("routes")->a[0].get("params"));                      // over 500 characters: dropped
+  // expo-router's root: a partial state (no type) outside; the native stack's view holds the full one.
+  Env e2;
+  e2.eval(R"JS(
+    var partial = { index: 0, routes: [{ name: '(tabs)', key: 't' }, { name: 'stress', key: 's' }] };
+    var full = { type: 'stack', index: 0, routes: [{ name: '(tabs)', key: 't' }, { name: 'stress', key: 's' }] };
+    var other = { type: 'tab', index: 0, routes: [{ name: 'cards', key: 'c' }] };
+    var root = link(fiber(3, null, null), link(fiber(0, 'ExpoRoot', { state: partial }), link(fiber(0, 'Tabs', { state: other }), fiber(0, 'NativeStackView', { state: full }))));
+    globalThis.__REACT_DEVTOOLS_GLOBAL_HOOK__ = hookWith({ current: root });
+  )JS");
+  Json r2 = e2.act(R"({"action":"route"})");
+  CHECK(str(r2.get("navigators")->a[0].get("type")) == "stack");
 }
 
 static void perfRecordsWhyComponentsRendered() {

@@ -3,6 +3,19 @@
 User-visible changes of @0xlek/ui-tree-query and @0xlek/ui-tree-query-cli, newest first. IDs refer to
 the canary.21 audit (A = bug, B = feature, C = gestures).
 
+## 0.1.0-canary.43
+
+### gestures
+- `pinch` keeps both fingers on screen: its default span moves along the element (or shrinks) when
+  a finger would start off screen, and a gesture with a finger off screen (an explicit --at or
+  --span) is refused. A gesture the platform delivered no touch event for exits 1 and says so.
+- `press` names a Gesture Handler long press as what a held press goes to ("held 800 ms, it goes
+  to gs-long (longPress)"), not as "a drag".
+
+### route
+- expo-router's root navigator is named by its type (`stack`), from the navigator view's full state,
+  not "unknown".
+
 ## 0.1.0-canary.42
 
 ### perf

@@ -597,6 +597,14 @@ async function main() {
       };
       const lookBefore = look(joined0);
       const frameBefore = lookBefore.frame;
+      // A finger off screen is never delivered (iOS drops it, Android the whole gesture): refuse.
+      const sc = m0.result && m0.result.screen;
+      if (sc && sc.w > 0 && sc.h > 0) {
+        for (const st of spec.strokes || []) {
+          const off = (st.points || []).find((p) => !(p.x >= 0 && p.y >= 0 && p.x <= sc.w && p.y <= sc.h));
+          if (off) throw refusal(`a finger would be off screen at ${r1(off.x)},${r1(off.y)} (the screen is ${r1(sc.w)}×${r1(sc.h)}): no touch there reaches the app. Move it (--at) or make it smaller (--span).`, { status: 'off-screen', at: { x: off.x, y: off.y } });
+        }
+      }
       // The gesture, then the device itself waits until nothing on screen moves (a fling, a pager
       // snapping, a transition, a re-render) and reads the scroll views at release and at rest.
       const tags = before.map((b) => b.tag).filter((t) => Number.isInteger(t) && t > 0);
@@ -605,6 +613,8 @@ async function main() {
       const res = await query({ port, device: d, cmd: 'gesture', params: { ...spec, label, settle: { maxMs: 3000, quietMs: 130, scroll: tags } }, waitMs: Math.max(waitMs, 15000) });
       const r = res.result || {};
       if (r.ok !== true) throw new Error(r.error || res.error || 'gesture failed');
+      // Nothing was delivered: whatever the read after shows, no finger touched the app.
+      if (r.events === 0) process.exitCode = 1;
       const settle = r.settle || {};
       const at = (list) => (list || []);
       const pickOffset = (list, b) => {
@@ -634,6 +644,7 @@ async function main() {
       const rate = r.gesture.durationMs > 0 ? Math.round((r.gesture.events / r.gesture.durationMs) * 1000) : 0;
       const display = r.gesture.refreshHz ? ` · display ${r.gesture.refreshHz} Hz, finger sampled at ${r.gesture.sampleHz} Hz` : '';
       const lines = [`${r.device} · ${what} · ${r.gesture.durationMs} ms, ${r.gesture.events} touch events (${rate}/s) over ${r.gesture.frames} frames${display}`];
+      if (r.gesture.events === 0) lines.push(c.yellow('  no touch event was delivered: the app saw nothing of this gesture'));
       for (const s of r.scroll) {
         if (s.gone) {
           lines.push(c.yellow(`  ${s.id || 'the scroll view'} is gone after the gesture: the screen changed (it navigated, or popped)`));
@@ -735,11 +746,21 @@ async function main() {
     if (cmd === 'pinch') {
       const id = positionals[1] || o.testID;
       const area = await areaOf(id);
-      const center = o.at ? gestures.point(o.at, '--at') : area.at;
+      const center = { ...(o.at ? gestures.point(o.at, '--at') : area.at) };
       // Android's ScaleGestureDetector ignores fingers closer than about 27 mm (~170 dp): start and
       // end at least 180 apart unless --span says otherwise.
       const scaleArg = num(o.scale, '--scale', 2);
-      const span = num(o.span, '--span', Math.max(180 / Math.min(1, scaleArg), Math.min(area.rect.w, area.rect.h) * 0.45));
+      let span = num(o.span, '--span', Math.max(180 / Math.min(1, scaleArg), Math.min(area.rect.w, area.rect.h) * 0.45));
+      // The default places both fingers on screen: the middle moves along the element's visible part
+      // (a box at the screen's edge), then the span shrinks. An explicit --at or --span is played as
+      // given (refused when a finger would be off screen).
+      const sc = !o.at && o.span === undefined ? (await ask('layers', { at: { x: 1, y: 1 } })).result?.screen : null;
+      if (sc && sc.w > 0 && !o.rotate) {
+        const half = (span * Math.max(1, scaleArg)) / 2;
+        const lo = Math.max(half + 1, area.rect.x), hi = Math.min(sc.w - half - 1, area.rect.x + area.rect.w);
+        if (lo <= hi) center.x = Math.min(Math.max(center.x, lo), hi);
+        else span = Math.max(20, (2 * (Math.min(center.x, sc.w - center.x) - 1)) / Math.max(1, scaleArg));
+      }
       const spec = gestures.pinch(center, { scale: num(o.scale, '--scale', 2), span, rotate: num(o.rotate, '--rotate', 0), duration: num(o.duration, '--duration', 400), ease: o.ease || 'ease-in-out' });
       const r = await play(spec, { target: id });
       if (o.json) return console.log(JSON.stringify({ ...r, spec }, null, 2));
@@ -932,7 +953,7 @@ async function main() {
       if (o.json) return console.log(JSON.stringify(r, null, 2));
       const { c } = format;
       const lines = [`${r.device} · ${o.cancel ? 'pressed and cancelled' : 'pressed'} ${c.cyan(id || '')} at ${Math.round(at.x * 10) / 10},${Math.round(at.y * 10) / 10} ${r.up && typeof r.up.heldMs === 'number' ? `for ${r.up.heldMs} ms` : r.up && r.up.replaced ? '(replaced before it lifted)' : ''}${drag ? `, dragged to ${drag.x},${drag.y}` : ''} · native touch on ${r.down.view || r.down.window}`];
-      lines.push(...layersFmt.touchLines(r.prediction, c));
+      lines.push(...layersFmt.touchLines(r.prediction, c, { holdMs: r.up && typeof r.up.heldMs === 'number' ? r.up.heldMs : hold }));
       if (r.verdict.responders.length) lines.push(`Responder while held: ${c.bold(r.verdict.responders.join(', '))}`);
       else if (!r.responderObservable) lines.push(c.dim(`Responder while held: not readable for ${id} (only Pressable / Touchable* expose it; a plain View responder does not). Judge by the style changes below.`));
       if (r.stylesSkipped) lines.push(c.dim(`Styles not read: trace ${r.stylesSkipped.join(', ')} is recording (reads would take the UI thread); read the changes from its dump.`));
