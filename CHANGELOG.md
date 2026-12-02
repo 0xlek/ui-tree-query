@@ -5,6 +5,14 @@ the canary.21 audit (A = bug, B = feature, C = gestures).
 
 ## Unreleased
 
+- `uitq run`: Metro watches only the module's copy in the shadow, not the whole shadow. Two runs of
+  one project (iOS and Android) share it, and the other platform's build writing there made Metro
+  refresh the app mid-test; its "Refreshing…" window then took the touches.
+- The fixture installs with plain `npm ci` (react-dom pinned to react's 19.3.0); lock files point at
+  registry.npmjs.org.
+- docs/TESTING.md: where `uitq` comes from, separate terminals for the long-running commands, the
+  root `npm ci`, UITQ_HOME for a second server, the expected counts. `UITQ_CLI` runs the suite with
+  an installed CLI.
 - Regression suite, second batch: vis (SVG geometry, rounded clip, styles), scr, stk, ax, dm, gest,
   sheet (29 checks on Android, 28 on iOS). A mode that opens under a crash screen is reported once;
   the bottom-sheet library's own iOS remount crash (bug AB) is a SKIP with the reason.

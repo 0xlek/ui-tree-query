@@ -21,7 +21,8 @@ if (platform !== 'ios' && platform !== 'android') {
 }
 const only = new Set(process.argv.slice(3));
 const DEVICE = process.env.DEVICE || `stress,${platform}`;
-const CLI = path.join(__dirname, '..', 'packages', 'ui-tree-query-cli', 'bin', 'uitq.js');
+// This repository's CLI, or an installed one (UITQ_CLI=$(which uitq)).
+const CLI = process.env.UITQ_CLI || path.join(__dirname, '..', 'packages', 'ui-tree-query-cli', 'bin', 'uitq.js');
 
 let failures = 0, passes = 0;
 function check(name, fn) {

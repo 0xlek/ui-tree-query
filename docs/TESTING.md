@@ -15,13 +15,25 @@ CI (`.github/workflows/ci.yml`) runs `npm test` on Linux for every push and pull
 
 ## Running the regression fixture
 
+You need `uitq`: either install the published CLI (see the README's quick start, including the `~/.npmrc` registry line), or use this repository's after `npm ci` at the root (`node packages/ui-tree-query-cli/bin/uitq.js`, version 0.1.0). The test script uses the repository's CLI; set `UITQ_CLI=$(which uitq)` to test an installed one instead.
+
 ```sh
-uitq serve --port 8348 &
-cd fixtures/stress && npm install
-uitq run ios     --target <simulator UDID> --metro-port 8094 --port 8348 --label stress
-uitq run android --target <AVD name>       --metro-port 8110 --port 8348 --label stress
-cd ../.. && PORT=8348 node scripts/test-fixtures.js ios && PORT=8348 node scripts/test-fixtures.js android
+npm ci                                            # at the repository root (the script needs the CLI's dependencies)
+(cd fixtures/stress && npm ci)
+
+# terminal 1: the server (one per machine; for a second one, give it its own UITQ_HOME, e.g. UITQ_HOME=~/.uitq-qa)
+uitq serve --port 8348
+
+# terminal 2 and 3: each `uitq run` keeps running (it serves Metro) until Ctrl+C
+cd fixtures/stress && uitq run ios     --target <simulator UDID> --metro-port 8094 --port 8348 --label stress
+cd fixtures/stress && uitq run android --target <AVD name>       --metro-port 8110 --port 8348 --label stress
+
+# terminal 4, once both printed "uitq run: launched …"
+PORT=8348 node scripts/test-fixtures.js ios
+PORT=8348 node scripts/test-fixtures.js android
 ```
+
+Expected: every check passes (29 on Android, 28 on iOS) on a freshly launched app.
 
 - The fixture app has no uitq in its `package.json`. `uitq run` injects it, which also exercises the zero-trace path.
 - Start from a freshly launched app (relaunch it between full runs).

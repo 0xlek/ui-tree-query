@@ -208,7 +208,9 @@ function adapt(config) {
   resolver.extraNodeModules = { ...(resolver.extraNodeModules || {}),
     '@0xlek/ui-tree-query': path.join(shadow, 'node_modules', '@0xlek', 'ui-tree-query'),
     '@0xlek/uitq-noop': path.join(shadow, 'node_modules', '@0xlek', 'uitq-noop') };
-  return { ...config, projectRoot: project, watchFolders: [...new Set([...(config.watchFolders || []), shadow])], resolver, transformer };
+  // Only the module's copies: the rest of the shadow is build output (ios/, android/, generated files)
+  // that another platform's build writes while this Metro runs, which would make it refresh the app.
+  return { ...config, projectRoot: project, watchFolders: [...new Set([...(config.watchFolders || []), path.join(shadow, 'node_modules', '@0xlek')])], resolver, transformer };
 }
 ${metroOwn ? `const own = require(${JSON.stringify(metroOwn)});
 module.exports = typeof own === 'function' ? async (...a) => adapt(await own(...a)) : own && typeof own.then === 'function' ? own.then(adapt) : adapt(own);` : `module.exports = adapt(require('expo/metro-config').getDefaultConfig(project));`}

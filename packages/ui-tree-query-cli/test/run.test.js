@@ -63,7 +63,7 @@ test('uitq run builds a shadow project and writes nothing to the project', () =>
     // babel plugin comes from a transformer wrapper.
     assert.ok(!fs.existsSync(path.join(shadow, 'babel.config.js')));
     const metro = fs.readFileSync(path.join(shadow, 'metro.config.js'), 'utf8');
-    assert.match(metro, /projectRoot: project, watchFolders: \[\.\.\.new Set\(\[\.\.\.\(config\.watchFolders \|\| \[\]\), shadow\]\)\]/);
+    assert.match(metro, /projectRoot: project, watchFolders: \[\.\.\.new Set\(\[\.\.\.\(config\.watchFolders \|\| \[\]\), path\.join\(shadow, 'node_modules', '@0xlek'\)\]\)\]/);
     assert.match(metro, /babelTransformerPath = wrapper/);
     assert.match(metro, /'@0xlek\/ui-tree-query': path\.join\(shadow, 'node_modules', '@0xlek', 'ui-tree-query'\)/);
     // node_modules: the project's packages linked, the module and uitq-noop copied (not linked).
