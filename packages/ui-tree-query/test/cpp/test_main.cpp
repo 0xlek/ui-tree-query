@@ -758,6 +758,19 @@ TEST(a_cover_without_a_test_id_is_named_by_the_first_one_inside) {
   CHECK(f3.dump().find("near") == std::string::npos);
 }
 
+TEST(squeezed_leaves_out_the_logbox_toast) {
+  // fair-toucan (iPhone): check listed the LogBox toast's truncated message as an app problem.
+  std::string tm = R"(,"textMetrics":{"natural":{"w":400,"h":20},"wrapped":{"w":118,"h":80},"lines":4,"truncated":true})";
+  std::string native = window(nv(9, 0, 0, 390, 844, "", nv(11, 10, 700, 300, 20, tm) + "," + nv(12, 10, 760, 300, 20, tm)), 390, 844);
+  std::string r = react({fiber(-1, 3, nullptr, 0, "null"), fiber(0, 5, "RCTView", 9, "{}", arr4(0, 0, 390, 844)),
+                         fiber(1, 5, "RCTText", 11, R"({"testID":"app-label"})", arr4(10, 700, 300, 20)),
+                         fiber(1, 0, "LogBoxNotification", 0, "{}"),
+                         fiber(3, 5, "RCTText", 12, R"({"testID":"toast-message"})", arr4(10, 760, 300, 20))});
+  Json f = query("squeezed", R"({"visibleOnly":false})", native, r);
+  CHECK(find(*f.get("nodes"), "app-label") != nullptr);
+  CHECK(find(*f.get("nodes"), "toast-message") == nullptr);
+}
+
 TEST(text_nobody_can_read_is_invisible_text) {
   // finance-sample's dm-native-text: drawn with alpha 0; a label the colour of the card under it; and
   // a normal one.

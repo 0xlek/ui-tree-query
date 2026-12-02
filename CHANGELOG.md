@@ -3,6 +3,13 @@
 User-visible changes of @0xlek/ui-tree-query and @0xlek/ui-tree-query-cli, newest first. IDs refer to
 the canary.21 audit (A = bug, B = feature, C = gestures).
 
+## 0.1.0-canary.78
+
+- `styles` explains fonts the system text size made smaller too ("system text size ×0.82"); only
+  sizes above default were explained.
+- `squeezed` (and `check`) leave out React Native's dev overlay: the LogBox toast's message and views
+  are not the app's layout.
+
 ## 0.1.0-canary.77
 
 - `tap` refuses an element under React Native's LogBox toast whose container takes the touches (wider

@@ -376,15 +376,19 @@ function styles(res, { diffsOnly = false } = {}) {
     };
     // A font size the system's text size setting scaled (allowFontScaling): said, so it is not taken for a mismatch.
     const fontScale = num(obj(obj(res).result).fontScale);
-    const scaled = (k) => k === 'text.fontSize' && fontScale && fontScale > 1 && num(react[k]) && num(native[k]) &&
-      native[k] / react[k] > 1.001 && native[k] / react[k] <= fontScale + 0.05;
+    // Larger or smaller than default (a phone set to small text scales fonts down, ×0.82).
+    const scaled = (k) => {
+      if (k !== 'text.fontSize' || !fontScale || Math.abs(fontScale - 1) < 0.01 || !num(react[k]) || !num(native[k])) return false;
+      const ratio = native[k] / react[k];
+      return fontScale > 1 ? ratio > 1.001 && ratio <= fontScale + 0.05 : ratio < 0.999 && ratio >= fontScale - 0.05;
+    };
     // Well under the system's size: capped (maxFontSizeMultiplier). Android scales large sizes a little
     // less than its setting (nonlinear from Android 14), so only a clear gap counts as a cap.
     const r2 = (v) => Math.round(v * 100) / 100;
     // The cap is read back from whole pixels (19.2 dp is 51 px at density 2.625, read as 19.43): to the
     // nearest 0.05, as maxFontSizeMultiplier values are written.
     const r05 = (v) => Math.round(v * 20) / 20;
-    const scaleNote = (ratio) => ratio < 0.9 * fontScale
+    const scaleNote = (ratio) => fontScale > 1 && ratio < 0.9 * fontScale
       ? ` (system text size ×${r2(fontScale)}, capped at ×${r05(ratio)} by maxFontSizeMultiplier)`
       : ` (system text size ×${r2(ratio)})`;
     const rows = keys.map((k) => [

@@ -182,3 +182,11 @@ test('styles: a capped font scale read back from whole pixels is said to the nea
   const res = { device: 'android-x', result: { fontScale: 1.5, nodes: [{ testID: 'ax-capped', react: { text: { fontSize: 16 } }, native: { text: { fontSize: 19.43 } }, diffs: [{ prop: 'text.fontSize' }] }] } };
   assert.match(format.styles(res), /capped at ×1\.2 by maxFontSizeMultiplier/);
 });
+
+test('styles: a system text size below default explains the smaller fonts', () => {
+  // fair-toucan's iPhone at fontScale 0.823: 16 drawn as 13.17.
+  const res = { device: 'ios-x', result: { fontScale: 0.823, nodes: [{ testID: 'ax-scaled', react: { text: { fontSize: 16 } }, native: { text: { fontSize: 13.17 } }, diffs: [{ prop: 'text.fontSize' }] }] } };
+  const out = format.styles(res);
+  assert.match(out, /\(system text size ×0\.82\)/);
+  assert.doesNotMatch(out, /capped/);
+});

@@ -2622,6 +2622,8 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
     }
     std::string verdict = *str(fit.get("verdict"));
     if (cmd == "squeezed" && (verdict == "fits" || verdict == "not-judged" || (verdict == "wraps" && !wraps))) continue;
+    // React Native's dev overlay (the LogBox toast's message and views) is not the app's layout.
+    if (cmd == "squeezed" && rn.get("devOverlay")) continue;
 
     Json j = Json::object();
     for (const char *k : {"tag", "type", "testID", "text", "pressState"}) {
