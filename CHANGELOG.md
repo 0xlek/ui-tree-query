@@ -3,6 +3,12 @@
 User-visible changes of @0xlek/ui-tree-query and @0xlek/ui-tree-query-cli, newest first. IDs refer to
 the canary.21 audit (A = bug, B = feature, C = gestures).
 
+## 0.1.0-canary.74
+
+- `uitq startup --compare`: a change counts only beyond twice the runs' spread and at least 5 % of
+  the before value (a tight set against a noisier one gave a false "slower" for identical code). It
+  shows each set's host load and warns when they differ a lot. Host-only: no app rebuild needed.
+
 ## 0.1.0-canary.73
 
 - `uitq startup`: the app counts the views each React commit creates.

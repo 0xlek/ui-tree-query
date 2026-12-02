@@ -354,8 +354,9 @@ Json compare(const Json &before, const Json &after) {
       r.set("change", Json::number(r1(d)));
       if (a[key].first > 0) r.set("changeShare", Json::number(std::round(d / a[key].first * 1000) / 1000));
       // Within the runs' own spread: not a change that these runs can show.
+      // Beyond twice the runs' spread and 5 % of the value: a few runs on a busy host shift a few % alone.
       double noise = std::max({a[key].second, b[key].second, 0.02 * std::fabs(a[key].first)});
-      r.set("beyondNoise", Json::boolean(std::fabs(d) > 2 * noise && std::fabs(d) >= 5));
+      r.set("beyondNoise", Json::boolean(std::fabs(d) > std::max(2 * noise, 0.05 * std::fabs(a[key].first)) && std::fabs(d) >= 5));
       rows.push(std::move(r));
     }
     out.set(list, std::move(rows));
@@ -363,10 +364,31 @@ Json compare(const Json &before, const Json &after) {
   for (auto [name, rep] : {std::pair<const char *, const Json *>{"failedBefore", &before}, {"failedAfter", &after}}) {
     if (auto f = num(rep->get("failed")); f && *f > 0) out.set(name, Json::number(*f));
   }
+  // The host's load in each set: timings move with it.
+  auto loadOf = [](const Json &rep) -> std::optional<double> {
+    std::vector<double> l;
+    if (const Json *runs = rep.get("perRun"); runs && runs->isArr()) {
+      for (auto &x : runs->a) {
+        bool warm = x.get("warmup") && x.get("warmup")->t == Json::T::Bool && x.get("warmup")->b;
+        if (auto v = num(x.get("load")); v && !warm) l.push_back(*v);
+      }
+    }
+    if (l.empty()) return std::nullopt;
+    return quantile(l, 0.5);
+  };
+  auto la = loadOf(before), lb = loadOf(after);
+  if (la && lb) {
+    out.set("loadBefore", Json::number(r1(*la)));
+    out.set("loadAfter", Json::number(r1(*lb)));
+    double lo = std::min(*la, *lb), hi = std::max(*la, *lb);
+    if (hi > 1.5 * std::max(lo, 1.0)) out.set("loadDiffers", Json::boolean(true));
+  }
   auto ra = medians(before, "milestones", "at"), rb = medians(after, "milestones", "at");
   if (ra.count("ready") && rb.count("ready")) {
     double d = rb["ready"].first - ra["ready"].first, noise = std::max({ra["ready"].second, rb["ready"].second, 0.02 * ra["ready"].first});
-    out.set("verdict", Json::string(std::fabs(d) <= 2 * noise || std::fabs(d) < 5 ? "within noise" : d < 0 ? "faster" : "slower"));
+    double needed = std::max({2 * noise, 0.05 * ra["ready"].first, 5.0});
+    out.set("verdict", Json::string(std::fabs(d) <= needed ? "within noise" : d < 0 ? "faster" : "slower"));
+    out.set("readyNeeded", Json::number(r1(needed)));
     out.set("readyChange", Json::number(r1(d)));
   }
   return out;

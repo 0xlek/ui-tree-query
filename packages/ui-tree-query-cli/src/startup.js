@@ -105,6 +105,8 @@ function format(saved, c) {
 
 function formatCompare(cmp, a, b, c) {
   const lines = [`startup · ${a} → ${b} · ${cmp.verdict ? c.bold(cmp.verdict) : 'no ready in both'}${typeof cmp.readyChange === 'number' ? ` (ready ${cmp.readyChange > 0 ? '+' : ''}${ms(cmp.readyChange)} ms)` : ''}`];
+  if (typeof cmp.loadBefore === 'number') lines.push((cmp.loadDiffers ? c.yellow : c.dim)(`host load ${cmp.loadBefore} → ${cmp.loadAfter}${cmp.loadDiffers ? ': very different, timings may have moved with it; run both on a similar load' : ''}`));
+  if (typeof cmp.readyNeeded === 'number' && cmp.verdict === 'within noise') lines.push(c.dim(`a change needs more than ${ms(cmp.readyNeeded)} ms here (twice the runs' spread, at least 5 % of ready) to count`));
   if (cmp.failedAfter) lines.push(c.red(`${cmp.failedAfter} run${cmp.failedAfter === 1 ? '' : 's'} of ${b} failed (a fatal error on screen): the change breaks startup.`));
   if (cmp.failedBefore) lines.push(c.yellow(`${cmp.failedBefore} run${cmp.failedBefore === 1 ? '' : 's'} of ${a} failed.`));
   for (const [title, list] of [['MILESTONE', cmp.milestones], ['PHASE', cmp.phases]]) {

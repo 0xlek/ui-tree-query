@@ -6263,6 +6263,23 @@ TEST(startup_compare_says_faster_only_beyond_the_runs_spread) {
   CHECK_EQ(str(ab.get("verdict")), "faster");
   CHECK_EQ(num(ab.get("readyChange")), -300);
   CHECK_EQ(str(uitq::startup::compare(ra, rc).get("verdict")), "within noise");
+  // lib-test's false regression: a tight set (2540-2575) then a noisier one, +128 ms (5 %) with the
+  // same code; and the host's load very different between the two.
+  auto set = [](std::vector<double> lasts, double load) {
+    std::vector<Json> v;
+    int k = 0;
+    for (double last : lasts) {
+      std::string rec = R"({"now":)" + std::to_string(last + 3000) + R"(,"marks":{"processStart":0},"mounts":[)" + std::to_string(last - 500) + "," + std::to_string(last) + "]}";
+      v.push_back(Json::parse(R"({"run":)" + std::to_string(++k) + R"(,"load":)" + std::to_string(load) + R"(,"record":)" + rec + "}"));
+    }
+    return uitq::startup::analyze(v);
+  };
+  Json t1 = set({2540, 2550, 2560, 2565, 2575}, 20.6), u1 = set({2506, 2650, 2690, 2760, 2779}, 9);
+  Json tu = uitq::startup::compare(t1, u1);
+  CHECK_EQ(str(tu.get("verdict")), "within noise");
+  CHECK(tu.get("loadDiffers") && tu.get("loadDiffers")->b);
+  // A real +400 ms stays slower.
+  CHECK_EQ(str(uitq::startup::compare(t1, set({2940, 2950, 2960, 2965, 2975}, 20)).get("verdict")), "slower");
 }
 
 int main() {
