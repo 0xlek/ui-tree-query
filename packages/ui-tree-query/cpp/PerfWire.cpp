@@ -197,6 +197,11 @@ Json toJson(const Chunk &c) {
     if (rc.truncated) e.set("x", Json::boolean(true));
     if (rc.dev) e.set("dv", Json::boolean(true));
     if (rc.devOnly) e.set("dvo", Json::boolean(true));
+    if (!rc.devTags.empty()) {
+      Json dt = Json::array();
+      for (int t : rc.devTags) dt.push(num(double(t)));
+      e.set("dt", std::move(dt));
+    }
     if (!rc.origins.empty()) {
       Json og = Json::array();
       for (auto &x : rc.origins) og.push(Json::string(x));
@@ -259,6 +264,7 @@ Chunk chunkFromJson(const Json &o) {
     rc.truncated = getBool(e, "x");
     rc.dev = getBool(e, "dv");
     rc.devOnly = getBool(e, "dvo");
+    for (auto &x : getArr(e, "dt")) if (x.isNum() && x.n > 0 && x.n < 2e9 && rc.devTags.size() < 400) rc.devTags.push_back(int(x.n));
     for (auto &x : getArr(e, "o")) {
       if (x.isStr()) rc.origins.push_back(x.s);
     }

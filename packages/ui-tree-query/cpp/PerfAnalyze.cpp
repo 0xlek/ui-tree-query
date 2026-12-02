@@ -222,42 +222,41 @@ std::string causeText(const Agg &a) {
 } // namespace
 
 Json analyze(const Session &s) {
-  // React Native's dev-only LogBox surface (its error inspector, a root of its own): left out.
-  // A React commit where only LogBox rendered (its toast in the app's root) goes with its record.
-  std::set<int> devSurfaces;
-  std::set<size_t> devCommits;
+  // React Native's dev-only LogBox: its inspector's surface (a root of its own) and its toast's views
+  // in the app's root are left out. Surfaces and view tags are reused after a restart or reload, so
+  // each is known within its app process only.
+  auto epochOf = [&](double t) {
+    int ep = 0;
+    for (auto &r : s.restarts) if (r.t <= t) ep++;
+    return ep;
+  };
+  std::set<std::pair<int, int>> devSurfaces, devTags;
+  bool dev = false;
   for (auto &rc : s.renders) {
-    if (rc.dev && rc.surface >= 0) devSurfaces.insert(rc.surface);
-    if (!rc.devOnly) continue;
-    long best = -1;
-    for (size_t i = 0; i < s.commits.size(); i++) {
-      const Commit &c = s.commits[i];
-      if (c.source != 1 || c.t0 > rc.t || rc.t - c.t0 > kRecordAfterCommitMs || (rc.surface >= 0 && c.surface != rc.surface)) continue;
-      if (best < 0 || c.t0 > s.commits[(size_t)best].t0) best = (long)i;
-    }
-    if (best >= 0) devCommits.insert((size_t)best);
+    int ep = epochOf(rc.t);
+    if (rc.dev && rc.surface >= 0) devSurfaces.insert({ep, rc.surface});
+    for (int t : rc.devTags) devTags.insert({ep, t});
+    dev = dev || rc.dev || rc.devOnly || !rc.devTags.empty();
   }
-  if (!devSurfaces.empty() || !devCommits.empty() || std::any_of(s.renders.begin(), s.renders.end(), [](const RenderCommit &rc) { return rc.devOnly; })) {
+  if (dev) {
     Session app = s;
     app.commits.clear();
-    // Views a dropped commit created (LogBox's toast): later commits that only change those are LogBox's too.
-    std::set<int> devTags;
-    std::vector<size_t> order(s.commits.size());
-    for (size_t i = 0; i < order.size(); i++) order[i] = i;
-    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return s.commits[a].t0 < s.commits[b].t0; });
-    std::set<size_t> dropped;
-    for (size_t i : order) {
-      const Commit &c = s.commits[i];
-      bool onlyDev = !devTags.empty() && !c.mutations.empty() &&
-                     std::all_of(c.mutations.begin(), c.mutations.end(), [&](const Mutation &m) { return devTags.count(m.tag) > 0; });
-      if (!devSurfaces.count(c.surface) && !devCommits.count(i) && !onlyDev) continue;
-      dropped.insert(i);
-      for (auto &m : c.mutations) if (m.type == 1) devTags.insert(m.tag);
+    for (auto &c : s.commits) {
+      int ep = epochOf(c.t0);
+      if (devSurfaces.count({ep, c.surface})) continue;
+      Commit k = c;
+      k.mutations.erase(std::remove_if(k.mutations.begin(), k.mutations.end(), [&](const Mutation &m) { return devTags.count({ep, m.tag}) > 0; }),
+                        k.mutations.end());
+      if (!c.mutations.empty() && k.mutations.empty()) continue;  // only LogBox's views changed
+      app.commits.push_back(std::move(k));
     }
-    for (size_t i = 0; i < s.commits.size(); i++) {
-      if (!dropped.count(i)) app.commits.push_back(s.commits[i]);
+    app.renders.clear();
+    for (auto &rc : s.renders) {
+      if (rc.dev || rc.devOnly || devSurfaces.count({epochOf(rc.t), rc.surface})) continue;
+      RenderCommit k = rc;
+      k.devTags.clear();
+      app.renders.push_back(std::move(k));
     }
-    app.renders.erase(std::remove_if(app.renders.begin(), app.renders.end(), [&](const RenderCommit &rc) { return rc.dev || rc.devOnly || devSurfaces.count(rc.surface) > 0; }), app.renders.end());
     return analyze(app);
   }
   Json out = Json::object();

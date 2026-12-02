@@ -577,14 +577,26 @@ std::string route(Walker &w, std::vector<jsi::Object> &roots) {
         }
         return true;
       };
+      // Routers that keep the type to themselves (expo-router's bundled React Navigation): named by
+      // the view that draws the state (NativeStackView: a stack).
+      std::string viewName;
       auto typed = [&](const jsi::Object &f, int, long, long) {
         jsi::Value st = w.read(w.read(f, n.memoizedProps), stateK);
-        jsi::Value t = isState(st) ? w.read(st, n.type) : jsi::Value::undefined();
-        if (!t.isString() || !sameRoutes(st)) return true;
-        type = std::move(t);
-        return false;
+        if (!isState(st) || !sameRoutes(st)) return true;
+        jsi::Value t = w.read(st, n.type);
+        if (t.isString()) {
+          type = std::move(t);
+          return false;
+        }
+        if (viewName.empty()) viewName = w.name(w.read(f, n.type), 0).value_or("");
+        return true;
       };
       if (w.visit(roots, false, typed) == Walker::Visit::Cycle) w.visit(roots, true, typed);
+      if (!type.isString()) {
+        auto has = [&](const char *k) { return viewName.find(k) != std::string::npos; };
+        std::string guess = has("Stack") ? "stack" : has("Tab") ? "tab" : has("Drawer") ? "drawer" : "";
+        if (!guess.empty()) type = jsi::String::createFromUtf8(rt, guess);
+      }
     }
     nav.set("type", Json::string(type.isString() ? w.text(type) : "unknown"));
     nav.set("index", index ? Json::number(double(*index)) : Json());

@@ -320,6 +320,16 @@ static void routeState() {
   )JS");
   Json r2 = e2.act(R"({"action":"route"})");
   CHECK(str(r2.get("navigators")->a[0].get("type")) == "stack");
+  // No state carries its type (the router keeps it): named by the view that draws it.
+  Env e3;
+  e3.eval(R"JS(
+    var bare = { index: 0, routes: [{ name: '(tabs)', key: 't' }, { name: 'stress', key: 's' }] };
+    function NativeStackView() {}
+    var root = link(fiber(3, null, null), fiber(0, NativeStackView, { state: bare }));
+    globalThis.__REACT_DEVTOOLS_GLOBAL_HOOK__ = hookWith({ current: root });
+  )JS");
+  Json r3 = e3.act(R"({"action":"route"})");
+  CHECK(str(r3.get("navigators")->a[0].get("type")) == "stack");
 }
 
 static void perfRecordsWhyComponentsRendered() {
@@ -473,7 +483,7 @@ static void perfMarksReactNativesLogBoxSurface() {
     var deep = rootWith({ internal_excludeLogBox: true }); deep.current.alternate.child = deep.current.child;
     // The app's root where only LogBox's toast mounted.
     var toastApp = mk(0, named('AppContainer'), {}), toastOld = mk(0, toastApp.type, {}); toastApp.alternate = toastOld;
-    link(toastApp, mk(0, named('LogBoxNotificationContainer'), {}));
+    link(toastApp, link(mk(0, named('LogBoxNotificationContainer'), {}), link(host('RCTView', 70, {}), host('RCTView', 71, {}))));
     var toastRoot = mk(3, null, null); toastRoot.alternate = mk(3, null, null); toastRoot.child = toastApp; toastRoot.alternate.child = toastOld;
     var toast = { current: toastRoot };
   )JS");
@@ -486,6 +496,7 @@ static void perfMarksReactNativesLogBoxSurface() {
   if (s.renders.size() == 4) {
     CHECK(s.renders[0].dev && !s.renders[1].dev && s.renders[2].dev && !s.renders[3].dev);
     CHECK(!s.renders[1].devOnly && s.renders[3].devOnly);
+    CHECK(s.renders[3].devTags == std::vector<int>({70, 71}));
   }
   uitq::perf::end();
 }

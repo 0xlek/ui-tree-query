@@ -3,6 +3,22 @@
 User-visible changes of @0xlek/ui-tree-query and @0xlek/ui-tree-query-cli, newest first. IDs refer to
 the canary.21 audit (A = bug, B = feature, C = gestures).
 
+## 0.1.0-canary.45
+
+### perf
+- LogBox's toast is left out by its own views: the recorder names them, and the report drops their
+  changes from every commit (and commits that change nothing else). canary.44 matched the toast's
+  record to a commit by time, which after an app restart could take the app's own first commit,
+  and all the app's later commits with it. Surfaces and view tags count per app process (they are
+  reused after a restart).
+
+### route
+- A navigator whose state carries no type (expo-router's bundled React Navigation) is named by the
+  view that draws it (NativeStackView: `stack`).
+
+### gestures
+- `pinch` prints its scale rounded to three places.
+
 ## 0.1.0-canary.44
 
 ### perf

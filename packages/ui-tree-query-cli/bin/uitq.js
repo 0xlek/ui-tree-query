@@ -662,7 +662,7 @@ async function main() {
       if (r.frame && r.frame.before && r.frame.after) {
         const b = r.frame.before, a = r.frame.after;
         const moved = [b.x - a.x, b.y - a.y, b.w - a.w, b.h - a.h].some((v) => Math.abs(v) >= 0.5);
-        if (moved || scale) lines.push(`  frame ${r1(b.x)},${r1(b.y)} ${r1(b.w)}×${r1(b.h)} → ${r1(a.x)},${r1(a.y)} ${r1(a.w)}×${r1(a.h)}${scale && b.w ? ` (scale ${r1((a.w / b.w) * 100) / 100})` : ''}`);
+        if (moved || scale) lines.push(`  frame ${r1(b.x)},${r1(b.y)} ${r1(b.w)}×${r1(b.h)} → ${r1(a.x)},${r1(a.y)} ${r1(a.w)}×${r1(a.h)}${scale && b.w ? ` (scale ${Math.round((a.w / b.w) * 1000) / 1000})` : ''}`);
       }
       // Who took it, as the platform recorded it while the fingers moved.
       const recs = r.gesture.recognizers || [];

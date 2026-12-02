@@ -179,6 +179,25 @@ class Recorder {
   }
 
   // The nearest host views under a component (their native tags), bounded.
+  // Every host view inside (capped): a LogBox subtree's views, left out of the app's.
+  void allHosts(const jsi::Value &f, std::vector<int> &out) {
+    std::vector<jsi::Value> stack;
+    jsi::Value c = read(f, n_.child);
+    if (c.isObject()) stack.push_back(std::move(c));
+    for (size_t visited = 0; !stack.empty() && out.size() < 400 && visited < 2000; visited++) {
+      jsi::Value x = std::move(stack.back());
+      stack.pop_back();
+      jsi::Value sib = read(x, n_.sibling);
+      if (sib.isObject()) stack.push_back(std::move(sib));
+      if (num(read(x, n_.tag)) == 5) {
+        int t = num(read(read(read(x, n_.stateNode), n_.canonical), n_.nativeTag));
+        if (t > 0) out.push_back(t);
+      }
+      jsi::Value ch = read(x, n_.child);
+      if (ch.isObject()) stack.push_back(std::move(ch));
+    }
+  }
+
   std::vector<int> hosts(const jsi::Value &f) {
     std::vector<int> out;
     std::vector<jsi::Value> stack;
@@ -316,7 +335,10 @@ class Recorder {
         if (type.empty()) type = "Anonymous";
         // React Native's dev-only LogBox (its inspector opens over the app on an error): not the app's.
         if (type.rfind("LogBox", 0) == 0) {
-          if (!alt.isObject() || (num(read(f, n_.flags), 0) & 1)) logBoxWorked = true;
+          if (!alt.isObject() || (num(read(f, n_.flags), 0) & 1)) {
+            logBoxWorked = true;
+            allHosts(f, rc.devTags);
+          }
           continue;
         }
         // React Native's own components are passed through: their renders belong to the app's

@@ -1742,9 +1742,11 @@ TEST(perf_wire_carries_the_names_of_the_views_on_screen) {
     rc.t = 5; rc.surface = 21; rc.dev = true;
     pf::RenderCommit only;
     only.devOnly = true;
+    only.devTags = {900, 901};
     d.renders = {rc, pf::RenderCommit{}, only};
     pf::Chunk db = pf::chunkFromJson(Json::parse(pf::toJson(d).dump()));
     CHECK(db.renders.size() == 3 && db.renders[0].dev && !db.renders[1].dev && db.renders[2].devOnly && !db.renders[0].devOnly);
+    CHECK(db.renders.size() == 3 && db.renders[2].devTags == std::vector<int>({900, 901}) && db.renders[0].devTags.empty());
   }
   // After a restart the new process's snapshot wins (tags are reused).
   pf::Chunk r = c;
@@ -2705,6 +2707,7 @@ TEST(perf_leaves_react_natives_logbox_surface_out) {
   s.commits.push_back(toast);
   pf::RenderCommit trc;
   trc.t = 202; trc.surface = 11; trc.devOnly = true;
+  for (int k = 0; k < 11; k++) trc.devTags.push_back(900 + k);  // the recorder names LogBox's views
   s.renders.push_back(trc);
   // Then the toast's own views move (an animation commit on the app's surface): LogBox's too.
   pf::Commit slide;
@@ -2719,6 +2722,27 @@ TEST(perf_leaves_react_natives_logbox_surface_out) {
   if (iv && iv->a.size() == 1) {
     CHECK_EQ(num(iv->a[0].get("commits")), 1);
     CHECK(at(&iv->a[0], {"mutations", "create"}) == nullptr);
+  }
+  // The app restarts: surface 21 and tag 900 are the new process's own views now, and a tap there is the app's.
+  s.stop = 4000;
+  s.restarts = {{1000, 300, "restart"}};
+  s.marks.push_back({1300, "app restarted, recording resumed", 0});
+  s.marks.push_back({2000, "tap row", 2});
+  pf::Commit mount;
+  mount.t0 = 1310; mount.t1 = 1311; mount.mountT = 1320; mount.source = 1; mount.surface = 21;
+  mount.mutations = {{1, 900, -1, "View", 0}, {1, 901, -1, "View", 0}};
+  s.commits.push_back(mount);
+  pf::Commit tapRow;
+  tapRow.t0 = 2050; tapRow.t1 = 2051; tapRow.mountT = 2060; tapRow.source = 1; tapRow.surface = 21;
+  tapRow.mutations = {{16, 900, -1, "View", 1}};
+  s.commits.push_back(tapRow);
+  Json b = pf::analyze(s);
+  const Json *ib = b.get("interactions");
+  CHECK(ib && ib->a.size() == 3);
+  if (ib && ib->a.size() == 3) {
+    CHECK_EQ(num(ib->a[0].get("commits")), 1);
+    CHECK_EQ(num(ib->a[1].get("commits")), 1);
+    CHECK_EQ(num(ib->a[2].get("commits")), 1);
   }
 }
 
