@@ -117,6 +117,9 @@ object NativeTree {
 
   /** Text layout per text view is the costliest part of a snapshot: off for reads that never use it. */
   var withText = true
+  /** Without text metrics (layers): still measured for the text under this point (dp, screen), so a
+   *  finger on a run of nested Text finds the run. */
+  var textAt: android.graphics.PointF? = null
 
   fun snapshot(activity: Activity?, visibleOnly: Boolean): JSONObject {
     activity ?: return JSONObject().put("windows", JSONArray())
@@ -329,7 +332,8 @@ object NativeTree {
     TextInputs.info(v)?.let { node.put("input", it) }
     (try { Styles.rendered(v, effectiveOpacity, d) } catch (_: Throwable) { null })?.takeIf { it.length() > 0 }?.let { node.put("style", it) }
     // Text fields scroll their text instead of wrapping or truncating it: no text metrics for them.
-    (if (v is android.widget.EditText || !withText) null else try { textMetrics(v, d) } catch (_: Throwable) { null })?.let {
+    val textHere = textAt?.let { p -> RectF(frame).apply { offset(origin[0], origin[1]) }.contains(p.x * d, p.y * d) } == true
+    (if (v is android.widget.EditText || !(withText || textHere)) null else try { textMetrics(v, d) } catch (_: Throwable) { null })?.let {
       val content = RectF(frame.left + v.paddingLeft, frame.top + v.paddingTop, frame.right - v.paddingRight, frame.bottom - v.paddingBottom)
       node.put("textMetrics", it.put("textFrame", rect(content, d)))
     }

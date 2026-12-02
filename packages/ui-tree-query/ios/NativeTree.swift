@@ -135,10 +135,14 @@ enum NativeTree {
     // UIKit's own answer for where a finger at `hitAt` lands (the topmost window that takes it, then
     // its hitTest): marked on that view as "nativeHit", the ground truth for a touch prediction.
     hitView = hitAt.flatMap { p in TouchInjector.windowAt(p).flatMap { w in w.hitTest(w.convert(p, from: w.screen.coordinateSpace), with: nil) } }
-    defer { hitView = nil }
+    textAt = hitAt
+    defer { hitView = nil; textAt = nil }
     return snapshot(windows: windows, screenSize: screen.map { ($0.bounds.size, $0.scale) }, visibleOnly: visibleOnly)
   }
   private static weak var hitView: UIView?
+  /// Without text metrics (layers): still measured for the text under this point (screen coordinates),
+  /// so a finger on a run of nested Text finds the run.
+  static var textAt: CGPoint?
 
   /// Every scroll view on screen with its offset, without reading anything else: cheap enough to poll
   /// while content flings. Rect in screen points; tag and testID of the React view that owns it.
@@ -314,7 +318,8 @@ enum NativeTree {
       node["contents"] = true
       node["contentOpacity"] = o
     }
-    if withText, let text = textMetrics(v, window: window) { node["textMetrics"] = text }
+    if withText || textAt.map({ frame.offsetBy(dx: origin.x, dy: origin.y).contains($0) }) == true,
+       let text = textMetrics(v, window: window) { node["textMetrics"] = text }
     if let input = TextInputs.info(v) { node["input"] = input }
     let style = Styles.rendered(v, effectiveOpacity: effectiveOpacity, window: window, origin: origin)
     if !style.isEmpty { node["style"] = style }

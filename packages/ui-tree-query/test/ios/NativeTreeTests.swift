@@ -403,6 +403,24 @@ final class NativeTreeTests: XCTestCase {
     XCTAssertEqual(size, CGFloat(30 * scale), accuracy: 0.05)
   }
 
+  func testLayersMeasuresOnlyTheTextUnderItsPoint() {
+    // layers reads no text metrics (speed), except for the text under its point: a finger on a run of
+    // nested Text needs the paragraph's runs to find the run.
+    let w = window()
+    let here = rnParagraph("Read the terms and the link", frame: CGRect(x: 0, y: 0, width: 300, height: 40), maxLines: 0)
+    here.tag = 2
+    let there = rnParagraph("Another paragraph", frame: CGRect(x: 0, y: 100, width: 300, height: 40), maxLines: 0)
+    there.tag = 3
+    w.addSubview(here)
+    w.addSubview(there)
+    NativeTree.withText = false
+    NativeTree.textAt = CGPoint(x: 20, y: 20)
+    defer { NativeTree.withText = true; NativeTree.textAt = nil }
+    let snap = snapshot(w)
+    XCTAssertNotNil(find(snap, tag: 2)?["textMetrics"])
+    XCTAssertNil(find(snap, tag: 3)?["textMetrics"])
+  }
+
   func testTextMetricsForPlainLabels() {
     let w = window()
     let fits = UILabel(frame: CGRect(x: 0, y: 0, width: 300, height: 30))

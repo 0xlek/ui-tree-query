@@ -3,6 +3,13 @@
 User-visible changes of @0xlek/ui-tree-query and @0xlek/ui-tree-query-cli, newest first. IDs refer to
 the canary.21 audit (A = bug, B = feature, C = gestures).
 
+## 0.1.0-canary.40
+
+### touches
+- `layers` (and `tap`'s check of where a finger lands) measures the text under its point, so a
+  finger on a run of nested Text finds the run on the device too: canary.38 knew the run only
+  where text was measured (`measure`), and `tap tx-link` fell back to calling onPress directly.
+
 ## 0.1.0-canary.39
 
 More fixes from the hunt5 corner-case drive.

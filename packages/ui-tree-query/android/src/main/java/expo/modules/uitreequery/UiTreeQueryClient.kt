@@ -281,6 +281,9 @@ object UiTreeQueryClient {
             val fabric = ctx?.let { com.facebook.react.uimanager.UIManagerHelper.getUIManager(it, com.facebook.react.uimanager.common.UIManagerType.FABRIC) }
             NativeTree.fabricView = fabric?.let { f -> { tag: Int -> f.resolveView(tag) } }
             NativeTree.withText = cmd !in setOf("layers", "touchmap", "covered")
+            NativeTree.textAt = params.optJSONObject("at")?.takeIf { cmd == "layers" }?.let { at ->
+              android.graphics.PointF(at.optDouble("x", Double.NaN).toFloat(), at.optDouble("y", Double.NaN).toFloat()).takeIf { it.x.isFinite() && it.y.isFinite() }
+            }
             try {
               NativeTree.snapshot(a, params.optBoolean("visibleOnly", true)).toString()
             } catch (t: Throwable) {
@@ -291,6 +294,7 @@ object UiTreeQueryClient {
             } finally {
               NativeTree.fabricView = null
               NativeTree.withText = true
+              NativeTree.textAt = null
             }
           }
           // While a trace records, stamp this read into it: drops it causes are the tool's, not the app's.

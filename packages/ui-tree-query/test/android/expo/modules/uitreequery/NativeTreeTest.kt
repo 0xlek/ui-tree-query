@@ -204,6 +204,23 @@ class NativeTreeTest {
     assertTrue(find(s, 32)!!.getJSONArray("children").length() == 0)
   }
 
+  @Test fun layersMeasuresOnlyTheTextUnderItsPoint() = onMain {
+    // layers reads no text metrics (speed), except for the text under its point.
+    val r = root()
+    TextView(context).child(r, 0, 0, 300, 40, id = 2).apply { text = "Read the terms and the link" }
+    TextView(context).child(r, 0, 100, 300, 40, id = 3).apply { text = "Another paragraph" }
+    NativeTree.withText = false
+    NativeTree.textAt = android.graphics.PointF(20f, 20f)
+    try {
+      val s = snap(r)
+      assertNotNull(find(s, 2)?.optJSONObject("textMetrics"))
+      assertNull(find(s, 3)?.optJSONObject("textMetrics"))
+    } finally {
+      NativeTree.withText = true
+      NativeTree.textAt = null
+    }
+  }
+
   @Test fun scrollOffsetsAndScrollFlag() = onMain {
     val r = root()
     val scroll = ScrollView(context).child(r, 0, 0, 400, 400, id = 2)
