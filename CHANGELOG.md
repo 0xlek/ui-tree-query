@@ -3,6 +3,11 @@
 User-visible changes of @0xlek/ui-tree-query and @0xlek/ui-tree-query-cli, newest first. IDs refer to
 the canary.21 audit (A = bug, B = feature, C = gestures).
 
+## 0.1.0-canary.64
+
+- Android: a text input's text color is the one drawn: React Native's color span on the typed text,
+  not the view's theme text color (a dark theme reported white text that is drawn black).
+
 ## 0.1.0-canary.63
 
 - iOS: the system text size is read as React Native scales text by it (its own size-category table:

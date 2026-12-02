@@ -221,6 +221,20 @@ class NativeTreeTest {
     }
   }
 
+  @Test fun aTypedTextsColorIsItsSpansNotTheThemes() = onMain {
+    // A dark theme makes the field's text color white; React Native colours the typed text with a span
+    // (black by default): black is drawn, and reported.
+    val r = root()
+    val field = EditText(context).child(r, 0, 0, 300, 40, id = 2)
+    field.setTextColor(android.graphics.Color.WHITE)
+    val typed = android.text.SpannableStringBuilder("hello")
+    typed.setSpan(android.text.style.ForegroundColorSpan(android.graphics.Color.BLACK), 0, typed.length, android.text.Spanned.SPAN_INCLUSIVE_INCLUSIVE)
+    field.setText(typed, android.widget.TextView.BufferType.EDITABLE)
+    val t = Styles.text(field, 1f)!!
+    assertEquals("#000000FF", t.getString("color"))
+    assertEquals("#000000FF", t.getString("textColor"))
+  }
+
   @Test fun scrollOffsetsAndScrollFlag() = onMain {
     val r = root()
     val scroll = ScrollView(context).child(r, 0, 0, 400, 400, id = 2)

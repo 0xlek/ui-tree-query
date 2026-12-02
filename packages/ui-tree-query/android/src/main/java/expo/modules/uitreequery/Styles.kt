@@ -235,10 +235,14 @@ object Styles {
     // `textColor` and `placeholderColor` are reported separately (same schema as iOS).
     if (v is EditText) {
       val showing = v.text.isNullOrEmpty() && !v.hint.isNullOrEmpty()
-      out.put("textColor", hex(v.currentTextColor))
+      // React Native colours typed text with a span (its default black when no color is set), which wins
+      // over the view's theme text color (white in a dark theme): the span's color is the one drawn.
+      val spanned = (v.text as? Spanned)?.takeIf { it.isNotEmpty() }?.getSpans(0, 1, android.text.style.ForegroundColorSpan::class.java)?.isNotEmpty() == true
+      val typed = if (spanned) paint.color else v.currentTextColor
+      out.put("textColor", hex(typed))
       if (!v.hint.isNullOrEmpty()) out.put("placeholderColor", hex(v.currentHintTextColor))
       out.put("showingPlaceholder", showing)
-      out.put("color", hex(if (showing) v.currentHintTextColor else v.currentTextColor))
+      out.put("color", hex(if (showing) v.currentHintTextColor else typed))
     }
     if (v is TextView) {
       val g = v.gravity and android.view.Gravity.HORIZONTAL_GRAVITY_MASK
