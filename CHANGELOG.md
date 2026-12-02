@@ -3,6 +3,12 @@
 User-visible changes of @0xlek/ui-tree-query and @0xlek/ui-tree-query-cli, newest first. IDs refer to
 the canary.21 audit (A = bug, B = feature, C = gestures).
 
+## 0.1.0-canary.52
+
+- perf's JS long-task probe: on iOS it runs on a user-interactive timer (a utility thread's sleeps
+  ran long, so about half of short stalls had no probe queued in them and were missed), and on both
+  platforms every 16 ms, so a stall reads close to its length (20 stalls of 100 ms: 20, ~1840 ms).
+
 ## 0.1.0-canary.51
 
 - `styles` prints why a declared value is not drawn ("not drawn on Android (use elevation or

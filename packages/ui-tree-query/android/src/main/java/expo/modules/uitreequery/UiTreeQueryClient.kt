@@ -82,14 +82,14 @@ object UiTreeQueryClient {
     startJsProbe()
   }
 
-  /** While perf records: one tiny job at a time on the JS thread, every 25 ms; how late it runs is how
+  /** While perf records: one tiny job at a time on the JS thread, every 16 ms; how late it runs is how
    *  long the JS thread was busy (a long task, with no commit to show for it). */
   private val probeInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
   @Volatile private var probeSentAt = 0.0
   private fun startJsProbe() {
     Thread({
       while (true) {
-        try { Thread.sleep(25) } catch (_: InterruptedException) {}
+        try { Thread.sleep(16) } catch (_: InterruptedException) {}
         val active = try { UiTreeQueryCore.perfActive() } catch (_: Throwable) { false }
         if (!active) {
           try { Thread.sleep(250) } catch (_: InterruptedException) {}

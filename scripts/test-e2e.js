@@ -1118,6 +1118,8 @@ async function main() {
         await sleep(500);
         const tapBlock = cli('tap', 'block-js');
         await sleep(700);
+        const tapJank = cli('tap', 'jank-js');  // 20 x 100 ms, 250 ms apart
+        await sleep(5600);
         const rStop = cli('perf', 'stop', '--json');
         const rDump = cli('perf', 'dump', session || 'none', '--json');
         await run(platform, 'scroll', { testID: 'main', to: 'start' });
@@ -1144,6 +1146,10 @@ async function main() {
           const blocked = rep.interactions.filter((i) => i.label === 'tap block-js').pop();
           assert.ok(blocked && blocked.jsBlockedMs >= 200 && blocked.jsBlockedMs <= 450, JSON.stringify(blocked));
           assert.ok((rep.findings || []).some((f) => f.rule === 'js-blocked'), JSON.stringify((rep.findings || []).map((f) => f.rule)));
+          // Every one of 20 short stalls is seen (a probe is queued inside each), each close to its 100 ms.
+          assert.equal(tapJank.code, 0, tapJank.out);
+          const jank = rep.interactions.filter((i) => i.label === 'tap jank-js').pop();
+          assert.ok(jank && jank.jsLongTasks >= 19 && jank.jsBlockedMs >= 1500 && jank.jsBlockedMs <= 2200, JSON.stringify(jank));
           const again = JSON.parse(rDump.out).result;  // the stored session, read again
           assert.equal(again.interactions.length, rep.interactions.length);
         });

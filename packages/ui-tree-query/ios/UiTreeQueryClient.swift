@@ -123,45 +123,42 @@ final class UiTreeQueryClient: NSObject {
     startJsProbe()
   }
 
-  /// While perf records: one tiny job at a time on the JS thread, every 25 ms; how late it runs is how
+  /// While perf records: one tiny job at a time on the JS thread, every 16 ms; how late it runs is how
   /// long the JS thread was busy (a long task, with no commit to show for it).
   private let probeLock = NSLock()
   private var probeInFlight = false
   private var probeSentAt = 0.0
+  private var probeTimer: DispatchSourceTimer?
   private func startJsProbe() {
-    let thread = Thread { [weak self] in
-      while true {
-        Thread.sleep(forTimeInterval: 0.025)
+    // A timer at user-interactive priority: a utility thread's sleeps stretch past a 100 ms
+    // long task on a loaded device (or simulator host), and a stall nobody queued a probe in is missed.
+    let timer = DispatchSource.makeTimerSource(flags: .strict, queue: DispatchQueue.global(qos: .userInteractive))
+    timer.schedule(deadline: .now() + 0.016, repeating: 0.016, leeway: .milliseconds(2))
+    timer.setEventHandler { [weak self] in
+      guard let self, UiTreeQueryPerfActive() != 0 else { return }
+      self.probeLock.lock()
+      // A job that never ran (its runtime was replaced by a reload) does not hold the probe up.
+      if self.probeInFlight && UiTreeQueryPerfNowMs() - self.probeSentAt > 10_000 { self.probeInFlight = false }
+      let busy = self.probeInFlight
+      if !busy {
+        self.probeInFlight = true
+        self.probeSentAt = UiTreeQueryPerfNowMs()
+      }
+      self.probeLock.unlock()
+      if busy { return }
+      guard let runtime = try? self.appContext?.runtime else {
+        self.probeLock.lock(); self.probeInFlight = false; self.probeLock.unlock()
+        return
+      }
+      let sent = UiTreeQueryPerfNowMs()
+      runtime.schedule { [weak self] in
+        UiTreeQueryPerfJsProbe(sent)
         guard let self else { return }
-        if UiTreeQueryPerfActive() == 0 {
-          Thread.sleep(forTimeInterval: 0.25)
-          continue
-        }
-        self.probeLock.lock()
-        // A job that never ran (its runtime was replaced by a reload) does not hold the probe up.
-        if self.probeInFlight && UiTreeQueryPerfNowMs() - self.probeSentAt > 10_000 { self.probeInFlight = false }
-        let busy = self.probeInFlight
-        if !busy {
-          self.probeInFlight = true
-          self.probeSentAt = UiTreeQueryPerfNowMs()
-        }
-        self.probeLock.unlock()
-        if busy { continue }
-        guard let runtime = try? self.appContext?.runtime else {
-          self.probeLock.lock(); self.probeInFlight = false; self.probeLock.unlock()
-          continue
-        }
-        let sent = UiTreeQueryPerfNowMs()
-        runtime.schedule { [weak self] in
-          UiTreeQueryPerfJsProbe(sent)
-          guard let self else { return }
-          self.probeLock.lock(); self.probeInFlight = false; self.probeLock.unlock()
-        }
+        self.probeLock.lock(); self.probeInFlight = false; self.probeLock.unlock()
       }
     }
-    thread.name = "uitq-js-probe"
-    thread.qualityOfService = .utility
-    thread.start()
+    timer.resume()
+    probeTimer = timer
   }
 
   /// start / stop / status / resume: on the JS thread (the render recorder lives in the JS runtime).

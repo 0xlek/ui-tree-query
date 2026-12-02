@@ -93,6 +93,22 @@ export default function App() {
             style={styles.button}>
             <Text>Block JS</Text>
           </Pressable>
+          {/* 20 timers 250 ms apart, each blocking the JS thread 100 ms (a janky loop). */}
+          <Pressable
+            testID="jank-js"
+            onPress={() => {
+              for (let i = 0; i < 20; i++) {
+                setTimeout(() => {
+                  const end = Date.now() + 100;
+                  while (Date.now() < end) {
+                    // busy
+                  }
+                }, 250 * i);
+              }
+            }}
+            style={styles.button}>
+            <Text>Jank JS</Text>
+          </Pressable>
           {/* Blocks the JS thread for 4.5 s: an action sent meanwhile times out and must not run later. */}
           <Pressable testID="js-busy" onPress={() => { const end = Date.now() + 4500; while (Date.now() < end) {} }} style={styles.button}>
             <Text>Busy JS</Text>
