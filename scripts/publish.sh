@@ -31,6 +31,11 @@ for ws in packages/uitq-noop packages/ui-tree-query packages/ui-tree-query-cli; 
   if [ "$ws" = packages/ui-tree-query ] && [ -n "$NOOP_VERSION" ]; then
     node -e "const f='./$ws/package.json',p=require(f);p.dependencies['@0xlek/uitq-noop']='$NOOP_VERSION';require('fs').writeFileSync(f,JSON.stringify(p,null,2)+'\n')"
   fi
+  # The CLI ships the module and uitq-noop at the exact versions published in this run (uitq run
+  # builds apps with them without installing anything into the project).
+  if [ "$ws" = packages/ui-tree-query-cli ] && [ -n "$NOOP_VERSION" ] && [ -n "${MODULE_VERSION:-}" ]; then
+    node -e "const f='./$ws/package.json',p=require(f);p.dependencies['@0xlek/uitq-noop']='$NOOP_VERSION';p.dependencies['@0xlek/ui-tree-query']='$MODULE_VERSION';require('fs').writeFileSync(f,JSON.stringify(p,null,2)+'\n')"
+  fi
   if [ "$CHANNEL" = canary ]; then
     BASE="$VERSION"
     if published "$NAME" "$VERSION"; then BASE="$(node -p "const [a,b,c]='$VERSION'.split('.').map(Number);[a,b,c+1].join('.')")"; fi
@@ -44,10 +49,12 @@ for ws in packages/uitq-noop packages/ui-tree-query packages/ui-tree-query-cli; 
     if published "$NAME" "$VERSION"; then
       echo "$NAME@$VERSION already published, skipping"
       if [ "$ws" = packages/uitq-noop ]; then NOOP_VERSION="$VERSION"; fi
+      if [ "$ws" = packages/ui-tree-query ]; then MODULE_VERSION="$VERSION"; fi
       continue
     fi
     npm publish -w "$ws" --tag latest "$@"
   fi
   if [ "$ws" = packages/uitq-noop ]; then NOOP_VERSION="$VERSION"; fi
+  if [ "$ws" = packages/ui-tree-query ]; then MODULE_VERSION="$VERSION"; fi
   echo "published $NAME@$VERSION ($CHANNEL)"
 done

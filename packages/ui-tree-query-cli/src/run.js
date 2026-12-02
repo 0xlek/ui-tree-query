@@ -1,0 +1,357 @@
+'use strict';
+
+// `uitq run ios|android`: builds and launches a debug build of an Expo project with uitq inside,
+// without touching the project. Everything happens in a shadow project under
+// ~/.uitq/run/<project-hash>/:
+//   - every entry of the project is a symlink to the real one (sources, assets, tsconfig, ...),
+//   - package.json, the app config, babel.config.js and metro.config.js are small generated wrappers
+//     around the project's own that add the module, its config plugin and its babel plugin,
+//   - node_modules links every package of the project's and holds a copy of the module and uitq-noop
+//     (copies: their own requires must resolve through the project's packages),
+//   - ios/ and android/ are generated there (continuous native generation) or copied from the
+//     project when it commits them (a bare project).
+// Metro runs in the shadow with the real project as a watch folder: edits reach the app (Fast
+// Refresh) and a normal `expo run` or release build of the project has no uitq in it.
+
+const crypto = require('crypto');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { spawn, execFileSync } = require('child_process');
+
+const OWN = new Set(['node_modules', 'ios', 'android', '.expo', '.git', 'package.json', 'app.json', 'app.config.js', 'app.config.ts',
+  'app.config.json', 'app.config.cjs', 'app.config.mjs', 'babel.config.js', 'babel.config.cjs', '.babelrc', '.babelrc.js',
+  'metro.config.js', 'metro.config.cjs']);
+const MODULES = ['@0xlek/ui-tree-query', '@0xlek/uitq-noop'];
+
+function home() {
+  return process.env.UITQ_HOME || path.join(os.homedir(), '.uitq');
+}
+
+/** The Expo project at or above `dir`: the nearest package.json that depends on expo. */
+function findProject(dir) {
+  for (let d = path.resolve(dir); ; d = path.dirname(d)) {
+    const pkg = path.join(d, 'package.json');
+    if (fs.existsSync(pkg)) {
+      const p = JSON.parse(fs.readFileSync(pkg, 'utf8'));
+      if ((p.dependencies && p.dependencies.expo) || (p.devDependencies && p.devDependencies.expo)) return fs.realpathSync(d);
+    }
+    if (path.dirname(d) === d) throw new Error(`no Expo project at or above ${dir} (a package.json that depends on expo)`);
+  }
+}
+
+function shadowOf(project) {
+  return path.join(home(), 'run', crypto.createHash('sha1').update(project).digest('hex').slice(0, 12));
+}
+
+/** Where this CLI finds the module and uitq-noop: installed with it, or this repository's packages. */
+function modulePath(name) {
+  const repo = path.join(__dirname, '..', '..', name.split('/')[1]);
+  if (fs.existsSync(path.join(repo, 'package.json'))) return repo;
+  return path.dirname(require.resolve(`${name}/package.json`, { paths: [path.join(__dirname, '..')] }));
+}
+
+/** A symlink at `at` to `to`, replacing whatever is there unless it already points there. */
+function link(to, at) {
+  try {
+    const st = fs.lstatSync(at);
+    if (st.isSymbolicLink() && fs.readlinkSync(at) === to) return;
+    fs.rmSync(at, { recursive: true, force: true });
+  } catch {
+    // nothing there yet
+  }
+  fs.symlinkSync(to, at);
+}
+
+/** Copies a package (not its node_modules or build output) when its version changed. */
+function copyPackage(from, to) {
+  const version = JSON.parse(fs.readFileSync(path.join(from, 'package.json'), 'utf8')).version;
+  const stamp = path.join(to, '.uitq-copied');
+  const want = `${version} ${from}`;
+  try {
+    if (fs.readFileSync(stamp, 'utf8') === want && !process.env.UITQ_RUN_RECOPY) return;
+  } catch {
+    // not copied yet
+  }
+  fs.rmSync(to, { recursive: true, force: true });
+  const skip = new Set(['node_modules', 'build', '.cxx', '.gradle', 'Pods']);
+  fs.cpSync(from, to, { recursive: true, filter: (src) => !skip.has(path.basename(src)) });
+  fs.writeFileSync(stamp, want);
+}
+
+/** Whether the project commits its own native folder (a bare project) rather than generating it. */
+function committed(project, dir) {
+  if (!fs.existsSync(path.join(project, dir))) return false;
+  try {
+    return execFileSync('git', ['-C', project, 'ls-files', '--', dir], { encoding: 'utf8' }).trim().length > 0;
+  } catch {
+    return true;  // not a git repository: treat it as the project's own
+  }
+}
+
+function writeIfChanged(file, text) {
+  try {
+    if (fs.readFileSync(file, 'utf8') === text) return;
+  } catch {
+    // new
+  }
+  fs.rmSync(file, { force: true });
+  fs.writeFileSync(file, text);
+}
+
+/** Builds or refreshes the shadow project; returns its path. */
+function prepare(project, { iosUrl, androidUrl, label } = {}) {
+  const shadow = shadowOf(project);
+  fs.mkdirSync(shadow, { recursive: true });
+
+  // The project's own entries, as links (stale links to entries since removed go too).
+  const entries = new Set(fs.readdirSync(project).filter((e) => !OWN.has(e)));
+  for (const e of entries) link(path.join(project, e), path.join(shadow, e));
+  for (const e of fs.readdirSync(shadow)) {
+    const at = path.join(shadow, e);
+    if (!OWN.has(e) && !entries.has(e) && fs.lstatSync(at).isSymbolicLink()) fs.rmSync(at, { force: true });
+  }
+
+  // node_modules: the project's packages as links, the module and uitq-noop as copies.
+  const nm = path.join(shadow, 'node_modules');
+  if (fs.existsSync(nm) && fs.lstatSync(nm).isSymbolicLink()) fs.rmSync(nm);
+  fs.mkdirSync(nm, { recursive: true });
+  const pnm = path.join(project, 'node_modules');
+  if (!fs.existsSync(pnm)) throw new Error(`${project} has no node_modules: install its dependencies first (npm install)`);
+  const ours = new Set(MODULES);
+  for (const e of fs.readdirSync(pnm)) {
+    if (e.startsWith('@')) {
+      fs.mkdirSync(path.join(nm, e), { recursive: true });
+      for (const s of fs.readdirSync(path.join(pnm, e))) {
+        if (!ours.has(`${e}/${s}`)) link(path.join(pnm, e, s), path.join(nm, e, s));
+      }
+    } else {
+      link(path.join(pnm, e), path.join(nm, e));
+    }
+  }
+  for (const name of MODULES) {
+    fs.mkdirSync(path.join(nm, path.dirname(name)), { recursive: true });
+    const at = path.join(nm, name);
+    if (fs.existsSync(at) && fs.lstatSync(at).isSymbolicLink()) fs.rmSync(at);
+    copyPackage(modulePath(name), at);
+  }
+
+  // package.json: the project's, depending on the module.
+  const pkg = JSON.parse(fs.readFileSync(path.join(project, 'package.json'), 'utf8'));
+  const moduleVersion = JSON.parse(fs.readFileSync(path.join(nm, MODULES[0], 'package.json'), 'utf8')).version;
+  pkg.dependencies = { ...(pkg.dependencies || {}), [MODULES[0]]: moduleVersion };
+  writeIfChanged(path.join(shadow, 'package.json'), JSON.stringify(pkg, null, 2) + '\n');
+
+  // The app config: the project's, as Expo reads it, plus the module's config plugin.
+  const options = {};
+  if (iosUrl) options.iosUrl = iosUrl;
+  if (androidUrl) options.androidUrl = androidUrl;
+  if (label) options.label = label;
+  writeIfChanged(path.join(shadow, 'app.config.js'), `// Generated by uitq run: ${project}'s config with the ui-tree-query config plugin.
+const { getConfig } = require('@expo/config');
+module.exports = () => {
+  const { exp } = getConfig(${JSON.stringify(project)}, { skipSDKVersionRequirement: true, isPublicConfig: false });
+  const plugins = (exp.plugins || []).filter((p) => (Array.isArray(p) ? p[0] : p) !== '@0xlek/ui-tree-query');
+  // Prebuild needs an app id; a project that has none yet gets one here (the shadow only).
+  const id = 'com.uitq.' + String(exp.slug || 'app').toLowerCase().replace(/[^a-z0-9]/g, '');
+  const ios = { ...(exp.ios || {}), bundleIdentifier: (exp.ios && exp.ios.bundleIdentifier) || id };
+  const android = { ...(exp.android || {}), package: (exp.android && exp.android.package) || id };
+  return { ...exp, ios, android, plugins: [...plugins, ['@0xlek/ui-tree-query', ${JSON.stringify(options)}]] };
+};
+`);
+
+  // babel: the project's config (or Expo's default) plus the module's babel plugin.
+  const babelOwn = ['babel.config.js', 'babel.config.cjs'].map((f) => path.join(project, f)).find((f) => fs.existsSync(f));
+  writeIfChanged(path.join(shadow, 'babel.config.js'), `// Generated by uitq run: ${project}'s babel config with the ui-tree-query babel plugin.
+module.exports = function (api) {
+  ${babelOwn ? `const own = require(${JSON.stringify(babelOwn)});
+  const base = typeof own === 'function' ? own(api) : own;` : `api.cache(true);
+  const base = { presets: ['babel-preset-expo'] };`}
+  const plugins = (base.plugins || []).filter((p) => (Array.isArray(p) ? p[0] : p) !== '@0xlek/ui-tree-query/babel');
+  return { ...base, plugins: ['@0xlek/ui-tree-query/babel', ...plugins] };
+};
+`);
+
+  // metro: the project's config (or Expo's default), rooted in the shadow, watching the real project.
+  const metroOwn = ['metro.config.js', 'metro.config.cjs'].map((f) => path.join(project, f)).find((f) => fs.existsSync(f));
+  writeIfChanged(path.join(shadow, 'metro.config.js'), `// Generated by uitq run: ${project}'s Metro config, served from this shadow project.
+const project = ${JSON.stringify(project)};
+const shadow = __dirname;
+function adapt(config) {
+  return { ...config, projectRoot: shadow, watchFolders: [...new Set([...(config.watchFolders || []), project])] };
+}
+${metroOwn ? `const own = require(${JSON.stringify(metroOwn)});
+module.exports = typeof own === 'function' ? async (...a) => adapt(await own(...a)) : own && typeof own.then === 'function' ? own.then(adapt) : adapt(own);` : `module.exports = adapt(require('expo/metro-config').getDefaultConfig(shadow));`}
+`);
+
+  // Native folders: copied from a bare project; otherwise generated in the shadow by prebuild.
+  for (const dir of ['ios', 'android']) {
+    if (!committed(project, dir)) continue;
+    const at = path.join(shadow, dir);
+    if (!fs.existsSync(at)) fs.cpSync(path.join(project, dir), at, { recursive: true, filter: (s) => !['Pods', 'build', '.gradle', '.cxx'].includes(path.basename(s)) });
+  }
+  return shadow;
+}
+
+function exec(cmd, args, opts = {}) {
+  return new Promise((resolve) => {
+    const child = spawn(cmd, args, { stdio: 'inherit', ...opts });
+    child.on('exit', (code) => resolve(code ?? 1));
+  });
+}
+
+/** The booted simulator a target names (UDID or name), or the only booted one; null when none. */
+function bootedSimulator(target) {
+  let list;
+  try {
+    list = JSON.parse(execFileSync('xcrun', ['simctl', 'list', 'devices', 'booted', '-j'], { encoding: 'utf8' }));
+  } catch {
+    return null;
+  }
+  const booted = Object.values(list.devices || {}).flat().filter((d) => d.state === 'Booted');
+  if (target) return booted.find((d) => d.udid === target || d.name === target) || null;
+  return booted.length === 1 ? booted[0] : null;
+}
+
+async function waitForMetro(port, ms = 120000) {
+  for (const until = Date.now() + ms; Date.now() < until; await new Promise((r) => setTimeout(r, 500))) {
+    try {
+      const res = await fetch(`http://localhost:${port}/status`);
+      if ((await res.text()).includes('packager-status:running')) return true;
+    } catch {
+      // not up yet
+    }
+  }
+  return false;
+}
+
+/**
+ * Builds, installs and launches the app from the shadow project, then keeps Metro running there;
+ * resolves with the exit code. On a booted iOS simulator it builds only, installs with simctl, starts
+ * Metro and launches the app with simctl: expo run's own launch opens a deep link, which iOS holds
+ * behind an "Open in ...?" prompt. Elsewhere (Android, iOS devices) it is `expo run`.
+ */
+/** The adb serial of a target (serial or AVD name), or the only device; null when ambiguous. */
+function adbSerial(target) {
+  let serials;
+  try {
+    serials = execFileSync('adb', ['devices'], { encoding: 'utf8' }).split('\n').slice(1).map((l) => l.split('\t')).filter((p) => p[1] === 'device').map((p) => p[0]);
+  } catch {
+    return null;
+  }
+  if (!target) return serials.length === 1 ? serials[0] : null;
+  if (serials.includes(target)) return target;
+  for (const s of serials) {
+    try {
+      if (execFileSync('adb', ['-s', s, 'emu', 'avd', 'name'], { encoding: 'utf8' }).split('\n')[0].trim() === target) return s;
+    } catch {
+      // a physical device: no avd name
+    }
+  }
+  return null;
+}
+
+/** The shadow's app config as Expo reads it (the generated app.config.js). */
+function shadowConfig(shadow) {
+  return JSON.parse(execFileSync(process.execPath, ['-e', "process.stdout.write(JSON.stringify(require('./app.config.js')()))"], { cwd: shadow, encoding: 'utf8' }));
+}
+
+/**
+ * Generates the platform's native folder in the shadow (prebuild), again whenever the config or the
+ * module changed (a new server URL is written into the native project). A bare project's own folder,
+ * copied by prepare, is left as it is.
+ */
+async function ensurePrebuild(expo, shadow, project, platform) {
+  if (committed(project, platform)) return 0;
+  const moduleVersion = JSON.parse(fs.readFileSync(path.join(shadow, 'node_modules', MODULES[0], 'package.json'), 'utf8')).version;
+  const want = crypto.createHash('sha1').update(JSON.stringify(shadowConfig(shadow)) + moduleVersion).digest('hex');
+  const stamp = path.join(shadow, `.uitq-prebuild-${platform}`);
+  let have = null;
+  try {
+    have = fs.readFileSync(stamp, 'utf8');
+  } catch {
+    // never built
+  }
+  if (have === want && fs.existsSync(path.join(shadow, platform))) return 0;
+  const code = await exec(expo, ['prebuild', '--platform', platform, '--clean'], { cwd: shadow, env: { ...process.env, CI: '1' } });
+  if (code === 0) fs.writeFileSync(stamp, want);
+  return code;
+}
+
+async function startMetro(expo, shadow, port) {
+  const metro = spawn(expo, ['start', '--port', String(port)], { cwd: shadow, stdio: 'inherit' });
+  const done = new Promise((resolve) => metro.on('exit', (code) => resolve(code ?? 0)));
+  if (!(await waitForMetro(port))) {
+    metro.kill();
+    throw new Error(`Metro did not start on port ${port}`);
+  }
+  return { done };  // wrapped: an async function returning the promise would wait for Metro to exit
+}
+
+async function launch(shadow, platform, { project, target, metroPort, serverPort = 8347, extra = [] } = {}) {
+  const expo = path.join(shadow, 'node_modules', '.bin', 'expo');
+  const port = metroPort || 8081;
+  if (platform === 'android') {
+    // Android: the emulator or a USB device reaches Metro and the uitq server through adb reverse on
+    // its own localhost (no local-network permission, unlike 10.0.2.2), and React Native is told the
+    // Metro port through its debug_http_host preference.
+    const serial = adbSerial(target);
+    if (!serial) throw new Error(target ? `no adb device or emulator "${target}"` : 'several adb devices: pick one with --target <serial or AVD name>');
+    const adb = (...a) => execFileSync('adb', ['-s', serial, ...a], { encoding: 'utf8' });
+    const pre = await ensurePrebuild(expo, shadow, project, 'android');
+    if (pre !== 0) return pre;
+    // Built and installed by Gradle, not `expo run`: that would also launch the app, which then loads
+    // its bundle from port 8081 (another project's Metro, perhaps).
+    const gradlew = path.join(shadow, 'android', process.platform === 'win32' ? 'gradlew.bat' : 'gradlew');
+    const built = await exec(gradlew, ['app:installDebug', `-PreactNativeDevServerPort=${port}`], { cwd: path.join(shadow, 'android'), env: { ...process.env, ANDROID_SERIAL: serial } });
+    if (built !== 0) return built;
+    const pkg = shadowConfig(shadow).android.package;
+    // Android 17 asks for local-network access before any socket (even to localhost through adb
+    // reverse); a socket opened before the answer hangs. The debug build this run just installed gets
+    // it here, as a tester would grant it.
+    try {
+      adb('shell', 'pm', 'grant', pkg, 'android.permission.ACCESS_LOCAL_NETWORK');
+    } catch {
+      // an Android without the permission
+    }
+    adb('reverse', `tcp:${port}`, `tcp:${port}`);
+    adb('reverse', `tcp:${serverPort}`, `tcp:${serverPort}`);
+    adb('shell', 'am', 'force-stop', pkg);
+    const prefs = `<?xml version='1.0' encoding='utf-8' standalone='yes' ?><map><string name="debug_http_host">localhost:${port}</string></map>`;
+    execFileSync('adb', ['-s', serial, 'shell', `run-as ${pkg} sh -c 'mkdir -p shared_prefs && cat > shared_prefs/${pkg}_preferences.xml'`], { input: prefs });
+    const { done } = await startMetro(expo, shadow, port);
+    const activity = adb('shell', 'cmd', 'package', 'resolve-activity', '--brief', '-c', 'android.intent.category.LAUNCHER', pkg).trim().split('\n').pop();
+    adb('shell', 'am', 'start', '-n', activity);
+    console.error(`uitq run: launched ${pkg} on ${serial}; Metro on port ${port} (Ctrl+C stops it)`);
+    return done;
+  }
+  const pre = await ensurePrebuild(expo, shadow, project, 'ios');
+  if (pre !== 0) return pre;
+  const sim = bootedSimulator(target);
+  if (!sim) {
+    // A device (or no booted simulator): expo run builds, installs and launches.
+    const args = ['run:ios', ...(target ? ['--device', target] : []), '--port', String(port), ...extra];
+    return exec(expo, args, { cwd: shadow });
+  }
+  const out = path.join(shadow, 'build', 'ios');
+  fs.rmSync(out, { recursive: true, force: true });
+  // The Metro port is baked in through RCT_METRO_PORT (Info.plist's RCTMetroPort), an Xcode build
+  // setting taken from the environment (expo refuses --port with --no-bundler).
+  const built = await exec(expo, ['run:ios', '--device', 'generic', '--no-bundler', '--output', out, ...extra], { cwd: shadow, env: { ...process.env, RCT_METRO_PORT: String(port) } });
+  if (built !== 0) return built;
+  const app = fs.readdirSync(out).find((f) => f.endsWith('.app'));
+  if (!app) throw new Error(`the build produced no .app in ${out}`);
+  const bundleId = execFileSync('/usr/libexec/PlistBuddy', ['-c', 'Print CFBundleIdentifier', path.join(out, app, 'Info.plist')], { encoding: 'utf8' }).trim();
+  execFileSync('xcrun', ['simctl', 'install', sim.udid, path.join(out, app)]);
+  const { done } = await startMetro(expo, shadow, port);
+  try {
+    execFileSync('xcrun', ['simctl', 'terminate', sim.udid, bundleId], { stdio: 'ignore' });
+  } catch {
+    // not running
+  }
+  execFileSync('xcrun', ['simctl', 'launch', sim.udid, bundleId], { stdio: 'ignore' });
+  console.error(`uitq run: launched ${bundleId} on ${sim.name} (${sim.udid}); Metro on port ${port} (Ctrl+C stops it)`);
+  return done;
+}
+
+module.exports = { findProject, shadowOf, prepare, launch, OWN };

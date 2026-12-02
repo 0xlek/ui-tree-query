@@ -16,7 +16,9 @@
     "node": ">=18.17"
   },
   "dependencies": {
-    "ws": "^8.18.0"
+    "ws": "^8.18.0",
+    "@0xlek/ui-tree-query": "0.1.0",
+    "@0xlek/uitq-noop": "0.1.0"
   },
   "keywords": [
     "react-native",

@@ -157,6 +157,12 @@ Commands
               slowest phase, and outlier runs (host load is recorded per run). Saved with --out file.json
               (default under ~/.uitq/startup). Simulators and emulators only (--serial picks an adb
               device). uitq startup --compare before.json after.json: what moved beyond the runs' spread.
+  run         Builds and launches a debug build of an Expo project with uitq inside, without touching the
+              project: uitq run ios|android [--target <simulator or device>] [--project <dir>]
+              [--metro-port <n>] [--server-url ws://host:8347] [--label <name>]. It builds in a shadow
+              project under ~/.uitq/run/ (links to the project's files, generated configs with the
+              module, its config plugin and babel plugin); Metro serves from there and watches the
+              project, so edits reach the app. A normal expo run or release build has no uitq.
   check       The intent-free checks in one call, problems only, exit 1 on any: text that does not fit
               (truncated, squeezed, behind the keyboard, invisible), elements hidden under others, a
               transparent overlay taking touches, touchables a tap misses, touchables without an a11y role
@@ -272,6 +278,11 @@ async function main() {
       prune: { type: 'boolean', default: false },
       out: { type: 'string', short: 'o' },
       runs: { type: 'string' },
+      'metro-port': { type: 'string' },
+      project: { type: 'string' },
+      'server-url': { type: 'string' },
+      label: { type: 'string' },
+      target: { type: 'string' },
       quiet: { type: 'string' },
       compare: { type: 'boolean', default: false },
       serial: { type: 'string' },
@@ -360,6 +371,23 @@ async function main() {
   if (o.help || !cmd) return console.log(HELP);
 
   if (cmd === 'serve') return serve({ port, host: o.host, open: o.open });
+
+  if (cmd === 'run') {
+    const platform = positionals[1];
+    if (platform !== 'ios' && platform !== 'android') throw new Error('Usage: uitq run ios|android [--target <simulator or device>] [--project <dir>] [--metro-port <n>] [--server-url ws://host:8347] [--label <name>] [-- <expo run args>]');
+    const runner = require('../src/run');
+    const project = runner.findProject(o.project || process.cwd());
+    // iOS simulators reach the Mac's localhost; Android gets the server through adb reverse on its own.
+    const serverUrl = o['server-url'];
+    const serverPort = serverUrl && /:(\d+)/.test(serverUrl.replace(/^ws:\/\//, '')) ? Number(/:(\d+)/.exec(serverUrl.replace(/^ws:\/\//, ''))[1]) : port;
+    const shadow = runner.prepare(project, { iosUrl: serverUrl || `ws://localhost:${serverPort}`, androidUrl: `ws://localhost:${serverPort}`, label: o.label });
+    console.error(format.c.dim(`uitq run: ${project} → building in ${shadow} (nothing is written to the project)`));
+    process.exitCode = await runner.launch(shadow, platform, {
+      project,
+      target: o.target, metroPort: o['metro-port'] ? wholeNumber(o['metro-port'], '--metro-port') : undefined, serverPort, extra: positionals.slice(2),
+    });
+    return;
+  }
 
   if (cmd === 'devices') {
     if (o.prune) {

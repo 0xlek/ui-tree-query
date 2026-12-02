@@ -3,6 +3,18 @@
 User-visible changes of @0xlek/ui-tree-query and @0xlek/ui-tree-query-cli, newest first. IDs refer to
 the canary.21 audit (A = bug, B = feature, C = gestures).
 
+## 0.1.0-canary.76
+
+- `uitq run ios|android`: builds and launches a debug build of an Expo project with uitq inside,
+  without writing anything to the project. It builds in a shadow project under ~/.uitq/run/: links to
+  the project's entries, generated package.json / app config / babel / Metro wrappers that add the
+  module, its config plugin and its babel plugin, the project's packages linked and the module copied.
+  Metro serves from the shadow and watches the project (Fast Refresh follows edits). iOS simulators:
+  build, simctl install and launch (no "Open in?" prompt); Android: Gradle install, adb reverse for
+  Metro and the server, the local-network permission granted to the debug build; other devices use
+  `expo run`. Native folders are regenerated when the config or the module changes.
+- The CLI depends on the module and uitq-noop at its exact version (published together).
+
 ## 0.1.0-canary.75
 
 - The analyzer is built from the CLI's own sources unless the module next to it is the same version:
