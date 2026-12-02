@@ -143,3 +143,14 @@ test('covered prints a dev overlay once per element, not each of its views', () 
     { opaque: true, devOverlay: dev, view: 'V', order: 191, share: 0.5 }, { opaque: true, devOverlay: dev, view: 'V', order: 192, share: 0.5 }, { opaque: true, devOverlay: dev, view: 'T', order: 199, share: 0.2 }] } }] } }, plain);
   assert.equal(out.split('\n').filter((l) => /^    .*LogBox/.test(l)).length, 1);
 });
+
+test('verdict: a press held past the long-press delay is judged against the long-press taker', () => {
+  // fair-toucan: press gs-long --hold 800 fired long:1, yet said the scroll view takes the touch.
+  const related = { self: new Set([7]), inside: new Set(), ancestors: new Set([3]) };
+  const prediction = { receiver: { tag: 3, testID: 'gs-scroll', type: 'RCTScrollView', decidedIn: 'bubble' },
+    dragTakers: [{ tag: 7, testID: 'gs-long', gesture: 'longPress' }] };
+  const v = L.verdict({ target: "gs-long", prediction, held: [], related, holdMs: 800 });
+  assert.equal(v.conflict, null);
+  const short = L.verdict({ target: "gs-long", prediction, held: [], related, holdMs: 120 });
+  assert.match(short.conflict, /gs-scroll .* takes the touch/);
+});

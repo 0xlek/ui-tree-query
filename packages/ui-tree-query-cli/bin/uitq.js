@@ -155,8 +155,8 @@ Commands
               first mount, and ready (the last mount before --quiet ms without one, default 1000). The
               app records raw timestamps; the analyzer gives median / p90 per milestone and phase, the
               slowest phase, and outlier runs (host load is recorded per run). Saved with --out file.json
-              (default under ~/.uitq/startup). Simulators and emulators only (--serial picks an adb
-              device). uitq startup --compare before.json after.json: what moved beyond the runs' spread.
+              (default under ~/.uitq/startup). iOS: simulators; Android: emulators and USB devices
+              (--serial picks an adb device). uitq startup --compare before.json after.json: what moved beyond the runs' spread.
   run         Builds and launches a debug build of an Expo project with uitq inside, without touching the
               project: uitq run ios|android [--target <simulator or device>] [--project <dir>]
               [--metro-port <n>] [--server-url ws://host:8347] [--label <name>]. It builds in a shadow
@@ -1084,14 +1084,15 @@ async function main() {
       const held = heldUnseen ? [] : layersFmt.styleChanges(before, during);
       const released = layersFmt.styleChanges(before, after);
       const targetEntry = touchNodes.find((n) => n.tag === targetTag);
-      const v = layersFmt.verdict({ target: id || `${at.x},${at.y}`, prediction, held, related, pressing, drag: !!drag, disabled: !!(targetEntry && targetEntry.disabled) || !!(target && target.disabled) });
+      const heldMs = up.result && up.result.heldMs;
+      const v = layersFmt.verdict({ target: id || `${at.x},${at.y}`, prediction, held, related, pressing, drag: !!drag, disabled: !!(targetEntry && targetEntry.disabled) || !!(target && target.disabled), holdMs: typeof heldMs === 'number' ? heldMs : hold });
       // Only Pressable / Touchable* expose who holds the touch; a plain View responder does not.
       const observable = targetTag == null || responderReadable || pressing.some((p) => p.tag === targetTag);
       const warnings = [];
       if (replaced) warnings.push('another touch replaced this press before it lifted (that touch keeps the finger; this one was not lifted or cancelled)');
       if (heldUnseen) warnings.push(`the app answered after the ${hold} ms hold ended, so the pressed state was not observed while held (try --hold 400)`);
-      const heldMs = up.result && up.result.heldMs;
-      if (typeof heldMs === 'number' && (heldMs > hold + 50 || heldMs >= 500)) warnings.push(`held ${heldMs} ms instead of ${hold} ms (the UI thread was busy)${heldMs >= 500 ? ': long enough to count as a long press' : ''}`);
+      // Longer than asked (the UI thread was busy); past the long-press delay only matters when the asked hold was not.
+      if (typeof heldMs === 'number' && heldMs > hold + 50) warnings.push(`held ${heldMs} ms instead of ${hold} ms (the UI thread was busy)${heldMs >= 500 && hold < 500 ? ': long enough to count as a long press' : ''}`);
       return { device: layer.device, at, prediction, down: down.result, up: up.result, held, released, verdict: v, quiet, stylesSkipped: light ? recording : null, responderObservable: observable, ...(warnings.length ? { warnings } : {}) };
       } finally {
         await lift();
@@ -1426,6 +1427,14 @@ async function main() {
           // Its own handlers come with the measure read: no third read (touchmap) is needed.
           const ownHandlers = Array.isArray(j.handlers) && j.handlers.length > 0;
           const ok = rec && (rec.relation === 'self' || rec.relation === 'inside' || (!ownHandlers && rec.relation === 'ancestor'));
+          // React Native's dev overlay (the LogBox toast) above it takes touches across its container,
+          // wider than the toast drawn: a finger there reaches the overlay, not the app.
+          const stack = (l.result && l.result.stack) || [];
+          const own = stack.findIndex((v) => (typeof j.tag === 'number' && v.tag === j.tag) || (v.testID && v.testID === testID));
+          const overlay = stack.slice(0, own < 0 ? stack.length : own).find((v) => v.devOverlay && v.takesTouch);
+          if (overlay && !o.force) {
+            throw refusal(`${testID} is under ${overlay.devOverlay}, which takes touches there (its container is wider than the toast): a finger would not reach the app, so tap refuses to call its onPress. Dismiss the toast, or add --force.`, { status: 'covered', by: overlay });
+          }
           // Drawn over by something else (a sheet's backdrop, a scrim, a toast): a finger would press
           // that instead, so calling this onPress is something a user cannot do.
           if (t && t.hit && t.hit.relation === 'unrelated' && !o.force) {
@@ -1766,6 +1775,10 @@ async function main() {
     const list = res.result && (res.result.joined || res.result.nodes || res.result.testIDs || res.result.react);
     if (Array.isArray(list) && !list.length && !allowed) hint = await emptyHint({ port, device: res.device, cmd, params });
   }
+  if (hint && hint.noDiffs) {
+    console.log(`${format.c.dim(`${res.device} · ${res.app || ''}`)}\n${format.c.green(`No differences: declared and rendered styles agree for ${hint.noDiffs} element${hint.noDiffs === 1 ? '' : 's'}.`)}`);
+    return;
+  }
   if (hint && hint.startsWith('No matches')) {
     // Nothing with that test id exists at all: nothing could be judged, as tap and press say.
     console.log(`${format.c.dim(`${res.device} · ${res.app || ''}`)}\n${format.c.yellow(hint)}`);
@@ -1780,6 +1793,14 @@ async function main() {
 /** Why a filtered query came back empty: an unsupported pattern, or matches that are off screen. */
 async function emptyHint({ port, device, cmd, params }) {
   const t = params.match.testID;
+  // styles --diffs lists only elements whose styles differ: none listed, but the element exists.
+  if (params.diffsOnly) {
+    try {
+      const all = await query({ port, device, cmd: 'measure', params: { match: params.match, visibleOnly: false }, waitMs: 5000 });
+      const n = ((all.result && all.result.joined) || []).length;
+      if (n) return { noDiffs: n };
+    } catch {}
+  }
   if (typeof t === 'string' && /[[\]{}]/.test(t)) return `No matches. --testID supports * (any run) and ? (one character), not [ ] { }.`;
   if (params.visibleOnly === false) return 'No matches, including hidden and off-screen nodes.';
   try {
@@ -1814,7 +1835,7 @@ async function serve({ port, host, open }) {
   console.log(`${c.bold('uitq')} ${version}
   Web UI        ${c.cyan(local)}
   API           ${local}/api/<command>?device=<key>
-  Apps connect  ws://localhost:${port} (iOS simulator)  ws://10.0.2.2:${port} (Android emulator)${host === '127.0.0.1' ? c.dim('\n                Physical devices need --host 0.0.0.0 and the module url set to this machine') : ''}
+  Apps connect  ws://localhost:${port} (iOS simulator)  ws://10.0.2.2:${port} (Android emulator)${host === '127.0.0.1' ? c.dim(`\n                Android over USB: adb reverse tcp:${port} tcp:${port} and the module url ws://localhost:${port} (uitq run does both)\n                Other physical devices: --host 0.0.0.0 and the module url set to this machine`) : ''}
 `);
   if (open) {
     const opener = process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? 'start' : 'xdg-open';

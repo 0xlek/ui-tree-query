@@ -381,8 +381,11 @@ function styles(res, { diffsOnly = false } = {}) {
     // Well under the system's size: capped (maxFontSizeMultiplier). Android scales large sizes a little
     // less than its setting (nonlinear from Android 14), so only a clear gap counts as a cap.
     const r2 = (v) => Math.round(v * 100) / 100;
+    // The cap is read back from whole pixels (19.2 dp is 51 px at density 2.625, read as 19.43): to the
+    // nearest 0.05, as maxFontSizeMultiplier values are written.
+    const r05 = (v) => Math.round(v * 20) / 20;
     const scaleNote = (ratio) => ratio < 0.9 * fontScale
-      ? ` (system text size ×${r2(fontScale)}, capped at ×${r2(ratio)} by maxFontSizeMultiplier)`
+      ? ` (system text size ×${r2(fontScale)}, capped at ×${r05(ratio)} by maxFontSizeMultiplier)`
       : ` (system text size ×${r2(ratio)})`;
     const rows = keys.map((k) => [
       diffs.has(k) ? c.red('≠') : k in react && k in native ? c.green('=') : c.dim('·'),

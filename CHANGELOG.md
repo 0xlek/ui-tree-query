@@ -3,6 +3,16 @@
 User-visible changes of @0xlek/ui-tree-query and @0xlek/ui-tree-query-cli, newest first. IDs refer to
 the canary.21 audit (A = bug, B = feature, C = gestures).
 
+## 0.1.0-canary.77
+
+- `tap` refuses an element under React Native's LogBox toast whose container takes the touches (wider
+  than the toast drawn); it reported the tap as taken by the element (seen on a Pixel 9).
+- `press --hold` past the long-press delay is judged against the long-press taker: no false CONFLICT
+  when the long press fired, and no "held 800 ms instead of 800 ms".
+- `styles --diffs` with nothing different says so (exit 0) instead of "No matches" (exit 2).
+- A capped font scale is said to the nearest 0.05 (pixel rounding read 1.2 as 1.21 on a Pixel 9).
+- Help: startup runs on Android USB devices too; the server banner names the adb reverse route.
+
 ## 0.1.0-canary.76
 
 - `uitq run ios|android`: builds and launches a debug build of an Expo project with uitq inside,

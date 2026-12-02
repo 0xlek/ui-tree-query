@@ -142,7 +142,7 @@ function styleChanges(before, after) {
  * Who reacted to a press: the elements whose rendered style changed while it was held, relative to
  * the element the press was aimed at (`targetTag`, with its ancestors and descendants by tag path).
  */
-function verdict({ target, prediction, held, related, pressing = [], drag = false, disabled = false }) {
+function verdict({ target, prediction, held, related, pressing = [], drag = false, disabled = false, holdMs = 0 }) {
   // A press at coordinates only (no test id) has no target to judge: just report who reacted.
   if (!related.self.size) {
     const responders = pressing.filter((p) => typeof p.pressState === 'string' && p.pressState.startsWith('RESPONDER_ACTIVE'));
@@ -151,7 +151,10 @@ function verdict({ target, prediction, held, related, pressing = [], drag = fals
   const reacted = held.map((ch) => ch.id);
   const own = held.filter((ch) => related.self.has(ch.tag) || related.inside.has(ch.tag));
   const ancestors = held.filter((ch) => related.ancestors.has(ch.tag));
-  const receiver = prediction && prediction.receiver;
+  // Held past the long-press delay (500 ms by default), the touch goes to the long-press taker, not the
+  // element a tap would reach.
+  const longPress = holdMs >= 500 ? ((prediction && prediction.dragTakers) || []).find((d) => d.gesture === 'longPress') : null;
+  const receiver = longPress || (prediction && prediction.receiver);
   // Pressability state while the touch is held: the decisive signal for Pressable / Touchable*.
   // Only the target's own press state proves anything about the target (a plain View responder
   // has none; its children's state says nothing about it).

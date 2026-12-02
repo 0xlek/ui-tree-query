@@ -698,7 +698,8 @@ test('perf start, stop prints the report (exit 1 with warnings), nodes prints wh
   assert.equal(s.code, 0, s.stdout + s.stderr);
   assert.match(s.stdout, /React renders, Fabric commits and mounts/);
   assert.match(s.stdout, /session p-\d{8}-\d{6}-[0-9a-f]{4}/);
-  const st = await uitq(['perf', 'stop', '--port', String(port)]);
+  // The server compiles the analyzer on first use (slow on a CI runner): more than the usual 20 s.
+  const st = await uitq(['perf', 'stop', '--port', String(port)], { timeout: 90000 });
   assert.equal(st.code, 1, st.stdout + st.stderr);
   assert.deepEqual(seen, ['start', 'stop']);
   assert.deepEqual(acks, [0, 1]);  // each chunk acknowledged once it was stored
@@ -794,6 +795,33 @@ test('scroll on to a grown end works with a server older than the CLI (no "again
   assert.equal(r.code, 0, r.stdout + r.stderr);
   assert.equal(sent.length, 2);
   assert.match(r.stdout, /now at 0,600 of max 0,600/);
+});
+
+test('tap refuses an element under the LogBox toast container, which takes the touches', async (t) => {
+  // fair-toucan (Pixel 9): the toast is drawn at y 826, its SafeAreaView takes touches from y 760 to 903.
+  const port = await freePort();
+  const server = await serve(port, tmpDir());
+  t.after(() => server.child.kill());
+  let touched = false;
+  const app = await fakeApp(port, hello({ platform: 'android', os: 'Android 17' }), (m) => {
+    const ok = (result) => ({ type: 'response', id: m.id, ok: true, result });
+    const vis = { screenVisibleRect: { x: 0, y: 860, w: 411, h: 40 }, screenFrame: { x: 0, y: 860, w: 411, h: 40 } };
+    if (m.cmd === 'screens') return ok({ ok: true, screens: [] });
+    if (m.cmd === 'measure') return ok({ joined: [{ testID: 'ls-row-2999', tag: 9, status: 'visible', handlers: ['onClick'], native: vis }] });
+    if (m.cmd === 'layers') {
+      return ok({ stack: [{ type: 'RCTSafeAreaView', tag: 70, devOverlay: 'React Native LogBox toast (dev only)', takesTouch: true },
+                          { testID: 'ls-row-2999', tag: 9, takesTouch: true }],
+                  touch: { hit: { testID: 'ls-row-2999', relation: 'self' }, receiver: { testID: 'ls-row-2999', relation: 'self' } } });
+    }
+    if (m.cmd === 'touch') touched = true;
+    return ok({});
+  });
+  t.after(() => app.close());
+  await new Promise((r) => setTimeout(r, 100));
+  const r = await uitq(['tap', 'ls-row-2999', '--port', String(port)]);
+  assert.equal(r.code, 1, r.stdout + r.stderr);
+  assert.match(r.stderr, /under React Native LogBox toast \(dev only\), which takes touches there/);
+  assert.equal(touched, false);
 });
 
 test('tap refuses when only a scroll view would take the touch, and reads again an element still mounting', async (t) => {

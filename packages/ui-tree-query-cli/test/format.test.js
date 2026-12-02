@@ -176,3 +176,9 @@ test('styles says when the system text size scaled a font, and measure says when
   const m = { device: 'd', result: { joined: [{ testID: 'ax-aria', type: 'RCTView', status: 'visible', a11yHidden: 'aria-hidden', native: {} }] } };
   assert.match(strip(measure(m)), /a11y\s+hidden from screen readers \(aria-hidden\)/);
 });
+
+test('styles: a capped font scale read back from whole pixels is said to the nearest 0.05', () => {
+  // ax-capped on a Pixel 9 (density 2.625): 16 × 1.2 = 19.2 dp drawn as 51 px, read as 19.43.
+  const res = { device: 'android-x', result: { fontScale: 1.5, nodes: [{ testID: 'ax-capped', react: { text: { fontSize: 16 } }, native: { text: { fontSize: 19.43 } }, diffs: [{ prop: 'text.fontSize' }] }] } };
+  assert.match(format.styles(res), /capped at ×1\.2 by maxFontSizeMultiplier/);
+});
