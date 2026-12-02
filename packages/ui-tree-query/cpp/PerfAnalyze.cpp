@@ -240,8 +240,22 @@ Json analyze(const Session &s) {
   if (!devSurfaces.empty() || !devCommits.empty() || std::any_of(s.renders.begin(), s.renders.end(), [](const RenderCommit &rc) { return rc.devOnly; })) {
     Session app = s;
     app.commits.clear();
+    // Views a dropped commit created (LogBox's toast): later commits that only change those are LogBox's too.
+    std::set<int> devTags;
+    std::vector<size_t> order(s.commits.size());
+    for (size_t i = 0; i < order.size(); i++) order[i] = i;
+    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return s.commits[a].t0 < s.commits[b].t0; });
+    std::set<size_t> dropped;
+    for (size_t i : order) {
+      const Commit &c = s.commits[i];
+      bool onlyDev = !devTags.empty() && !c.mutations.empty() &&
+                     std::all_of(c.mutations.begin(), c.mutations.end(), [&](const Mutation &m) { return devTags.count(m.tag) > 0; });
+      if (!devSurfaces.count(c.surface) && !devCommits.count(i) && !onlyDev) continue;
+      dropped.insert(i);
+      for (auto &m : c.mutations) if (m.type == 1) devTags.insert(m.tag);
+    }
     for (size_t i = 0; i < s.commits.size(); i++) {
-      if (!devSurfaces.count(s.commits[i].surface) && !devCommits.count(i)) app.commits.push_back(s.commits[i]);
+      if (!dropped.count(i)) app.commits.push_back(s.commits[i]);
     }
     app.renders.erase(std::remove_if(app.renders.begin(), app.renders.end(), [&](const RenderCommit &rc) { return rc.dev || rc.devOnly || devSurfaces.count(rc.surface) > 0; }), app.renders.end());
     return analyze(app);

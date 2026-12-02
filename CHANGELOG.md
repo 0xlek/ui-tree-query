@@ -3,6 +3,12 @@
 User-visible changes of @0xlek/ui-tree-query and @0xlek/ui-tree-query-cli, newest first. IDs refer to
 the canary.21 audit (A = bug, B = feature, C = gestures).
 
+## 0.1.0-canary.44
+
+### perf
+- LogBox's toast moving in after it mounts (a commit changing only the toast's views) is left out
+  with the commit that created it: "screen done" no longer waits for it.
+
 ## 0.1.0-canary.43
 
 ### gestures

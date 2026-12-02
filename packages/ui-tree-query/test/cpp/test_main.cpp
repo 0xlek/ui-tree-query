@@ -2706,6 +2706,11 @@ TEST(perf_leaves_react_natives_logbox_surface_out) {
   pf::RenderCommit trc;
   trc.t = 202; trc.surface = 11; trc.devOnly = true;
   s.renders.push_back(trc);
+  // Then the toast's own views move (an animation commit on the app's surface): LogBox's too.
+  pf::Commit slide;
+  slide.t0 = 290; slide.t1 = 291; slide.mountT = 1260; slide.source = 0; slide.surface = 11;
+  slide.mutations = {{16, 900, -1, "SafeAreaView", 2, 3}, {16, 901, -1, "View", 2, 3}};
+  s.commits.push_back(slide);
   std::sort(s.commits.begin(), s.commits.end(), [](const pf::Commit &a, const pf::Commit &b) { return a.t0 < b.t0; });
   std::sort(s.renders.begin(), s.renders.end(), [](const pf::RenderCommit &a, const pf::RenderCommit &b) { return a.t < b.t; });
   Json a = pf::analyze(s);
