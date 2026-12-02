@@ -873,6 +873,28 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
       if (auto dv = reactNodes[(size_t)a].get("devOverlay")) reactNodes[i].set("devOverlay", *dv);
     }
   }
+  // React Native's LogBox inspector open over the app (dev only): a JS error the app did not handle,
+  // such as a render error at launch. Its title ("Render Error") and message, from its body.
+  for (size_t i : hosts) {
+    bool body = false;
+    for (auto &o : owners[i]) body = body || o == "LogBoxInspectorBody";
+    if (!body) continue;
+    // In reading order (depth first): the title ("Render Error"), then the message.
+    std::vector<std::string> texts;
+    std::vector<long> todo{(long)i};
+    for (size_t seen = 0; !todo.empty() && seen < 200 && texts.size() < 2; seen++) {
+      long h = todo.back();
+      todo.pop_back();
+      if (auto t = str(reactNodes[(size_t)h].get("text")); t && !t->empty()) texts.push_back(*t);
+      if (auto ch = hostChildren.find(h); ch != hostChildren.end()) todo.insert(todo.end(), ch->second.rbegin(), ch->second.rend());
+    }
+    Json fe = Json::object();
+    fe.set("by", Json::string("LogBox"));
+    if (!texts.empty()) fe.set("title", Json::string(uitq::utf8Prefix(texts[0], 120)));
+    if (texts.size() > 1) fe.set("message", Json::string(uitq::utf8Prefix(texts[1], 300)));
+    out.set("fatalError", std::move(fe));
+    break;
+  }
 
   // Hidden from screen readers (VoiceOver, TalkBack), though drawn and touchable: the prop that hides
   // it, on this platform. aria-hidden hides on both; accessibilityElementsHidden only on iOS and
@@ -2564,14 +2586,15 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
             if (auto b = at(*p.node, "style", "backgroundColor")) return b;
             return p.node->get("backgroundColor");
           };
-          // The first opaque thing under its middle; an image or other content there has no single
-          // colour, so nothing is compared.
+          // The first thing drawn under its middle, when it is opaque. A translucent background (a dark
+          // scrim over a white page), an image or other content there has no single colour: nothing is
+          // compared.
           const Json *under = nullptr;
           if (self.opaque()) under = bgOf(self);
           else {
             for (size_t q : layers::stackAt(lm, cx, cy)) {
-              if (lm.nodes[q].order >= self.order || !lm.nodes[q].opaque()) continue;
-              under = bgOf(lm.nodes[q]);
+              if (lm.nodes[q].order >= self.order || !lm.nodes[q].paints()) continue;
+              if (lm.nodes[q].opaque()) under = bgOf(lm.nodes[q]);
               break;
             }
           }

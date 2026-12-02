@@ -772,6 +772,15 @@ TEST(text_nobody_can_read_is_invisible_text) {
                           fiber(1, 5, "RCTText", 12, R"({"testID":"white-on-photo"})", arr4(10, 40, 100, 20))});
   Json f2 = query("fits", R"({"visibleOnly":false})", withImage, r2);
   CHECK_EQ(str(at(find(*f2.get("nodes"), "white-on-photo"), {"verdict"})), "fits");
+  // White text on a translucent dark panel over a white page (React Native's LogBox): readable.
+  std::string scrim = window(nv(10, 0, 0, 400, 300, R"(,"order":2,"backgroundColor":"#FFFFFFFF")",
+                                nv(14, 0, 30, 400, 40, R"(,"order":3,"backgroundColor":"#1E1E1EE6")") + "," +
+                                nv(12, 10, 40, 100, 20, std::string(R"(,"order":4,"style":{"text":{"color":"#FFFFFFFF"}})") + tm)));
+  std::string r4 = react({fiber(-1, 3, nullptr, 0, "null"), fiber(0, 5, "RCTView", 10, R"({"testID":"card"})", arr4(0, 0, 400, 300)),
+                          fiber(1, 5, "RCTView", 14, R"({"testID":"panel"})", arr4(0, 30, 400, 40)),
+                          fiber(1, 5, "RCTText", 12, R"({"testID":"white-on-scrim"})", arr4(10, 40, 100, 20))});
+  Json f4 = query("fits", R"({"visibleOnly":false})", scrim, r4);
+  CHECK_EQ(str(at(find(*f4.get("nodes"), "white-on-scrim"), {"verdict"})), "fits");
   CHECK_EQ(str(at(find(*f.get("nodes"), "white-on-white"), {"verdict"})), "invisible-text");
   CHECK_EQ(str(at(find(*f.get("nodes"), "normal"), {"verdict"})), "fits");
 }
@@ -6139,15 +6148,15 @@ TEST(startup_analysis_finds_milestones_phases_ready_and_outliers) {
   Json r = uitq::startup::analyze(runs);
   CHECK_EQ(num(r.get("counted")), 5);  // the warm-up is left out
   const Json *ms = r.get("milestones");
-  CHECK(ms && ms->a.size() == 6);
-  if (ms && ms->a.size() == 6) {
+  CHECK(ms && ms->a.size() == 5);
+  if (ms && ms->a.size() == 5) {
     CHECK_EQ(str(ms->a[0].get("key")), "processStart");
-    CHECK_EQ(str(ms->a[3].get("key")), "runJSBundleStart");
-    CHECK_EQ(str(ms->a[5].get("key")), "ready");
-    CHECK_EQ(num(at(&ms->a[5], {"at", "median"})), 1200);  // the last mount before a second of quiet
+    CHECK_EQ(str(ms->a[2].get("key")), "reactNativeStart");  // React Native's markers, one milestone at the earliest
+    CHECK_EQ(str(ms->a[4].get("key")), "ready");
+    CHECK_EQ(num(at(&ms->a[4], {"at", "median"})), 1200);  // the last mount before a second of quiet
   }
   // The slowest phase: first mount -> ready (about 0.8 s of mounting), named for people.
-  CHECK_EQ(str(at(r.get("slowestPhase"), {"label"})), "first mount → screen ready");
+  CHECK_EQ(str(at(r.get("slowestPhase"), {"label"})), "first mount of the app's views → screen ready");
   // Run 5: far slower than the rest, on a much busier host.
   const Json *runs5 = &r.get("perRun")->a[5];
   std::string notes = runs5->get("notes") ? runs5->get("notes")->dump() : "";
@@ -6156,8 +6165,47 @@ TEST(startup_analysis_finds_milestones_phases_ready_and_outliers) {
   // A record taken while still mounting has no ready.
   std::vector<Json> early{Json::parse(R"({"run":1,"record":{"now":1500,"marks":{"processStart":1000},"mounts":[1400,1450]}})")};
   Json e = uitq::startup::analyze(early);
-  CHECK_EQ(num(e.get("counted")), 0);
-  CHECK(e.get("perRun")->a[0].dump().find("still mounting") != std::string::npos);
+  CHECK_EQ(num(e.get("counted")), 1);  // counted for its milestones, without a ready
+  CHECK_EQ(num(e.get("settled")), 0);
+  CHECK(e.get("perRun")->a[0].dump().find("still rendering") != std::string::npos);
+  CHECK(e.get("milestones")->dump().find("firstMount") != std::string::npos);
+  CHECK(e.get("milestones")->dump().find("\"ready\"") == std::string::npos);
+}
+
+TEST(startup_ready_follows_react_not_animation_frames_and_failed_runs_do_not_count) {
+  // Budgets: the empty root mounts first; React commits the app at 1000 and its content at 1800 (after
+  // a fetch shorter than the quiet time); an animation then mounts a frame every 16 ms until 4700,
+  // which React did not render.
+  std::string mounts = "300,1010,1810";
+  for (int t = 1826; t <= 4700; t += 16) mounts += "," + std::to_string(t);
+  std::string rec = R"({"now":8000,"bundleStart":600,"marks":{"processStart":0},"reactNative":{"appStartupStart":400,"runJSBundleStart":400.0001},"reactCommits":[1000,1800],"mounts":[)" + mounts + "]}";
+  std::vector<Json> runs{Json::parse(R"({"run":1,"record":)" + rec + "}"), Json::parse(R"({"run":2,"record":)" + rec + "}"),
+                         Json::parse(R"({"run":3,"failed":"Render Error: boom","record":)" + rec + "}")};
+  Json r = uitq::startup::analyze(runs);
+  CHECK_EQ(num(r.get("counted")), 2);
+  CHECK_EQ(num(r.get("failed")), 1);
+  std::string m = r.get("milestones")->dump();
+  auto med = [&](const char *key) {
+    for (auto &x : r.get("milestones")->a) if (str(x.get("key")) == key) return num(at(&x, {"at", "median"}));
+    return -1.0;
+  };
+  CHECK_EQ(med("bundleStart"), 600);
+  CHECK_EQ(med("firstReactCommit"), 1000);
+  CHECK_EQ(med("firstMount"), 1010);  // not the empty root's 300
+  CHECK_EQ(med("ready"), 1810);       // React's last commit, on screen; not the animation's end
+  CHECK(r.get("perRun")->a[2].dump().find("failed: Render Error: boom") != std::string::npos);
+}
+
+TEST(startup_runs_a_few_ms_apart_are_not_outliers) {
+  // lib-test: readies within 78 ms (2551-2629) were called "much faster than the others".
+  std::vector<Json> runs;
+  int k = 0;
+  for (double last : {2600.0, 2600.0, 2600.0, 2550.0, 2550.0}) {
+    std::string rec = R"({"now":)" + std::to_string(last + 3000) + R"(,"marks":{"processStart":0},"mounts":[1000,)" + std::to_string(last) + "]}";
+    runs.push_back(Json::parse(R"({"run":)" + std::to_string(++k) + R"(,"record":)" + rec + "}"));
+  }
+  Json r = uitq::startup::analyze(runs);
+  CHECK(r.get("perRun")->dump().find("outlier") == std::string::npos);
 }
 
 TEST(startup_moments_logged_together_are_one_milestone) {
@@ -6167,7 +6215,7 @@ TEST(startup_moments_logged_together_are_one_milestone) {
   Json r = uitq::startup::analyze(runs);
   const Json *ms = r.get("milestones");
   CHECK(ms && ms->a.size() == 4);
-  if (ms && ms->a.size() == 4) CHECK_EQ(str(ms->a[1].get("label")), "JS bundle runs · JS runtime starts · React Native starts");
+  if (ms && ms->a.size() == 4) CHECK_EQ(str(ms->a[1].get("label")), "React Native starts");
   for (auto &p : r.get("phases")->a) CHECK(num(at(&p, {"ms", "median"})) > 0);
 }
 

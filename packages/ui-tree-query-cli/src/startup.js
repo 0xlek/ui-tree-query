@@ -53,11 +53,22 @@ async function launcher(rec, opts = {}) {
   throw new Error(`uitq startup does not know how to relaunch a ${rec.platform} app`);
 }
 
-/** Whether a launch record has seen the screen settle: something mounted, then `quietMs` of nothing. */
+/** Whether a launch record has seen the screen settle: React rendered, then `quietMs` without React
+ * changing the screen (mounts when the record has no React commits). Animation frames do not count. */
 function settled(record, quietMs) {
-  const mounts = (record && Array.isArray(record.mounts) && record.mounts) || [];
-  if (!mounts.length || typeof record.now !== 'number') return false;
-  return record.now - mounts[mounts.length - 1] >= quietMs + 300;
+  if (!record || typeof record.now !== 'number') return false;
+  const commits = Array.isArray(record.reactCommits) ? record.reactCommits : [];
+  const ev = commits.length ? commits : Array.isArray(record.mounts) ? record.mounts : [];
+  if (!ev.length) return false;
+  return record.now - ev[ev.length - 1] >= quietMs + 300;
+}
+
+/** A run that crashed: React Native's fatal-error screen (LogBox inspector) or its native RedBox. */
+function failure(res) {
+  const r = (res && res.result) || {};
+  if (r.fatalError) return [r.fatalError.title, r.fatalError.message].filter(Boolean).join(': ') || 'a fatal JS error (LogBox)';
+  if (r.redBox) return `RedBox: ${r.redBox.message || 'a fatal error'}`;
+  return null;
 }
 
 const ms = (v) => (typeof v === 'number' && Number.isFinite(v) ? `${Math.round(v)}` : '-');
@@ -68,10 +79,11 @@ function format(saved, c) {
   const lines = [];
   const warm = (r.perRun || []).filter((x) => x.warmup).length;
   lines.push(`${saved.device} · startup · ${r.counted} of ${r.runs - warm} runs counted${warm ? ` (+${warm} warm-up)` : ''} · ${saved.where}`);
+  if (r.failed) lines.push(c.red(`${r.failed} run${r.failed === 1 ? '' : 's'} failed (a fatal error on screen) and ${r.failed === 1 ? 'is' : 'are'} not counted: the app does not start cleanly.`));
   if (saved.debug) lines.push(c.yellow('Debug build: the bundle comes from Metro and JS is not optimised. Compare runs with each other (uitq startup --compare), not with a release build.'));
   const ready = (r.milestones || []).find((m) => m.key === 'ready');
-  if (!r.counted) lines.push(c.red(`No run settled: the screen kept mounting with less than ${ms(r.quietMs)} ms between mounts (a JS-driven animation, a poll?). Try a smaller --quiet.`));
-  if (ready) lines.push(`${c.bold(`ready ${ms(ready.at.median)} ms`)} median (p90 ${ms(ready.at.p90)}, ${ms(ready.at.min)}–${ms(ready.at.max)}) after the process started; ready = the last mount before ${ms(r.quietMs)} ms without one`);
+  if (r.counted && !r.settled) lines.push(c.red(`No run settled: React kept rendering with less than ${ms(r.quietMs)} ms between renders (a timer or a poll re-rendering?). Try a smaller --quiet.`));
+  if (ready) lines.push(`${c.bold(`ready ${ms(ready.at.median)} ms`)} median (p90 ${ms(ready.at.p90)}, ${ms(ready.at.min)}–${ms(ready.at.max)}) after the process started; ready = React's last render on screen before ${ms(r.quietMs)} ms without one (animation frames do not count)`);
   const mw = Math.max(9, ...(r.milestones || []).map((m) => m.label.length));
   lines.push('', `${'MILESTONE'.padEnd(mw)} ${'MEDIAN'.padStart(7)} ${'P90'.padStart(7)} ${'MIN'.padStart(7)} ${'MAX'.padStart(7)}`);
   for (const m of r.milestones || []) lines.push(`${m.label.padEnd(mw)} ${ms(m.at.median).padStart(7)} ${ms(m.at.p90).padStart(7)} ${ms(m.at.min).padStart(7)} ${ms(m.at.max).padStart(7)}`);
@@ -90,6 +102,8 @@ function format(saved, c) {
 
 function formatCompare(cmp, a, b, c) {
   const lines = [`startup · ${a} → ${b} · ${cmp.verdict ? c.bold(cmp.verdict) : 'no ready in both'}${typeof cmp.readyChange === 'number' ? ` (ready ${cmp.readyChange > 0 ? '+' : ''}${ms(cmp.readyChange)} ms)` : ''}`];
+  if (cmp.failedAfter) lines.push(c.red(`${cmp.failedAfter} run${cmp.failedAfter === 1 ? '' : 's'} of ${b} failed (a fatal error on screen): the change breaks startup.`));
+  if (cmp.failedBefore) lines.push(c.yellow(`${cmp.failedBefore} run${cmp.failedBefore === 1 ? '' : 's'} of ${a} failed.`));
   for (const [title, list] of [['MILESTONE', cmp.milestones], ['PHASE', cmp.phases]]) {
     const w = Math.max(title.length, ...(list || []).map((x) => String(x.label || x.key).length));
     lines.push('', `${title.padEnd(w)} ${'BEFORE'.padStart(7)} ${'AFTER'.padStart(7)} ${'CHANGE'.padStart(8)}`);
@@ -103,4 +117,4 @@ function formatCompare(cmp, a, b, c) {
   return lines.join('\n');
 }
 
-module.exports = { launcher, settled, format, formatCompare };
+module.exports = { launcher, settled, failure, format, formatCompare };

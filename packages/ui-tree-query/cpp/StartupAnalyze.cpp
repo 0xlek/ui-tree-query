@@ -22,15 +22,15 @@ const Milestone kMilestones[] = {
     {"processStart", "process started"},
     {"appDelegate", "app delegate created"},
     {"applicationCreate", "Application.onCreate"},
-    {"appStartupStart", "React Native starts"},
+    {"reactNativeStart", "React Native starts"},
     {"activityCreate", "Activity.onCreate"},
-    {"initReactRuntimeStart", "JS runtime starts"},
     {"didFinishLaunching", "didFinishLaunching returned"},
-    {"runJSBundleStart", "JS bundle runs"},
     {"activityResume", "Activity resumed"},
     {"didBecomeActive", "app active"},
+    {"bundleStart", "JS bundle starts"},
     {"appStartupEnd", "React Native startup done"},
-    {"firstMount", "first mount"},
+    {"firstReactCommit", "first React render committed"},
+    {"firstMount", "first mount of the app's views"},
     {"ready", "screen ready"},
 };
 
@@ -83,6 +83,7 @@ Json stats(const std::vector<double> &v) {
 struct Run {
   int index = 0;
   bool warmup = false;
+  std::string failed;  // the run crashed or showed a fatal error: not counted
   std::optional<double> load;
   std::map<std::string, double> at;  // milestone -> ms after the process started
   std::vector<std::string> notes;
@@ -93,6 +94,10 @@ Run readRun(const Json &in, const Options &o) {
   r.index = int(num(in.get("run")).value_or(0));
   r.warmup = in.get("warmup") && in.get("warmup")->t == Json::T::Bool && in.get("warmup")->b;
   r.load = num(in.get("load"));
+  if (auto f = in.get("failed"); f && f->isStr() && !f->s.empty()) {
+    r.failed = f->s;
+    r.notes.push_back("failed: " + f->s);
+  }
   const Json *rec = in.get("record");
   if (!rec || !rec->isObj()) {
     r.notes.push_back("no record");
@@ -105,26 +110,60 @@ Run readRun(const Json &in, const Options &o) {
     }
   }
   if (const Json *rn = rec->get("reactNative"); rn && rn->isObj()) {
+    // React Native logs its start, runtime and bundle markers together (the same microsecond on both
+    // platforms): one milestone, at the earliest of them.
+    std::optional<double> start;
     for (auto &kv : rn->o) {
-      if (auto v = num(&kv.second)) abs[kv.first] = *v;
+      auto v = num(&kv.second);
+      if (!v) continue;
+      if (kv.first == "appStartupEnd") abs[kv.first] = *v;
+      else start = start ? std::min(*start, *v) : *v;
+    }
+    if (start) abs["reactNativeStart"] = *start;
+  }
+  if (auto b = num(rec->get("bundleStart"))) abs["bundleStart"] = *b;
+  auto times = [&](const char *k) {
+    std::vector<double> v;
+    if (const Json *a = rec->get(k); a && a->isArr()) {
+      for (auto &x : a->a) {
+        if (auto t = num(&x)) v.push_back(*t);
+      }
+    }
+    std::sort(v.begin(), v.end());
+    return v;
+  };
+  std::vector<double> mounts = times("mounts"), commits = times("reactCommits");
+  if (!commits.empty()) abs["firstReactCommit"] = commits.front();
+  // The app's first views: the first mount once React committed (earlier mounts are the empty root).
+  for (double m : mounts) {
+    if (commits.empty() || m >= commits.front()) {
+      abs["firstMount"] = m;
+      break;
     }
   }
-  std::vector<double> mounts;
-  if (const Json *ms = rec->get("mounts"); ms && ms->isArr()) {
-    for (auto &x : ms->a) {
-      if (auto v = num(&x)) mounts.push_back(*v);
-    }
-  }
-  std::sort(mounts.begin(), mounts.end());
-  if (!mounts.empty()) {
-    abs["firstMount"] = mounts.front();
-    // Ready: the last mount before the screen stayed still for quietMs. A recording that ends sooner
-    // than that after its last mount has not seen the screen settle.
-    double now = num(rec->get("now")).value_or(mounts.back());
+  // Ready: the last time React changed the screen before it stayed still for quietMs. React's commits
+  // only, so an animation's frames (native or JS-driven, not React renders) do not keep it from
+  // settling; without them (an older app), the mounts.
+  const std::vector<double> &ev = commits.empty() ? mounts : commits;
+  if (!ev.empty()) {
+    double now = num(rec->get("now")).value_or(ev.back());
     size_t k = 0;
-    while (k + 1 < mounts.size() && mounts[k + 1] - mounts[k] < o.quietMs) k++;
-    if (k + 1 < mounts.size() || now - mounts.back() >= o.quietMs) abs["ready"] = mounts[k];
-    else r.notes.push_back("still mounting when the record was taken");
+    while (k + 1 < ev.size() && ev[k + 1] - ev[k] < o.quietMs) k++;
+    if (k + 1 < ev.size() || now - ev.back() >= o.quietMs) {
+      double t = ev[k];
+      // On screen at the mount that follows that commit.
+      if (!commits.empty()) {
+        for (double m : mounts) {
+          if (m >= t) {
+            t = m;
+            break;
+          }
+        }
+      }
+      abs["ready"] = t;
+    } else {
+      r.notes.push_back("still rendering when the record was taken");
+    }
   } else {
     r.notes.push_back("nothing mounted");
   }
@@ -146,9 +185,18 @@ Run readRun(const Json &in, const Options &o) {
 Json analyze(const std::vector<Json> &input, const Options &o) {
   std::vector<Run> runs;
   for (auto &in : input) runs.push_back(readRun(in, o));
+  // Counted: every run that is not the warm-up and did not fail. Ready only where it settled.
   std::vector<const Run *> counted;
+  size_t settled = 0, failed = 0;
   for (auto &r : runs) {
-    if (!r.warmup && r.at.count("ready")) counted.push_back(&r);
+    if (r.warmup) continue;
+    if (!r.failed.empty()) {
+      failed++;
+      continue;
+    }
+    if (!r.at.count("processStart")) continue;
+    counted.push_back(&r);
+    settled += r.at.count("ready");
   }
 
   // Milestones, in the order their medians fall.
@@ -158,32 +206,20 @@ Json analyze(const std::vector<Json> &input, const Options &o) {
   }
   std::vector<std::pair<std::string, double>> order;
   for (auto &[k, v] : values) {
-    if (v.size() * 2 >= counted.size()) order.push_back({k, quantile(v, 0.5)});  // seen in most runs
+    // Seen in most runs (ready: in most of those that settled).
+    if (v.size() * 2 >= (k == "ready" ? settled : counted.size()) && !v.empty()) order.push_back({k, quantile(v, 0.5)});
   }
   std::stable_sort(order.begin(), order.end(), [](auto &a, auto &b) { return a.second < b.second; });
-  // Moments a platform logs together (iOS logs React Native's start, runtime and bundle markers in
-  // the same microsecond): one row, so no zero-length phases between them.
   std::map<std::string, std::string> labels;
   for (auto &[k, med] : order) labels[k] = labelOf(k);
-  for (size_t i = 1; i < order.size();) {
-    const std::string &a = order[i - 1].first, &b = order[i].first;
-    bool together = !counted.empty();
-    for (auto *r : counted) {
-      if (!r->at.count(a) || !r->at.count(b) || std::fabs(r->at.at(a) - r->at.at(b)) >= 1) together = false;
-    }
-    if (together && b != "ready" && b != "firstMount") {
-      labels[a] += " · " + labels[b];
-      order.erase(order.begin() + long(i));
-    } else {
-      i++;
-    }
-  }
 
   Json out = Json::object();
   out.set("ok", Json::boolean(true));
   out.set("quietMs", Json::number(o.quietMs));
   out.set("runs", Json::number(double(runs.size())));
   out.set("counted", Json::number(double(counted.size())));
+  out.set("settled", Json::number(double(settled)));
+  if (failed) out.set("failed", Json::number(double(failed)));
   Json milestones = Json::array();
   for (auto &[k, med] : order) {
     Json m = Json::object();
@@ -226,10 +262,12 @@ Json analyze(const std::vector<Json> &input, const Options &o) {
   // Runs, with outliers: "ready" far from the others (3 MADs), or the host much busier than usual.
   std::vector<double> readies, loads;
   for (auto *r : counted) {
-    readies.push_back(r->at.at("ready"));
+    if (r->at.count("ready")) readies.push_back(r->at.at("ready"));
     if (r->load) loads.push_back(*r->load);
   }
-  double readyMad = mad(readies), loadMedian = loads.empty() ? NAN : quantile(loads, 0.5);
+  // A floor of 2 % of the median: runs a few ms apart are not outliers.
+  double readyMad = std::max(mad(readies), readies.empty() ? 0.0 : 0.02 * quantile(readies, 0.5));
+  double loadMedian = loads.empty() ? NAN : quantile(loads, 0.5);
   Json list = Json::array();
   for (auto &r : runs) {
     Json j = Json::object();
@@ -286,15 +324,18 @@ Json compare(const Json &before, const Json &after) {
       r.set("change", Json::number(r1(d)));
       if (a[key].first > 0) r.set("changeShare", Json::number(std::round(d / a[key].first * 1000) / 1000));
       // Within the runs' own spread: not a change that these runs can show.
-      double noise = std::max(a[key].second, b[key].second);
+      double noise = std::max({a[key].second, b[key].second, 0.02 * std::fabs(a[key].first)});
       r.set("beyondNoise", Json::boolean(std::fabs(d) > 2 * noise && std::fabs(d) >= 5));
       rows.push(std::move(r));
     }
     out.set(list, std::move(rows));
   }
+  for (auto [name, rep] : {std::pair<const char *, const Json *>{"failedBefore", &before}, {"failedAfter", &after}}) {
+    if (auto f = num(rep->get("failed")); f && *f > 0) out.set(name, Json::number(*f));
+  }
   auto ra = medians(before, "milestones", "at"), rb = medians(after, "milestones", "at");
   if (ra.count("ready") && rb.count("ready")) {
-    double d = rb["ready"].first - ra["ready"].first, noise = std::max(ra["ready"].second, rb["ready"].second);
+    double d = rb["ready"].first - ra["ready"].first, noise = std::max({ra["ready"].second, rb["ready"].second, 0.02 * ra["ready"].first});
     out.set("verdict", Json::string(std::fabs(d) <= 2 * noise || std::fabs(d) < 5 ? "within noise" : d < 0 ? "faster" : "slower"));
     out.set("readyChange", Json::number(r1(d)));
   }

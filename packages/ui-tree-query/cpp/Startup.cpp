@@ -13,6 +13,7 @@
 #include <react/renderer/components/root/RootShadowNode.h>
 #include <react/renderer/uimanager/UIManager.h>
 #include <react/renderer/uimanager/UIManagerBinding.h>
+#include <react/renderer/uimanager/UIManagerCommitHook.h>
 #include <react/renderer/uimanager/UIManagerMountHook.h>
 
 #include <unistd.h>
@@ -39,20 +40,46 @@ constexpr double kWindowMs = 120000;  // mounts are kept for the first two minut
 std::mutex gMu;
 std::vector<std::pair<std::string, double>> gMarks;
 std::vector<double> gMounts;
+std::vector<double> gReactCommits;  // commits React made (renders), not animation or native state updates
 double gAttachedT = -1;
+double gBundleStart = -1;  // Metro's __BUNDLE_START_TIME__: the bundle's first statement
 std::atomic<bool> gOpen{true};  // false once the window passed or the list is full: a mount then costs a load
+jsi::Runtime *gRuntime = nullptr;  // the attached runtime, read on its own (JS) thread at React's first commit
 
-class MountHook : public fr::UIManagerMountHook {
+bool inWindow(double t) { return gAttachedT >= 0 && t - gAttachedT < kWindowMs; }
+
+class Hooks : public fr::UIManagerCommitHook, public fr::UIManagerMountHook {
  public:
+  void commitHookWasRegistered(const fr::UIManager &) noexcept override {}
+  void commitHookWasUnregistered(const fr::UIManager &) noexcept override {}
+
+  fr::RootShadowNode::Unshared shadowTreeWillCommit(const fr::ShadowTree &, const fr::RootShadowNode::Shared &,
+                                                    const fr::RootShadowNode::Unshared &newRoot,
+                                                    const fr::ShadowTreeCommitOptions &options) noexcept override {
+    if (!gOpen.load(std::memory_order_relaxed) || options.source != fr::ShadowTreeCommitSource::React) return newRoot;
+    double t = uitq::perf::nowMs();
+    std::lock_guard<std::mutex> lock(gMu);
+    if (gReactCommits.empty() && gRuntime) {
+      // On the JS thread (React commits there): the bundle has run its first statement by now.
+      try {
+        jsi::Value v = gRuntime->global().getProperty(*gRuntime, "__BUNDLE_START_TIME__");
+        if (v.isNumber()) gBundleStart = v.getNumber();
+      } catch (...) {
+      }
+    }
+    if (gReactCommits.size() < kMaxMounts && inWindow(t)) gReactCommits.push_back(t);
+    return newRoot;
+  }
+
   void shadowTreeDidMount(const fr::RootShadowNode::Shared &, fr::HighResTimeStamp) noexcept override {
     if (!gOpen.load(std::memory_order_relaxed)) return;
     double t = uitq::perf::nowMs();
     std::lock_guard<std::mutex> lock(gMu);
-    if (gMounts.size() < kMaxMounts && gAttachedT >= 0 && t - gAttachedT < kWindowMs) gMounts.push_back(t);
+    if (gMounts.size() < kMaxMounts && inWindow(t)) gMounts.push_back(t);
     else if (gAttachedT >= 0) gOpen = false;
   }
 };
-MountHook *gHook = nullptr;  // never destroyed: a UIManager may still hold it
+Hooks *gHook = nullptr;  // never destroyed: a UIManager may still hold it
 std::weak_ptr<fr::UIManagerBinding> gBinding;
 
 void markAt(const char *name, double t) {
@@ -84,9 +111,11 @@ extern "C" void UiTreeQueryStartupAttach(void *runtime) {
     if (!b) return;
     std::lock_guard<std::mutex> lock(gMu);
     if (gBinding.lock() == b) return;
-    if (!gHook) gHook = new MountHook();
+    if (!gHook) gHook = new Hooks();
+    b->getUIManager().registerCommitHook(*gHook);
     b->getUIManager().registerMountHook(*gHook);
     gBinding = b;
+    gRuntime = &rt;
     if (gAttachedT < 0) gAttachedT = uitq::perf::nowMs();
   } catch (...) {
   }
@@ -115,6 +144,10 @@ extern "C" char *UiTreeQueryStartupDump(void) {
     Json mounts = Json::array();
     for (double t : gMounts) mounts.push(Json::number(t));
     o.set("mounts", std::move(mounts));
+    Json commits = Json::array();
+    for (double t : gReactCommits) commits.push(Json::number(t));
+    o.set("reactCommits", std::move(commits));
+    if (gBundleStart > 0) o.set("bundleStart", Json::number(gBundleStart));
     if (gAttachedT >= 0) o.set("attached", Json::number(gAttachedT));
     o.set("mountsCapped", Json::boolean(gMounts.size() >= kMaxMounts));
   }

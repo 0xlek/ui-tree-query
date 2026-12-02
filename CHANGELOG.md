@@ -3,6 +3,24 @@
 User-visible changes of @0xlek/ui-tree-query and @0xlek/ui-tree-query-cli, newest first. IDs refer to
 the canary.21 audit (A = bug, B = feature, C = gestures).
 
+## 0.1.0-canary.71
+
+- `uitq startup`:
+  - Ready follows React's renders, not every mount: an animation's frames (native or JS-driven) no
+    longer keep the screen from settling.
+  - New milestones: "JS bundle starts" (Metro's __BUNDLE_START_TIME__) and "first React render
+    committed"; "first mount" is the first mount of the app's views (after React's first commit,
+    not the empty root's), so a slow first render is blamed on its own phase.
+  - React Native's start, runtime and bundle markers (logged together) are one fixed milestone,
+    "React Native starts", with the same label in every report.
+  - A run that ends on a fatal error screen (LogBox's inspector, the RedBox) fails and is not counted;
+    `--compare` says so and exits 1.
+  - Runs that never settle keep their milestones (ready is left out).
+  - Outliers and "within noise" have a floor of 2 % of the median.
+- Every query says `fatalError` {title, message} when React Native's LogBox inspector is open.
+- `invisible-text` compares only with an opaque background directly under the text: white on a
+  translucent dark panel (LogBox) is readable.
+
 ## 0.1.0-canary.70
 
 - `scroll --to start|end` on a horizontal scroll view laid out right to left follows the reading

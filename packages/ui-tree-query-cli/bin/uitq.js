@@ -545,7 +545,7 @@ async function main() {
       };
       const cmp = await analyzer.analyze(`${JSON.stringify(read(a))}\n${JSON.stringify(read(b))}\n`, { args: ['startup-compare'] });
       if (o.json) return console.log(JSON.stringify(cmp, null, 2));
-      if (cmp.verdict === 'slower') process.exitCode = 1;
+      if (cmp.verdict === 'slower' || cmp.failedAfter) process.exitCode = 1;
       return console.log(startupRun.formatCompare(cmp, a, b, format.c));
     }
     const runs = o.runs !== undefined ? wholeNumber(o.runs, '--runs') : 5;
@@ -587,10 +587,12 @@ async function main() {
         record = r && r.result;
         if (startupRun.settled(record, quiet)) break;
       }
-      const line = JSON.stringify({ run: k, warmup: k === 0, load: Math.round(load * 100) / 100, record });
+      // A fatal error on screen (LogBox's inspector, the RedBox): the run failed, whatever it measured.
+      const failed = startupRun.failure(await query({ port, device: id, cmd: 'testids', params: {}, waitMs: 5000 }).catch(() => null));
+      const line = JSON.stringify({ run: k, warmup: k === 0, load: Math.round(load * 100) / 100, ...(failed ? { failed } : {}), record });
       lines.push(line);
       fs.appendFileSync(rawPath, `${line}\n`);
-      process.stderr.write(format.c.dim('recorded\n'));
+      process.stderr.write(failed ? format.c.red(`failed: ${failed}\n`) : format.c.dim('recorded\n'));
     }
     const report = await analyzer.analyze(`${lines.join('\n')}\n`, { args: ['startup', quiet] });
     const saved = { device: id, app: rec.appName, platform: rec.platform, where: target.where, debug: true, quietMs: quiet, at: new Date().toISOString(), runs: lines.map((l) => JSON.parse(l)), report };

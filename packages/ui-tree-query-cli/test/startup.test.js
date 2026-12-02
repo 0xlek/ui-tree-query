@@ -24,15 +24,15 @@ test('startup: the analyzer reports milestones, phases and the slowest phase; fo
   const runs = [0, 1, 2, 3].map((k) => ({ run: k, warmup: k === 0, load: 3, record: record(k * 10000, { lastMount: k === 0 ? 2500 : 1900 + k * 10 }) }));
   const report = await analyzer.analyze(lines(runs), { args: ['startup', 1000] });
   assert.equal(report.counted, 3);
-  assert.deepEqual(report.milestones.map((m) => m.key), ['processStart', 'applicationCreate', 'activityCreate', 'appStartupStart', 'appStartupEnd', 'firstMount', 'ready']);
-  assert.equal(report.milestones[3].label, 'React Native starts · JS runtime starts · JS bundle runs');
+  assert.deepEqual(report.milestones.map((m) => m.key), ['processStart', 'applicationCreate', 'activityCreate', 'reactNativeStart', 'appStartupEnd', 'firstMount', 'ready']);
+  assert.equal(report.milestones[3].label, 'React Native starts');
   assert.equal(report.milestones.at(-1).at.median, 1900);
-  assert.equal(report.slowestPhase.label, 'first mount → screen ready');
+  assert.equal(report.slowestPhase.label, "first mount of the app's views → screen ready");
   const text = startup.format({ device: 'android-x', where: 'adb emulator-5556', debug: true, report }, format.c);
   assert.match(text, /3 of 3 runs counted \(\+1 warm-up\) · adb emulator-5556/);
   assert.match(text, /Debug build/);
   assert.match(text, /ready 1900 ms median/);
-  assert.match(text, /Slowest: first mount → screen ready, 900 ms median \(47% of ready\)/);
+  assert.match(text, /Slowest: first mount of the app's views → screen ready, 900 ms median \(47% of ready\)/);
 });
 
 test('startup: compare says faster beyond the spread, within noise otherwise', async () => {
@@ -53,4 +53,13 @@ test('startup: a record is taken once the screen stopped mounting', () => {
   assert.equal(startup.settled({ now: 2600, mounts: [1000, 1500] }, 1000), false);
   assert.equal(startup.settled({ now: 9000, mounts: [] }, 1000), false);
   assert.equal(startup.settled(null, 1000), false);
+});
+
+test('startup: settled follows React commits (not animation mounts); a fatal error screen fails the run', () => {
+  // React last rendered at 1500; an animation mounted frames until 2900.
+  assert.equal(startup.settled({ now: 2900, reactCommits: [1000, 1500], mounts: [1010, 1510, 2800, 2900] }, 1000), true);
+  assert.equal(startup.settled({ now: 2000, reactCommits: [1000, 1500], mounts: [1010, 1510] }, 1000), false);
+  assert.equal(startup.failure({ result: { fatalError: { by: 'LogBox', title: 'Render Error', message: 'boom' } } }), 'Render Error: boom');
+  assert.equal(startup.failure({ result: { redBox: { message: 'native crash' } } }), 'RedBox: native crash');
+  assert.equal(startup.failure({ result: { ids: [] } }), null);
 });
