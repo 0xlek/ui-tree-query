@@ -6205,6 +6205,32 @@ TEST(startup_ready_follows_react_not_animation_frames_and_failed_runs_do_not_cou
   CHECK(r.get("perRun")->a[2].dump().find("failed: Render Error: boom") != std::string::npos);
 }
 
+TEST(startup_ready_ignores_props_only_commits_and_finds_the_main_content) {
+  // An Expo Router app: React's first commit is the router's shell (5 views), the layout and screen
+  // come at 1600 (120 views; a slow first render there), content after a fetch at 2200 (40 views);
+  // then Reanimated pushes animated values to React until 4000 (no views created).
+  std::string commits = "1000,1600,2200", created = "5,120,40", mounts = "1005,1605,2205";
+  for (int t = 2300; t <= 4000; t += 100) {
+    commits += "," + std::to_string(t);
+    created += ",0";
+    mounts += "," + std::to_string(t + 5);
+  }
+  std::string rec = R"({"now":9000,"marks":{"processStart":0},"reactCommits":[)" + commits + R"(],"reactCreated":[)" + created + R"(],"mounts":[)" + mounts + "]}";
+  std::vector<Json> runs{Json::parse(R"({"run":1,"record":)" + rec + "}"), Json::parse(R"({"run":2,"record":)" + rec + "}")};
+  Json r = uitq::startup::analyze(runs);
+  auto med = [&](const char *key) {
+    for (auto &x : r.get("milestones")->a) if (str(x.get("key")) == key) return num(at(&x, {"at", "median"}));
+    return -1.0;
+  };
+  CHECK_EQ(med("firstReactCommit"), 1000);
+  CHECK_EQ(med("mainContent"), 1600);
+  CHECK_EQ(med("ready"), 2205);  // the last commit that created views, on screen
+  // A plain app whose first commit is its content: no separate main-content milestone.
+  std::string plain = R"({"now":9000,"marks":{"processStart":0},"reactCommits":[1000,1200],"reactCreated":[300,2],"mounts":[1005,1205]})";
+  Json p = uitq::startup::analyze({Json::parse(R"({"run":1,"record":)" + plain + "}")});
+  CHECK(p.get("milestones")->dump().find("mainContent") == std::string::npos);
+}
+
 TEST(startup_runs_a_few_ms_apart_are_not_outliers) {
   // lib-test: readies within 78 ms (2551-2629) were called "much faster than the others".
   std::vector<Json> runs;

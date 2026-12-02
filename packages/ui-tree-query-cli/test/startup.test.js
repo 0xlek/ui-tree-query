@@ -63,3 +63,9 @@ test('startup: settled follows React commits (not animation mounts); a fatal err
   assert.equal(startup.failure({ result: { redBox: { message: 'native crash' } } }), 'RedBox: native crash');
   assert.equal(startup.failure({ result: { ids: [] } }), null);
 });
+
+test('startup: settled ignores commits that created no views', () => {
+  // Reanimated pushing values to React at 2000-2900: no views created, so settled since 1500.
+  assert.equal(startup.settled({ now: 2900, reactCommits: [1000, 1500, 2000, 2900], reactCreated: [5, 40, 0, 0], mounts: [] }, 1000), true);
+  assert.equal(startup.settled({ now: 2900, reactCommits: [1000, 1500, 2000, 2900], reactCreated: [5, 40, 0, 3], mounts: [] }, 1000), false);
+});

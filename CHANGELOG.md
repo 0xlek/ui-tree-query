@@ -3,6 +3,16 @@
 User-visible changes of @0xlek/ui-tree-query and @0xlek/ui-tree-query-cli, newest first. IDs refer to
 the canary.21 audit (A = bug, B = feature, C = gestures).
 
+## 0.1.0-canary.73
+
+- `uitq startup`: the app counts the views each React commit creates.
+  - Ready follows the commits that created views. A commit that only updates props (Reanimated
+    pushing animated values back to React) no longer keeps the screen from settling.
+  - New milestone "main content committed (most views created)": of the commits up to ready, the one
+    that created the most views. In an Expo Router app the first commit is the router's shell, so a
+    slow root layout or screen now shows in "first mount → main content committed". The milestone is
+    left out when it is React's first commit.
+
 ## 0.1.0-canary.72
 
 - "near" names only views that draw or take touches by the same rule as `layers` (a parent's

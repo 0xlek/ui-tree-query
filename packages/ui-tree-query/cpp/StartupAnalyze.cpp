@@ -31,6 +31,7 @@ const Milestone kMilestones[] = {
     {"appStartupEnd", "React Native startup done"},
     {"firstReactCommit", "first React render committed"},
     {"firstMount", "first mount of the app's views"},
+    {"mainContent", "main content committed (most views created)"},
     {"ready", "screen ready"},
 };
 
@@ -134,6 +135,26 @@ Run readRun(const Json &in, const Options &o) {
   };
   std::vector<double> mounts = times("mounts"), commits = times("reactCommits");
   if (!commits.empty()) abs["firstReactCommit"] = commits.front();
+  // React commits that created views (new content). A commit that only updates props (a library
+  // pushing an animation's values back to React) does not keep the screen from settling.
+  std::vector<double> viewCommits;
+  std::vector<std::pair<double, double>> sized;  // (time, views created) of the commits that created any
+  {
+    const Json *tc = rec->get("reactCommits"), *cc = rec->get("reactCreated");
+    if (tc && cc && tc->isArr() && cc->isArr() && tc->a.size() == cc->a.size()) {
+      for (size_t i = 0; i < tc->a.size(); i++) {
+        auto t = num(&tc->a[i]);
+        double c = num(&cc->a[i]).value_or(0);
+        if (!t || c <= 0) continue;
+        viewCommits.push_back(*t);
+        sized.push_back({*t, c});
+      }
+      std::sort(viewCommits.begin(), viewCommits.end());
+      std::sort(sized.begin(), sized.end());
+    } else {
+      viewCommits = commits;
+    }
+  }
   // The app's first views: the first mount once React committed (earlier mounts are the empty root).
   for (double m : mounts) {
     if (commits.empty() || m >= commits.front()) {
@@ -144,7 +165,7 @@ Run readRun(const Json &in, const Options &o) {
   // Ready: the last time React changed the screen before it stayed still for quietMs. React's commits
   // only, so an animation's frames (native or JS-driven, not React renders) do not keep it from
   // settling; without them (an older app), the mounts.
-  const std::vector<double> &ev = commits.empty() ? mounts : commits;
+  const std::vector<double> &ev = viewCommits.empty() ? mounts : viewCommits;
   if (!ev.empty()) {
     double now = num(rec->get("now")).value_or(ev.back());
     size_t k = 0;
@@ -152,7 +173,7 @@ Run readRun(const Json &in, const Options &o) {
     if (k + 1 < ev.size() || now - ev.back() >= o.quietMs) {
       double t = ev[k];
       // On screen at the mount that follows that commit.
-      if (!commits.empty()) {
+      if (!viewCommits.empty()) {
         for (double m : mounts) {
           if (m >= t) {
             t = m;
@@ -161,6 +182,15 @@ Run readRun(const Json &in, const Options &o) {
         }
       }
       abs["ready"] = t;
+      // The main content: of the commits up to ready, the one that created the most views (an Expo
+      // Router app's first commit is the router's shell; its screens come in later commits). The same
+      // moment as React's first commit has no milestone of its own.
+      double most = 0, when = -1;
+      for (auto &[ct, c] : sized) {
+        if (ct > ev[k]) break;
+        if (c > most) most = c, when = ct;
+      }
+      if (when >= 0 && !commits.empty() && when > commits.front()) abs["mainContent"] = when;
     } else {
       r.notes.push_back("still rendering when the record was taken");
     }

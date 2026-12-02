@@ -57,7 +57,10 @@ async function launcher(rec, opts = {}) {
  * changing the screen (mounts when the record has no React commits). Animation frames do not count. */
 function settled(record, quietMs) {
   if (!record || typeof record.now !== 'number') return false;
-  const commits = Array.isArray(record.reactCommits) ? record.reactCommits : [];
+  let commits = Array.isArray(record.reactCommits) ? record.reactCommits : [];
+  // Commits that created views; a props-only commit (an animation's values pushed to React) is not new content.
+  const created = Array.isArray(record.reactCreated) ? record.reactCreated : null;
+  if (created && created.length === commits.length) commits = commits.filter((_, i) => created[i] > 0);
   const ev = commits.length ? commits : Array.isArray(record.mounts) ? record.mounts : [];
   if (!ev.length) return false;
   return record.now - ev[ev.length - 1] >= quietMs + 300;

@@ -24,6 +24,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -41,6 +42,10 @@ std::mutex gMu;
 std::vector<std::pair<std::string, double>> gMarks;
 std::vector<double> gMounts;
 std::vector<double> gReactCommits;  // commits React made (renders), not animation or native state updates
+std::vector<double> gReactCreated;  // how many views each of them created (0: props only, e.g. animated values)
+std::mutex gSeenMu;  // the walk below runs outside gMu, which the main thread's mount hook takes
+std::unordered_set<int> gSeenTags;  // every view tag committed so far
+constexpr size_t kMaxSeen = 200000;
 double gAttachedT = -1;
 double gBundleStart = -1;  // Metro's __BUNDLE_START_TIME__: the bundle's first statement
 std::atomic<bool> gOpen{true};  // false once the window passed or the list is full: a mount then costs a load
@@ -58,6 +63,21 @@ class Hooks : public fr::UIManagerCommitHook, public fr::UIManagerMountHook {
                                                     const fr::ShadowTreeCommitOptions &options) noexcept override {
     if (!gOpen.load(std::memory_order_relaxed) || options.source != fr::ShadowTreeCommitSource::React) return newRoot;
     double t = uitq::perf::nowMs();
+    // Views this commit creates: React rendering new content, as opposed to a commit that only updates
+    // props (a library pushing an animation's values back to React).
+    double created = 0;
+    {
+      std::lock_guard<std::mutex> seen(gSeenMu);
+      if (newRoot && gSeenTags.size() < kMaxSeen) {
+        std::vector<const fr::ShadowNode *> stack{newRoot.get()};
+        while (!stack.empty() && gSeenTags.size() < kMaxSeen) {
+          const fr::ShadowNode *n = stack.back();
+          stack.pop_back();
+          if (gSeenTags.insert(n->getTag()).second) created++;
+          for (auto &c : n->getChildren()) stack.push_back(c.get());
+        }
+      }
+    }
     std::lock_guard<std::mutex> lock(gMu);
     if (gReactCommits.empty() && gRuntime) {
       // On the JS thread (React commits there): the bundle has run its first statement by now.
@@ -67,7 +87,10 @@ class Hooks : public fr::UIManagerCommitHook, public fr::UIManagerMountHook {
       } catch (...) {
       }
     }
-    if (gReactCommits.size() < kMaxMounts && inWindow(t)) gReactCommits.push_back(t);
+    if (gReactCommits.size() < kMaxMounts && inWindow(t)) {
+      gReactCommits.push_back(t);
+      gReactCreated.push_back(created);
+    }
     return newRoot;
   }
 
@@ -147,6 +170,9 @@ extern "C" char *UiTreeQueryStartupDump(void) {
     Json commits = Json::array();
     for (double t : gReactCommits) commits.push(Json::number(t));
     o.set("reactCommits", std::move(commits));
+    Json created = Json::array();
+    for (double c : gReactCreated) created.push(Json::number(c));
+    o.set("reactCreated", std::move(created));
     if (gBundleStart > 0) o.set("bundleStart", Json::number(gBundleStart));
     if (gAttachedT >= 0) o.set("attached", Json::number(gAttachedT));
     o.set("mountsCapped", Json::boolean(gMounts.size() >= kMaxMounts));
