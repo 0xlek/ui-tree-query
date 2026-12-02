@@ -149,7 +149,7 @@ function measure(res) {
       ['verdict', `${verdict(j)}${issues(j) ? '  ' + issues(j) : ''}`],
       ['react', `layout ${rect(react.layout)}   box ${rect(react.box)}   screen ${rect(react.screenLayout)}`],
       ['native', j.native ? `${clean(native.cls) || '?'}  frame ${rect(native.frame)}   screen ${rect(native.screenFrame)}` : 'no native view'],
-      ['visible', rect(native.screenVisibleRect)],
+      ['visible', `${rect(native.screenVisibleRect)}${typeof j.drawnShare === 'number' ? c.yellow(`   ${Math.round(j.drawnShare * 1000) / 10}% of it drawn: a container's rounded corners clip the rest`) : ''}`],
       ['delta', j.delta ? `${str(delta.x) || 0},${str(delta.y) || 0} ${str(delta.w) || 0}×${str(delta.h) || 0}` : '-'],
     ];
     if (native.geometry) rows.push(['geometry', `${rect(native.geometry)}   ${c.dim('the SVG shape\'s own bounds, stroke not included; compare uses this')}`]);

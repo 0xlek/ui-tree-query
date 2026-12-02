@@ -358,6 +358,21 @@ async function main() {
           assert.ok(Math.abs(v - { x: 10, y: 10, w: 30, h: 40 }[k]) <= 0.5, `${k} ${v}`);
         }
       });
+      check(`${platform}: SVG frames are what is drawn: a stroked shape with its stroke, a rotated group's child where it is drawn, text by its glyphs`, () => {
+        const o = svgM.result.joined.find((j) => j.testID === 'chart' && j.native).native.screenFrame;
+        const rel = (id) => {
+          const f = svgM.result.joined.find((j) => j.testID === id).native.screenFrame;
+          return { x: f.x - o.x, y: f.y - o.y, w: f.w, h: f.h };
+        };
+        const bar = rel('chart-bar');  // 10,10 30x40, stroke 2: 9,9 32x42
+        for (const [k, v] of [['x', 9], ['y', 9], ['w', 32], ['h', 42]]) assert.ok(Math.abs(bar[k] - v) <= 1, `bar ${k} ${bar[k]}`);
+        const dia = rel('chart-diamond');  // a 10x10 square turned 45 degrees about 130,30: 14.1 across
+        assert.ok(Math.abs(dia.x + dia.w / 2 - 130) <= 1.5 && Math.abs(dia.y + dia.h / 2 - 30) <= 1.5, JSON.stringify(dia));
+        assert.ok(Math.abs(dia.w - 14.1) <= 1.5 && Math.abs(dia.h - 14.1) <= 1.5, JSON.stringify(dia));
+        const label = rel('chart-label');  // "Q1" at 10 pt, centred on x 60, baseline 12
+        assert.ok(label.w > 5 && label.w < 30 && label.h > 4 && label.h < 16, JSON.stringify(label));
+        assert.ok(Math.abs(label.x + label.w / 2 - 60) <= 3 && label.y + label.h <= 15, JSON.stringify(label));
+      });
       await run(platform, 'type', { testID: 'field-secret', text: '', clear: true });
       await sleep(300);
       const secretEmpty = await run(platform, 'styles', { visibleOnly: false, match: { testID: 'field-secret' } });

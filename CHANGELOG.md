@@ -3,6 +3,24 @@
 User-visible changes of @0xlek/ui-tree-query and @0xlek/ui-tree-query-cli, newest first. IDs refer to
 the canary.21 audit (A = bug, B = feature, C = gestures).
 
+## 0.1.0-canary.46
+
+Fixes from the hunt5 round 3 (visuals).
+
+### SVG (Android)
+- An SVG element's frame is what is drawn, as on iOS: a stroked shape includes its stroke, a shape
+  inside a transformed group (a rotated <G>) is where it is drawn, and text is its glyphs, not the
+  whole canvas.
+
+### clipping
+- A container's rounded corners (overflow hidden with borderRadius) clip what shows of its
+  children: `measure` reports such a child "clipped" with the share of it drawn, and `layers` /
+  `covered` no longer place it where its container cuts it off.
+
+### styles
+- Declared effects the platform never draws are flagged: `filter` functions iOS does not draw (blur,
+  contrast, ...), and shadow* props on Android without an elevation or boxShadow beside them.
+
 ## 0.1.0-canary.45
 
 ### perf

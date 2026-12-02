@@ -429,6 +429,46 @@ TEST(a_modal_backdrop_whose_card_takes_the_middle_takes_the_touches) {
   CHECK(ov && ov->get("blocksTouches")->b);
 }
 
+TEST(a_rounded_clip_cuts_what_shows_of_a_child) {
+  // finance-sample's vs-round: 100x100, borderRadius 50, overflow hidden; vs-corner (20x20) in its
+  // top-left corner: 13.7 % of it is drawn, and nothing at its centre.
+  std::string native = window(nv(10, 100, 200, 100, 100, R"(,"order":2,"clips":true,"backgroundColor":"#3B5BFDFF","style":{"radii":{"topLeft":50,"topRight":50,"bottomRight":50,"bottomLeft":50}})",
+                                 nv(11, 100, 200, 20, 20, R"(,"order":3,"backgroundColor":"#FF8800FF")")));
+  std::string r = react({fiber(-1, 3, nullptr, 0, "null"), fiber(0, 5, "RCTView", 10, R"({"testID":"vs-round"})", arr4(100, 200, 100, 100)),
+                         fiber(1, 5, "RCTView", 11, R"({"testID":"vs-corner"})", arr4(100, 200, 20, 20))});
+  Json m = query("measure", R"({"visibleOnly":false})", native, r);
+  const Json *corner = find(*m.get("joined"), "vs-corner");
+  CHECK_EQ(str(at(corner, {"status"})), "clipped");
+  CHECK(num(at(corner, {"drawnShare"})) > 0.1 && num(at(corner, {"drawnShare"})) < 0.18);
+  CHECK_EQ(str(at(find(*m.get("joined"), "vs-round"), {"status"})), "visible");
+  // At its centre only the round container is drawn.
+  Json l = query("layers", R"({"at":{"x":110,"y":210}})", native, r);
+  for (auto &v : l.get("stack")->a) CHECK(str(v.get("testID")) != "vs-corner");
+  // Near the curve, inside it, the corner shows.
+  Json l2 = query("layers", R"({"at":{"x":118,"y":218}})", native, r);
+  CHECK_EQ(str(at(&l2.get("stack")->a.at(0), {"testID"})), "vs-corner");
+}
+
+TEST(styles_flag_declared_effects_the_platform_never_draws) {
+  // finance-sample's vs-blur (filter blur 6: drawn sharp on iOS) and vs-shadow (shadow* props: nothing
+  // on Android). Each is "declared, not drawn" on that platform only.
+  std::string r = react({fiber(-1, 3, nullptr, 0, "null"),
+                         fiber(0, 5, "RCTView", 10, R"({"testID":"vs-blur","style":{"width":80,"height":40,"filter":[{"blur":6}]}})", arr4(0, 0, 80, 40)),
+                         fiber(0, 5, "RCTView", 11, R"({"testID":"vs-shadow","style":{"width":80,"height":40,"shadowColor":"#000","shadowOpacity":0.3,"shadowRadius":6}})", arr4(0, 50, 80, 40))});
+  auto diffsOf = [&](const char *platform, const char *id) {
+    std::string native = window(nv(10, 0, 0, 80, 40) + "," + nv(11, 0, 50, 80, 40));
+    native.insert(1, std::string("\"platform\":\"") + platform + "\",");
+    Json st = query("styles", R"({"visibleOnly":false})", native, r);
+    std::string props;
+    for (auto &d : at(find(*st.get("nodes"), id), {"diffs"})->a) props += str(d.get("prop")) + " ";
+    return props;
+  };
+  CHECK(diffsOf("ios", "vs-blur").find("filter") != std::string::npos);
+  CHECK(diffsOf("android", "vs-blur").find("filter") == std::string::npos);
+  CHECK(diffsOf("android", "vs-shadow").find("shadow") != std::string::npos);
+  CHECK(diffsOf("ios", "vs-shadow").find("shadow") == std::string::npos);
+}
+
 TEST(layers_coverage_overlays_touch_and_z_conflicts) {
   // Screen 400x800. Content (10, white) holds a toast (30) drawn before the header (20), a button
   // (50), and two overlapping cards (60 with zIndex 2, 61 drawn later because of its native z).

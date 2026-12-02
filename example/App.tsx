@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
-import Svg, { Circle, Line, Rect } from 'react-native-svg';
+import Svg, { Circle, G, Line, Rect, Text as SvgText } from 'react-native-svg';
 import { BlurView } from 'expo-blur';
 import { GlassView } from 'expo-glass-effect';
 import { AnimFixtures } from './AnimFixtures';
@@ -103,6 +103,11 @@ export default function App() {
             <Circle testID="chart-dot" cx={80} cy={30} r={12} fill="rgba(59,91,253,0.5)" />
             <Line testID="chart-line" x1={100} y1={50} x2={150} y2={10} stroke="#D93A3A" strokeWidth={3} opacity={0.8} />
             <Line testID="chart-hline" x1={10} y1={55} x2={150} y2={55} stroke="#0E1726" strokeWidth={1} />
+            {/* A shape inside a rotated group, and text: their frames come from what is drawn. */}
+            <G transform="rotate(45 130 30)">
+              <Rect testID="chart-diamond" x={125} y={25} width={10} height={10} fill="#8A94A6" />
+            </G>
+            <SvgText testID="chart-label" x={60} y={12} fontSize={10} textAnchor="middle" fill="#0E1726">Q1</SvgText>
           </Svg>
           <BlurView testID="blur" intensity={50} tint="dark" style={styles.effect} />
           <GlassView testID="glass" glassEffectStyle="regular" isInteractive tintColor="#3B5BFD" style={styles.effect} />

@@ -25,6 +25,22 @@ struct Box {
   double area() const { return w * h; }
 };
 
+// A clipping container's rounded rect (overflow hidden with borderRadius): what is inside shows.
+struct RoundClip {
+  Box box;
+  double tl = 0, tr = 0, br = 0, bl = 0;  // corner radii
+  bool contains(double px, double py) const {
+    if (!box.contains(px, py)) return false;
+    auto corner = [&](double cx, double cy, double r) { return (px - cx) * (px - cx) + (py - cy) * (py - cy) <= r * r; };
+    double l = box.x, t = box.y, r = box.x + box.w, b = box.y + box.h;
+    if (tl > 0 && px < l + tl && py < t + tl) return corner(l + tl, t + tl, tl);
+    if (tr > 0 && px > r - tr && py < t + tr) return corner(r - tr, t + tr, tr);
+    if (br > 0 && px > r - br && py > b - br) return corner(r - br, b - br, br);
+    if (bl > 0 && px < l + bl && py > b - bl) return corner(l + bl, b - bl, bl);
+    return true;
+  }
+};
+
 struct Painted {
   const Json *node = nullptr;
   int order = 0;
@@ -43,6 +59,14 @@ struct Painted {
   bool unknownContent = false;  // it draws something whose transparency is not known (Skia, video, web)
   double z = 0;
   std::string cls;
+  std::vector<RoundClip> roundClips;  // rounded clips of the containers around it
+
+  /// Shows at the point: inside its visible rect and every rounded clip around it.
+  bool shows(double px, double py) const {
+    if (!vis || !vis->contains(px, py)) return false;
+    for (auto &c : roundClips) if (!c.contains(px, py)) return false;
+    return true;
+  }
 
   /// Draws anything at all where it is.
   bool paints() const { return vis && alpha >= 0.01 && (background >= 0.02 || contents); }
@@ -73,6 +97,9 @@ struct Model {
 };
 
 Model build(const Json &native);
+
+/// The share of a view's visible rect that its containers' rounded clips leave showing (1 without any).
+double shownShare(const Model &m, size_t i);
 
 struct Coverer {
   size_t index;

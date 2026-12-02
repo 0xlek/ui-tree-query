@@ -21,6 +21,7 @@ Json reactStyles(const Json &style, const std::vector<const Json *> &textChain, 
                  const Json *props = nullptr, const std::string *type = nullptr);
 
 /// Property-level differences between declared and rendered styles: [{prop, react, native}].
-Json styleDiffs(const Json &react, const Json &native, bool isText);
+/// platform ("ios" / "android", or empty): declared effects that platform never draws are flagged.
+Json styleDiffs(const Json &react, const Json &native, bool isText, const std::string &platform = "");
 
 } // namespace uitq

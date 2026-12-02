@@ -240,6 +240,47 @@ object NativeTree {
     return byPosition.withIndex().sortedWith(compareBy({ it.value.z }, { it.index })).map { it.value }
   }
 
+  private fun reflect(o: Any, name: String): Any? {
+    var c: Class<*>? = o.javaClass
+    while (c != null && c != Any::class.java) {
+      try {
+        return c.getDeclaredField(name).apply { isAccessible = true }.get(o)
+      } catch (_: NoSuchFieldException) {
+      } catch (_: Throwable) {
+        return null
+      }
+      c = c.superclass
+    }
+    return null
+  }
+
+  /**
+   * A react-native-svg element's drawn bounds in the window: its client rect (its path, or a group's
+   * or a text's children, mapped by every transform down to it) with its stroke's outline, placed in
+   * its SvgView. The element's own view frame is not that: react-native-svg leaves a group's views
+   * unplaced (a rotated <G>'s child, a <Text>) and sizes a shape without its stroke. iOS's frame is
+   * the drawn bounds (the stroked path box).
+   */
+  private fun svgDrawn(v: View): RectF? {
+    if (!v.javaClass.name.startsWith("com.horcrux.svg.") || v.javaClass.simpleName == "SvgView") return null
+    var root: View? = v.parent as? View
+    while (root != null && root.javaClass.simpleName != "SvgView") root = root.parent as? View
+    if (root == null) return null
+    val drawn = (reflect(v, "mClientRect") as? RectF)?.let { RectF(it) } ?: return null
+    val stroke = reflect(v, "mStrokePath") as? android.graphics.Path
+    val ctm = reflect(v, "mCTM") as? android.graphics.Matrix
+    if (stroke != null && ctm != null) {
+      val b = RectF()
+      stroke.computeBounds(b, true)
+      ctm.mapRect(b)
+      drawn.union(b)  // a line's empty box takes its stroke's
+    }
+    if (!(drawn.left.isFinite() && drawn.top.isFinite() && drawn.right.isFinite() && drawn.bottom.isFinite())) return null
+    val at = boundsInWindow(root)
+    drawn.offset(at.left, at.top)
+    return drawn
+  }
+
   /** react-native-svg's strokeWidth (an SVGLength, dp), or null. */
   private fun svgStrokeWidth(v: View): Double? {
     var c: Class<*>? = v.javaClass
@@ -272,7 +313,8 @@ object NativeTree {
     val myOrder = order[0]
 
     val measured = boundsInWindow(v)
-    val frame = if (measured.left.isFinite() && measured.top.isFinite() && measured.right.isFinite() && measured.bottom.isFinite()) measured else RectF()
+    val frame = (try { svgDrawn(v) } catch (_: Throwable) { null })
+      ?: if (measured.left.isFinite() && measured.top.isFinite() && measured.right.isFinite() && measured.bottom.isFinite()) measured else RectF()
     // An SVG line along one axis has a zero-size view, but its stroke is drawn: give it the pixel
     // row (or column) it paints, as iOS's stroked frame does, so it is not reported off screen.
     if (v.javaClass.name.startsWith("com.horcrux.svg.") && (frame.width() > 0) != (frame.height() > 0)) {

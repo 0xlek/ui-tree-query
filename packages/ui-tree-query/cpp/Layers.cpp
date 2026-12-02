@@ -29,7 +29,7 @@ double hexAlpha(const Json *v) {
   return end == hex.c_str() + 2 ? double(a) / 255.0 : 0;
 }
 
-void visit(const Json &n, long parent, double parentAlpha, Model &m, int &counter) {
+void visit(const Json &n, long parent, double parentAlpha, Model &m, int &counter, const std::vector<RoundClip> &clips) {
   Painted p;
   p.node = &n;
   p.parent = parent;
@@ -54,11 +54,25 @@ void visit(const Json &n, long parent, double parentAlpha, Model &m, int &counte
   p.z = numOr(n.get("z"), 0);
   if (auto c = n.get("cls"); c && c->isStr()) p.cls = c->s;
   if (auto tag = n.get("tag"); tag && tag->isNum() && tag->n >= 0 && tag->n < 9e15) p.tag = (long long)tag->n;
+  p.roundClips = clips;
   size_t index = m.nodes.size();
   m.nodes.push_back(p);
+  // A container that clips with rounded corners: its subviews show only inside the rounded rect.
+  std::vector<RoundClip> inner = clips;
+  if (n.get("clips") && n.get("clips")->t == Json::T::Bool && n.get("clips")->b) {
+    const Json *radii = get(style, "radii");
+    auto sf = box(n.get("screenFrame"));
+    if (radii && radii->isObj() && sf) {
+      RoundClip rc{*sf, numOr(radii->get("topLeft"), 0), numOr(radii->get("topRight"), 0), numOr(radii->get("bottomRight"), 0),
+                   numOr(radii->get("bottomLeft"), 0)};
+      double half = std::min(sf->w, sf->h) / 2;
+      for (double *r : {&rc.tl, &rc.tr, &rc.br, &rc.bl}) *r = std::clamp(*r, 0.0, half);
+      if (rc.tl > 0 || rc.tr > 0 || rc.br > 0 || rc.bl > 0) inner.push_back(rc);
+    }
+  }
   if (m.nodes[index].tag >= 0) m.byTag.emplace(m.nodes[index].tag, index);
   if (auto kids = n.get("children"); kids && kids->isArr()) {
-    for (auto &c : kids->a) visit(c, (long)index, m.nodes[index].alpha, m, counter);
+    for (auto &c : kids->a) visit(c, (long)index, m.nodes[index].alpha, m, counter, inner);
   }
   m.nodes[index].post = counter++;
   // Snapshots without paint order (older builds, tests): pre-order is the paint order.
@@ -121,7 +135,7 @@ Model build(const Json &native) {
   Model m;
   int counter = 0;
   if (auto windows = native.get("windows"); windows && windows->isArr()) {
-    for (auto &w : windows->a) visit(w, -1, 1, m, counter);
+    for (auto &w : windows->a) visit(w, -1, 1, m, counter, {});
   }
   for (size_t j = 0; j < m.nodes.size(); j++) {
     const Painted &p = m.nodes[j];
@@ -169,10 +183,11 @@ Coverage coverage(const Model &m, size_t i, int grid, const std::function<bool(s
   for (int gy = 0; gy < grid; gy++) {
     for (int gx = 0; gx < grid; gx++) {
       double px = t.vis->x + (gx + 0.5) / grid * t.vis->w, py = t.vis->y + (gy + 0.5) / grid * t.vis->h;
+      if (!t.shows(px, py)) continue;  // cut off by a rounded clip: nothing of it to cover there
       bool any = false, hidden = false, maybe = false;
       for (size_t j : cand) {
         const Painted &c = m.nodes[j];
-        if (!c.vis->contains(px, py)) continue;
+        if (!c.shows(px, py)) continue;
         any = true;
         if (c.opaque()) hidden = true;
         else if (c.unknown()) maybe = true;
@@ -196,10 +211,20 @@ Coverage coverage(const Model &m, size_t i, int grid, const std::function<bool(s
   return out;
 }
 
+double shownShare(const Model &m, size_t i) {
+  const Painted &t = m.nodes[i];
+  if (!t.vis || t.roundClips.empty()) return 1;
+  const int g = 24;
+  int in = 0;
+  for (int gy = 0; gy < g; gy++)
+    for (int gx = 0; gx < g; gx++) in += t.shows(t.vis->x + (gx + 0.5) / g * t.vis->w, t.vis->y + (gy + 0.5) / g * t.vis->h);
+  return double(in) / (g * g);
+}
+
 std::vector<size_t> stackAt(const Model &m, double x, double y) {
   std::vector<size_t> out;
   for (size_t j : m.viewsNear(x, y)) {
-    if (m.nodes[j].vis && m.nodes[j].vis->contains(x, y)) out.push_back(j);
+    if (m.nodes[j].shows(x, y)) out.push_back(j);
   }
   std::sort(out.begin(), out.end(), [&](size_t a, size_t b) { return m.nodes[a].order > m.nodes[b].order; });
   return out;

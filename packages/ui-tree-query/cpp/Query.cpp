@@ -481,6 +481,7 @@ Json testIDs(const std::vector<size_t> &hosts, std::unordered_map<size_t, Json> 
 }
 
 Json build(const std::string &cmd, const Json &params, Json native, const Json &raw, const std::string &error) {
+  const std::string platformName = str(native.get("platform")) ? *str(native.get("platform")) : std::string();
   Json out = Json::object();
   auto visibleOnlyJ = params.get("visibleOnly");
   bool visibleOnly = !(visibleOnlyJ && visibleOnlyJ->t == Json::T::Bool && !visibleOnlyJ->b);
@@ -2252,6 +2253,19 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
         if (auto it = lm.byTag.find(*t); it != lm.byTag.end() && coverageOf(i, it->second, 6).opaque >= 0.99) status = "covered";
       }
     }
+    // Cut by a container's rounded corners (overflow hidden with borderRadius): part of it is not drawn.
+    std::optional<double> drawnShare;
+    if ((status == "visible" || status == "clipped" || status == "covered") && cmd != "tree") {
+      if (auto t = asInt(tagJ); t) {
+        if (auto it = lm.byTag.find(*t); it != lm.byTag.end() && !lm.nodes[it->second].roundClips.empty()) {
+          double share = layers::shownShare(lm, it->second);
+          if (share < 0.995) {
+            drawnShare = std::round(share * 1000) / 1000;
+            if (status == "visible") status = "clipped";
+          }
+        }
+      }
+    }
     if (shownStatus(status)) shown.insert(i);
     // Only a text input host takes the state of the field it wraps; containers never inherit it.
     auto hostType = str(rn.get("type"));
@@ -2301,6 +2315,7 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
       if (auto v = at(rn, "props", k)) j.set(k, *v);
     }
     j.set("status", Json::string(status));
+    if (drawnShare) j.set("drawnShare", Json::number(*drawnShare));
     if (input) j.set("input", *input);
     // A nested Text has no view of its own: measure its run inside the paragraph that draws it.
     if (!nv && isTextHost(hostType)) {
@@ -2333,7 +2348,7 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
         }
       }
       if (animated) styles.set("animated", Json::boolean(true));
-      styles.set("diffs", nv && !animated ? styleDiffs(react, native, isText) : Json::array());
+      styles.set("diffs", nv && !animated ? styleDiffs(react, native, isText, platformName) : Json::array());
       // A container's visible text is usually a child Text (a button label, a tab title): report the
       // first Text descendant's declared and rendered text styles with the container.
       if (!isText && !react.get("text")) {

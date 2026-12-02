@@ -415,7 +415,7 @@ Json reactStyles(const Json &style, const std::vector<const Json *> &textChain, 
   return out;
 }
 
-Json styleDiffs(const Json &react, const Json &native, bool isText) {
+Json styleDiffs(const Json &react, const Json &native, bool isText, const std::string &platform) {
   Json diffs = Json::array();
   auto add = [&](const std::string &prop, const Json *r, const Json *n) {
     Json d = Json::object();
@@ -477,6 +477,23 @@ Json styleDiffs(const Json &react, const Json &native, bool isText) {
     if (colorDistance(rs->get("color"), ns.get("color")) > 2) add("shadow.color", rs->get("color"), ns.get("color"));
     for (auto [k, tol] : {std::pair<const char *, double>{"opacity", 0.02}, {"radius", 0.5}, {"offsetX", 0.5}, {"offsetY", 0.5}}) {
       if (std::fabs(numOr(rs->get(k), 0) - numOr(ns.get(k), 0)) > tol) add(std::string("shadow.") + k, rs->get(k), ns.get(k));
+    }
+  }
+  // Declared, and never drawn on this platform: Android draws no shadow* props (an elevation or a
+  // boxShadow beside them is the cross-platform way, and is not flagged); iOS draws only brightness and opacity filters (not blur, contrast, ...).
+  if (platform == "android" && react.get("shadow") && !native.get("shadow") && !react.get("elevation") && !react.get("boxShadow")) {
+    Json none = Json::string("not drawn on Android (use elevation or boxShadow)");
+    add("shadow", react.get("shadow"), &none);
+  }
+  if (auto f = react.get("filter"); platform == "ios" && f && f->isArr()) {
+    Json missing = Json::array();
+    for (auto &fn : f->a) {
+      std::string name = fn.isObj() && !fn.o.empty() ? fn.o.begin()->first : fn.isStr() ? fn.s.substr(0, fn.s.find('(')) : "";
+      if (!name.empty() && name != "brightness" && name != "opacity") missing.push(Json::string(name));
+    }
+    if (!missing.a.empty()) {
+      Json none = Json::string("not drawn on iOS: " + [&] { std::string t; for (auto &m : missing.a) t += (t.empty() ? "" : ", ") + m.s; return t; }());
+      add("filter", f, &none);
     }
   }
   if (auto re = react.get("elevation"); re && native.get("elevation")) {
