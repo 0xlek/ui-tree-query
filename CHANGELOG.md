@@ -3,6 +3,16 @@
 User-visible changes of @0xlek/ui-tree-query and @0xlek/ui-tree-query-cli, newest first. IDs refer to
 the canary.21 audit (A = bug, B = feature, C = gestures).
 
+## 0.1.0-canary.79
+
+- `uitq run`: Metro is rooted in the real project (the shadow is a watch folder for the module's copy,
+  which resolves through extraNodeModules; the babel plugin comes from a transformer wrapper). An Expo
+  Router app showed "Unmatched Route": its require.context found no routes through the shadow's
+  symlinked src/. Verified on the default template (src/app) on iOS and Android: routes render, Fast
+  Refresh follows edits, git status unchanged. Host-only.
+- `tap` on Android refuses an element in the LogBox toast container's band even though the container is
+  box-none: no touch there reaches the app (Pixel 9 and an emulator, by adb input tap). iOS unchanged.
+
 ## 0.1.0-canary.78
 
 - `styles` explains fonts the system text size made smaller too ("system text size ×0.82"); only

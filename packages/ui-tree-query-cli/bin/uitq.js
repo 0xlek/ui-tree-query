@@ -1427,11 +1427,13 @@ async function main() {
           // Its own handlers come with the measure read: no third read (touchmap) is needed.
           const ownHandlers = Array.isArray(j.handlers) && j.handlers.length > 0;
           const ok = rec && (rec.relation === 'self' || rec.relation === 'inside' || (!ownHandlers && rec.relation === 'ancestor'));
-          // React Native's dev overlay (the LogBox toast) above it takes touches across its container,
-          // wider than the toast drawn: a finger there reaches the overlay, not the app.
+          // React Native's dev overlay (the LogBox toast) above it. On Android no touch in its container's
+          // band reaches the app, though the container is box-none and wider than the toast drawn (a Pixel
+          // 9 and an emulator, by adb input tap); on iOS only what takes touches itself does.
           const stack = (l.result && l.result.stack) || [];
           const own = stack.findIndex((v) => (typeof j.tag === 'number' && v.tag === j.tag) || (v.testID && v.testID === testID));
-          const overlay = stack.slice(0, own < 0 ? stack.length : own).find((v) => v.devOverlay && v.takesTouch);
+          const android = /^android/.test(String(l.device || ''));
+          const overlay = stack.slice(0, own < 0 ? stack.length : own).find((v) => v.devOverlay && (v.takesTouch || android));
           if (overlay && !o.force) {
             throw refusal(`${testID} is under ${overlay.devOverlay}, which takes touches there (its container is wider than the toast): a finger would not reach the app, so tap refuses to call its onPress. Dismiss the toast, or add --force.`, { status: 'covered', by: overlay });
           }

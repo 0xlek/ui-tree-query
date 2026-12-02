@@ -809,7 +809,8 @@ test('tap refuses an element under the LogBox toast container, which takes the t
     if (m.cmd === 'screens') return ok({ ok: true, screens: [] });
     if (m.cmd === 'measure') return ok({ joined: [{ testID: 'ls-row-2999', tag: 9, status: 'visible', handlers: ['onClick'], native: vis }] });
     if (m.cmd === 'layers') {
-      return ok({ stack: [{ type: 'RCTSafeAreaView', tag: 70, devOverlay: 'React Native LogBox toast (dev only)', takesTouch: true },
+      // As on the Pixel 9: the toast's container is box-none (no touches of its own) and still blocks.
+      return ok({ stack: [{ type: 'RCTSafeAreaView', tag: 70, devOverlay: 'React Native LogBox toast (dev only)', takesTouch: false, pointerEvents: 'box-none' },
                           { testID: 'ls-row-2999', tag: 9, takesTouch: true }],
                   touch: { hit: { testID: 'ls-row-2999', relation: 'self' }, receiver: { testID: 'ls-row-2999', relation: 'self' } } });
     }
@@ -822,6 +823,29 @@ test('tap refuses an element under the LogBox toast container, which takes the t
   assert.equal(r.code, 1, r.stdout + r.stderr);
   assert.match(r.stderr, /under React Native LogBox toast \(dev only\), which takes touches there/);
   assert.equal(touched, false);
+});
+
+test('on iOS the LogBox toast container (box-none) does not keep tap from an element outside the toast', async (t) => {
+  // fair-toucan (iPhone): stk-row-18, above the toast but inside its container, gets the tap.
+  const port = await freePort();
+  const server = await serve(port, tmpDir());
+  t.after(() => server.child.kill());
+  const app = await fakeApp(port, hello({ platform: 'ios', os: 'iOS 27' }), (m) => {
+    const ok = (result) => ({ type: 'response', id: m.id, ok: true, result });
+    const vis = { screenVisibleRect: { x: 0, y: 790, w: 430, h: 40 }, screenFrame: { x: 0, y: 790, w: 430, h: 40 } };
+    if (m.cmd === 'screens') return ok({ ok: true, screens: [] });
+    if (m.cmd === 'measure') return ok({ joined: [{ testID: 'stk-row-18', tag: 9, status: 'visible', handlers: ['onClick'], native: vis }] });
+    if (m.cmd === 'layers') {
+      return ok({ stack: [{ type: 'RCTSafeAreaView', tag: 70, devOverlay: 'React Native LogBox toast (dev only)', takesTouch: false, pointerEvents: 'box-none' },
+                          { testID: 'stk-row-18', tag: 9, takesTouch: true }],
+                  touch: { hit: { testID: 'stk-row-18', relation: 'self' }, receiver: { testID: 'stk-row-18', relation: 'self' } } });
+    }
+    return ok({ ok: true });
+  });
+  t.after(() => app.close());
+  await new Promise((r) => setTimeout(r, 100));
+  const r = await uitq(['tap', 'stk-row-18', '--port', String(port)]);
+  assert.doesNotMatch(r.stdout + r.stderr, /LogBox toast/);
 });
 
 test('tap refuses when only a scroll view would take the touch, and reads again an element still mounting', async (t) => {

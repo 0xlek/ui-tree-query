@@ -59,10 +59,13 @@ test('uitq run builds a shadow project and writes nothing to the project', () =>
     const appConfig = fs.readFileSync(path.join(shadow, 'app.config.js'), 'utf8');
     assert.match(appConfig, /getConfig\(".*\/app"/);
     assert.ok(appConfig.includes(`['@0xlek/ui-tree-query', {"iosUrl":"ws://localhost:8348","androidUrl":"ws://localhost:8348","label":"x"}]`));
-    // The babel wrapper adds the plugin to the project's own config.
-    const babel = require(path.join(shadow, 'babel.config.js'))({ cache() {} });
-    assert.deepEqual(babel.plugins, ['@0xlek/ui-tree-query/babel', 'x']);
-    assert.match(fs.readFileSync(path.join(shadow, 'metro.config.js'), 'utf8'), /watchFolders: \[\.\.\.new Set\(\[\.\.\.\(config\.watchFolders \|\| \[\]\), project\]\)\]/);
+    // No babel config in the shadow; Metro is rooted in the project, the shadow a watch folder, and the
+    // babel plugin comes from a transformer wrapper.
+    assert.ok(!fs.existsSync(path.join(shadow, 'babel.config.js')));
+    const metro = fs.readFileSync(path.join(shadow, 'metro.config.js'), 'utf8');
+    assert.match(metro, /projectRoot: project, watchFolders: \[\.\.\.new Set\(\[\.\.\.\(config\.watchFolders \|\| \[\]\), shadow\]\)\]/);
+    assert.match(metro, /babelTransformerPath = wrapper/);
+    assert.match(metro, /'@0xlek\/ui-tree-query': path\.join\(shadow, 'node_modules', '@0xlek', 'ui-tree-query'\)/);
     // node_modules: the project's packages linked, the module and uitq-noop copied (not linked).
     assert.equal(fs.readlinkSync(path.join(shadow, 'node_modules', 'expo')), path.join(project, 'node_modules', 'expo'));
     assert.equal(fs.readlinkSync(path.join(shadow, 'node_modules', '@expo', 'config')), path.join(project, 'node_modules', '@expo', 'config'));
