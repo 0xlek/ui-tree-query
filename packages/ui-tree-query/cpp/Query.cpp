@@ -1076,7 +1076,16 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
     };
     if (h >= 0 && !d.get("testID")) {
       if (auto id = firstIdIn(h, -1)) d.set("around", Json::string(*id));
-      else {
+      // "near" only for a view that draws or takes touches (a sheet's card or scrim): not React
+      // Native's debugging overlay or a pointerEvents none container, which a sibling does not name.
+      else if (!d.get("devOverlay") && [&] {
+                 if (p.paints()) return true;
+                 const Json &rn = reactNodes[(size_t)h];
+                 const Json *pe = at(rn, "props", "pointerEvents");
+                 if (!pe) pe = at(rn, "style", "pointerEvents");
+                 bool none = pe && pe->isStr() && (pe->s == "none" || pe->s == "box-none");
+                 return p.touch && !p.passThrough && !none;
+               }()) {
         long a = h;
         for (int up = 0; up < 2 && !d.get("near"); up++) {
           long parent = hostParent[(size_t)a];
@@ -2606,6 +2615,7 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
     }
     if (auto hid = a11yHidden(i); !hid.empty()) j.set("a11yHidden", Json::string(hid));
     if (auto oo = fibers[i].get("originOffset")) j.set("originOffset", *oo);  // it moves its children (scroll, sheet card)
+    if (truthy(fibers[i].get("rtl"))) j.set("rtl", Json::boolean(true));  // a scroll view laid out right to left
     // A library's modal (a modal bottom sheet's host) while it is open: Back closes it, as it closes a
     // Modal. A sheet kept mounted while closed sits at index 0 (its closed detent): not shown.
     if (truthy(at(rn, "props", "modal"))) {

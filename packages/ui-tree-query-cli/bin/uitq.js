@@ -618,7 +618,7 @@ async function main() {
       found[found.length - 1].under = layersFmt.who(by[0]);
     }
     for (const ov of (cv.result && cv.result.overlays) || []) {
-      if (ov.transparent) add(ov, 'touch-blocker', `draws nothing over ${Math.round(ov.coversScreen * 100)}% of the screen but takes the touches there`);
+      if (ov.transparent) add(ov.testID ? ov : { ...ov, type: layersFmt.who(ov) }, 'touch-blocker', `draws nothing over ${Math.round(ov.coversScreen * 100)}% of the screen but takes the touches there`);
     }
     for (const n of (tm.result && tm.result.nodes) || []) {
       const p = layersFmt.touchProblem(n, { verify: true });
@@ -1296,6 +1296,7 @@ async function main() {
   }
 
   if (cmd === 'tap' || cmd === 'scroll') {
+    let rtlScroll = false;
     const testID = positionals[1] || o.testID;
     if (!testID) throw new Error(`Usage: uitq ${cmd} <testID>`);
     const params = { testID };
@@ -1322,6 +1323,18 @@ async function main() {
         params.y = off.y + Number(o.dy || 0);
       }
       if (o.animated) params.animated = true;
+      // A horizontal scroll view laid out right to left starts at its right edge; React Native's
+      // scrollTo(0) / scrollToEnd are physical there (and differ by platform): --to follows the reading
+      // direction, so they swap.
+      if (params.to) {
+        const m = await query({ port, device, cmd: 'measure', params: { visibleOnly: false, match: { testID } }, waitMs: Number(o.wait) * 1000 });
+        const j = ((m.result && m.result.joined) || []).find((e) => e.native && e.native.scroll);
+        const cs = j && j.native.contentSize, fr = j && j.native.frame;
+        if (j && j.rtl && cs && fr && cs.w > fr.w + 1 && cs.h <= fr.h + 1) {
+          rtlScroll = true;
+          params.to = params.to === 'end' ? 'start' : 'end';
+        }
+      }
     }
     const settle = wholeNumber(o.settle, '--settle');
     // A tap while a screen is still sliding in reads a half-mounted screen: wait for it first.
@@ -1466,7 +1479,7 @@ async function main() {
       position = await readSettled();
       // --to end while the content was still growing (a list rendering more rows): go again once,
       // as the same interaction (not marked again in a perf recording).
-      if (params.to === 'end' && short(position)) {
+      if (params.to === 'end' && !rtlScroll && short(position)) {
         const send = (p) => query({ port, device: res.device, cmd, params: p, waitMs: Number(o.wait) * 1000 });
         // A server older than this CLI (not restarted since the upgrade) refuses "again": sent as before.
         await send({ ...params, again: true }).catch((e) => (/Unknown scroll field "again"/.test(e.message) ? send(params) : Promise.reject(e)));
@@ -1484,7 +1497,8 @@ async function main() {
       nav = `\n${st.settled ? `settled in ${st.settledMs} ms` : format.c.red(`not settled after ${st.settledMs} ms`)} · ${settleNav.routeText(st.focused)}`;
       if (!st.settled) process.exitCode = 1;
     }
-    return console.log(format.action(res, position) + (warning ? format.c.yellow(`\n${warning}`) : '') + nav);
+    const rtlNote = rtlScroll ? format.c.dim(` (right to left: --to ${o.to} follows the reading direction; offsets are physical)`) : '';
+    return console.log(format.action(res, position) + rtlNote + (warning ? format.c.yellow(`\n${warning}`) : '') + nav);
   }
 
   if (cmd === 'focus' || cmd === 'type' || cmd === 'blur') {

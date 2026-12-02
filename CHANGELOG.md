@@ -3,6 +3,17 @@
 User-visible changes of @0xlek/ui-tree-query and @0xlek/ui-tree-query-cli, newest first. IDs refer to
 the canary.21 audit (A = bug, B = feature, C = gestures).
 
+## 0.1.0-canary.70
+
+- `scroll --to start|end` on a horizontal scroll view laid out right to left follows the reading
+  direction (its start is the right edge); React Native's scrollTo(0) / scrollToEnd are physical there.
+  `measure` says `rtl` for such scroll views.
+- The native walk no longer reads a node's tag through a pointer that setting its layout could move
+  (it could lose `originOffset` and `rtl`).
+- `check` names a touch-blocking overlay like a cover ("RCTView near add-money-sheet"); "near" is no
+  longer given to views that draw nothing and take no touches (React Native's debugging overlay, a
+  pointerEvents none container).
+
 ## 0.1.0-canary.69
 
 - `uitq startup`: cold-launches the app --runs times (plus a warm-up run) on a simulator or emulator

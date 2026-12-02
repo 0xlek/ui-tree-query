@@ -101,6 +101,7 @@ void addLayout(Walk &w) {
   // Hosts that move their children themselves (a ScrollView's offset, a bottom sheet's card at its
   // detent): their content origin offset, which `rect` and `box` of the children already include.
   std::unordered_map<int, std::pair<double, double>> originOf;
+  std::unordered_set<int> rtlScroll;  // scroll views laid out right to left: their start is the right edge
   fr::LayoutableShadowNode::LayoutInspectingPolicy withT{};
   withT.includeTransform = true;
   withT.includeViewportOffset = true;
@@ -133,6 +134,10 @@ void addLayout(Walk &w) {
         if (l) {
           fr::Point o = l->getContentOriginOffset(false);
           if (std::isfinite(o.x) && std::isfinite(o.y) && (std::fabs(o.x) > 0.01 || std::fabs(o.y) > 0.01)) originOf[tag] = {o.x, o.y};
+          if (std::string(child->getComponentName()).find("ScrollView") != std::string::npos &&
+              l->getLayoutMetrics().layoutDirection == fr::LayoutDirection::RightToLeft) {
+            rtlScroll.insert(tag);
+          }
         }
       }
       stack.push_back({child, 0});
@@ -143,16 +148,19 @@ void addLayout(Walk &w) {
   for (auto &n : nodes->a) {
     const Json *k = n.get("kind");
     if (!k || !k->isNum() || k->n != 5) continue;
-    const Json *t = n.get("tag");
-    auto it = t && t->isNum() ? byTag.find(int(t->n)) : byTag.end();
+    // The tag is copied: setting members on `n` may move them (a pointer into it would dangle).
+    const Json *tj = n.get("tag");
+    const int tag = tj && tj->isNum() ? int(tj->n) : -1;
+    auto it = tag >= 0 ? byTag.find(tag) : byTag.end();
     n.set("rect", it == byTag.end() ? zeros : it->second.first);
     n.set("box", it == byTag.end() ? zeros : it->second.second);
-    if (auto o = t && t->isNum() ? originOf.find(int(t->n)) : originOf.end(); o != originOf.end()) {
+    if (auto o = originOf.find(tag); o != originOf.end()) {
       Json off = Json::array();
       off.push(Json::number(o->second.first));
       off.push(Json::number(o->second.second));
       n.set("originOffset", std::move(off));
     }
+    if (rtlScroll.count(tag)) n.set("rtl", Json::boolean(true));
   }
 }
 

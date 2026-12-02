@@ -738,6 +738,15 @@ TEST(a_cover_without_a_test_id_is_named_by_the_first_one_inside) {
   const Json *by2 = at(find(*f2.get("nodes"), "row-a"), {"coverage", "by"});
   CHECK(by2 && by2->isArr() && !by2->a.empty());
   if (by2 && by2->isArr() && !by2->a.empty()) CHECK_EQ(str(by2->a[0].get("near")), "add-money-sheet");
+  // A full-screen pointerEvents none container that draws nothing (React Native's debugging overlay,
+  // a root wrapper) is not named after a sibling.
+  std::string n3 = window(nv(9, 0, 0, 390, 844, "", nv(20, 0, 0, 390, 60, "") + "," + nv(21, 0, 0, 390, 844, "")), 390, 844);
+  std::string r3 = react({fiber(-1, 3, nullptr, 0, "null"), fiber(0, 5, "RCTView", 9, "{}", arr4(0, 0, 390, 844)),
+                          fiber(1, 5, "RCTView", 20, R"({"testID":"tab-bar"})", arr4(0, 0, 390, 60)),
+                          fiber(1, 5, "RCTView", 21, R"({"pointerEvents":"none"})", arr4(0, 0, 390, 844))});
+  Json f3 = query("layers", R"({"at":{"x":195,"y":30}})", n3, r3);
+  CHECK(f3.dump().find("\"views\"") != std::string::npos || f3.dump().find("\"stack\"") != std::string::npos);
+  CHECK(f3.dump().find("near") == std::string::npos);
 }
 
 TEST(text_nobody_can_read_is_invisible_text) {
