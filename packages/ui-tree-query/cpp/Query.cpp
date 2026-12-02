@@ -909,6 +909,10 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
     bool inSvg = false;  // drawn inside a react-native-svg canvas: vector shapes, not layout
     int scrollAxes = 0;  // kScrollX/kScrollY of every scroll view above this node
     std::optional<Rect> painted;
+    // Where its children themselves sit: a child that spills past its own frame reports that itself,
+    // so a host overflows only where a child's own frame is outside it (said once, at the innermost).
+    // A host that clips cuts everything inside it off, however deep: it is judged on `painted`.
+    std::optional<Rect> placed;
   };
   auto isSvg = [](const std::string *type) { return type && type->rfind("RNSVG", 0) == 0; };
   std::unordered_map<size_t, HostGeom> geom;
@@ -954,6 +958,7 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
       Rect extent = *cg.frame;
       if (cg.painted && !cg.clips) extent = extent.unite(*cg.painted);
       g.painted = g.painted ? g.painted->unite(extent) : extent;
+      g.placed = g.placed ? g.placed->unite(*cg.frame) : *cg.frame;
     }
   }
 
@@ -1054,6 +1059,19 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
       if (auto dv = rn.get("devOverlay")) d.set("devOverlay", *dv);
     } else if (auto id = p.node->get("testID")) {
       d.set("testID", *id);
+    }
+    // A view without a test id (a sheet's card) is named by the first test id inside it.
+    if (h >= 0 && !d.get("testID")) {
+      std::vector<long> todo{h};
+      for (size_t seen = 0, at = 0; at < todo.size() && seen < 300; at++, seen++) {
+        if (todo[at] != h) {
+          if (auto id = str(reactNodes[(size_t)todo[at]].get("testID")); id && !id->empty()) {
+            d.set("around", Json::string(*id));
+            break;
+          }
+        }
+        if (auto ch = hostChildren.find(todo[at]); ch != hostChildren.end()) todo.insert(todo.end(), ch->second.begin(), ch->second.end());
+      }
     }
     d.set("view", Json::string(p.cls));
     d.set("order", Json::number(p.order));
@@ -2487,7 +2505,7 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
       if (auto w = idx.windowOf.find(nv); w != idx.windowOf.end()) bounds = w->second;
     }
     Json fit = analyzeFit(nv, *rn.get("style"), *rn.get("props"), box ? box : layout, g.frame, g.clips, g.scroll,
-                          g.inSvg ? std::nullopt : g.painted, bounds, g.inSvg ? kScrollX | kScrollY : g.scrollAxes, input, keyboard, moved);
+                          g.inSvg ? std::nullopt : g.clips ? g.painted : g.placed, bounds, g.inSvg ? kScrollX | kScrollY : g.scrollAxes, input, keyboard, moved);
     // Text nobody can read: drawn fully transparent (wherever it is scrolled), or in the colour of the
     // opaque background under it on screen (its own, or the first opaque view below its middle).
     bool onScreen = status == "visible" || status == "clipped" || status == "covered";

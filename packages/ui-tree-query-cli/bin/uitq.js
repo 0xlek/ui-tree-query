@@ -547,14 +547,17 @@ async function main() {
     }
     let kept = found, allowed = 0;
     if (o.allow) ({ kept, allowed } = allowNodes(found, o.allow));
-    // Many elements under the same thing (a modal sheet open over the screen): one line for them.
-    const byCover = new Map();
-    for (const f of kept) if (f.kind === 'covered') byCover.set(f.under, [...(byCover.get(f.under) || []), f]);
-    for (const [under, list] of byCover) {
+    // Many elements with the same problem (under one open sheet, the same missing a11y role): one line.
+    const groups = new Map();
+    const keyOf = (f) => (f.kind === 'covered' ? `covered\u0000${f.under}` : f.kind === 'a11y' ? `a11y\u0000${f.problem}` : null);
+    for (const f of kept) if (keyOf(f)) groups.set(keyOf(f), [...(groups.get(keyOf(f)) || []), f]);
+    for (const list of groups.values()) {
       if (list.length < 4) continue;
+      const names = list.map((f) => f.testID || (f.text ? `"${f.text}"` : f.type));
+      const what = list[0].kind === 'covered' ? `hidden under ${list[0].under}` : list[0].problem;
       const first = kept.indexOf(list[0]);
       for (const f of list) kept.splice(kept.indexOf(f), 1);
-      kept.splice(first, 0, { kind: 'covered', verdict: 'covered', type: `${list.length} elements`, problem: `hidden under ${under}: ${list.slice(0, 4).map((f) => f.testID || (f.text ? `"${f.text}"` : f.type)).join(', ')}${list.length > 4 ? ` and ${list.length - 4} more` : ''}`, members: list.map((f) => f.testID || f.text || f.type) });
+      kept.splice(first, 0, { kind: list[0].kind, verdict: list[0].kind, type: `${list.length} elements`, problem: `${what}: ${names.slice(0, 4).join(', ')}${list.length > 4 ? ` and ${list.length - 4} more` : ''}`, members: list.map((f) => f.testID || f.text || f.type) });
     }
     if (kept.length) process.exitCode = 1;
     if (o.json) return console.log(JSON.stringify({ device: dev, ok: kept.length === 0, problems: kept.map(({ verdict, ...rest }) => rest), allowed }, null, 2));

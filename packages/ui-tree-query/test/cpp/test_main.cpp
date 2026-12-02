@@ -686,6 +686,45 @@ TEST(a_library_view_its_library_slid_down_is_not_overflowing_or_off_screen) {
   CHECK(!f.get("nodes")->a.empty());
 }
 
+TEST(an_overflow_is_said_once_at_the_innermost_host) {
+  // finance-sample's geo-away: a view 2000 pt to the right made every ancestor say "overflowing right
+  // +1730". The host whose child sits outside it says it; its ancestors (whose children sit inside
+  // them) do not.
+  std::string native = window(nv(9, 0, 0, 390, 844, "", nv(10, 0, 0, 390, 844, "", nv(11, 0, 0, 390, 400, "", nv(12, 2000, 0, 100, 100)))), 390, 844);
+  std::string r = react({fiber(-1, 3, nullptr, 0, "null"), fiber(0, 5, "RCTView", 9, R"({"testID":"screen"})", arr4(0, 0, 390, 844)),
+                         fiber(1, 5, "RCTView", 10, R"({"testID":"safe"})", arr4(0, 0, 390, 844)),
+                         fiber(2, 5, "RCTView", 11, R"({"testID":"geo-root"})", arr4(0, 0, 390, 400)),
+                         fiber(3, 5, "RCTView", 12, R"({"testID":"geo-away"})", arr4(2000, 0, 100, 100))});
+  Json f = query("fits", R"({"visibleOnly":false})", native, r);
+  CHECK_EQ(str(at(find(*f.get("nodes"), "geo-root"), {"verdict"})), "overflowing");
+  CHECK_EQ(str(at(find(*f.get("nodes"), "safe"), {"verdict"})), "fits");
+  CHECK_EQ(str(at(find(*f.get("nodes"), "screen"), {"verdict"})), "fits");
+  // A host that clips still says what it cuts off, however deep it spills from.
+  std::string cn = window(nv(9, 0, 0, 390, 844, "", nv(10, 0, 0, 200, 200, R"(,"clips":true)", nv(11, 0, 0, 100, 100, "", nv(12, 150, 0, 100, 50)))), 390, 844);
+  std::string cr = react({fiber(-1, 3, nullptr, 0, "null"), fiber(0, 5, "RCTView", 9, R"({"testID":"screen"})", arr4(0, 0, 390, 844)),
+                          fiber(1, 5, "RCTView", 10, R"({"testID":"clip-box","style":{"overflow":"hidden"}})", arr4(0, 0, 200, 200)),
+                          fiber(2, 5, "RCTView", 11, R"({"testID":"inner"})", arr4(0, 0, 100, 100)),
+                          fiber(3, 5, "RCTView", 12, R"({"testID":"wide"})", arr4(150, 0, 100, 50))});
+  Json cf = query("fits", R"({"visibleOnly":false})", cn, cr);
+  CHECK_EQ(str(at(find(*cf.get("nodes"), "clip-box"), {"verdict"})), "clipping-content");
+  CHECK_EQ(str(at(find(*cf.get("nodes"), "inner"), {"verdict"})), "overflowing");
+}
+
+TEST(a_cover_without_a_test_id_is_named_by_the_first_one_inside) {
+  // The Add money sheet's card is an RCTView with no test id: named "around add-money-sheet".
+  std::string native = window(nv(9, 0, 0, 390, 844, R"(,"order":1,"backgroundColor":"#FFFFFFFF")",
+                                 nv(10, 0, 500, 390, 60, R"(,"order":2,"backgroundColor":"#EEEEEEFF")") + "," +
+                                 nv(11, 0, 400, 390, 444, R"(,"order":3,"backgroundColor":"#FFFFFFFF")", nv(12, 0, 410, 390, 400, R"(,"order":4)"))), 390, 844);
+  std::string r = react({fiber(-1, 3, nullptr, 0, "null"), fiber(0, 5, "RCTView", 9, R"({"testID":"home"})", arr4(0, 0, 390, 844)),
+                         fiber(1, 5, "RCTView", 10, R"({"testID":"row-a"})", arr4(0, 500, 390, 60)),
+                         fiber(1, 5, "RCTView", 11, "{}", arr4(0, 400, 390, 444)),
+                         fiber(3, 5, "RCTView", 12, R"({"testID":"add-money-sheet"})", arr4(0, 410, 390, 400))});
+  Json f = query("covered", R"({"min":0.01,"match":{"testID":"row-a"}})", native, r);
+  const Json *by = at(find(*f.get("nodes"), "row-a"), {"coverage", "by"});
+  CHECK(by && by->isArr() && !by->a.empty());
+  if (by && by->isArr() && !by->a.empty()) CHECK_EQ(str(by->a[0].get("around")), "add-money-sheet");
+}
+
 TEST(text_nobody_can_read_is_invisible_text) {
   // finance-sample's dm-native-text: drawn with alpha 0; a label the colour of the card under it; and
   // a normal one.

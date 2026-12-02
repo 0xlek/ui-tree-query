@@ -3,6 +3,14 @@
 User-visible changes of @0xlek/ui-tree-query and @0xlek/ui-tree-query-cli, newest first. IDs refer to
 the canary.21 audit (A = bug, B = feature, C = gestures).
 
+## 0.1.0-canary.67
+
+- An overflow is said once, at the innermost host whose child sits outside it: its ancestors no
+  longer repeat it. A host that clips still says what it cuts off, however deep.
+- A cover without a test id is named by the first test id inside it ("RCTView around
+  add-money-sheet") in covered, layers, touches and check.
+- `check` groups the same a11y gap on 4 or more elements into one line.
+
 ## 0.1.0-canary.66
 
 - A host that moves its children itself (a bottom sheet's card at its detent or parked below the
