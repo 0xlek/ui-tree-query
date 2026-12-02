@@ -623,8 +623,12 @@ Json analyze(const Session &s) {
         if (shared) {
           commitAlso[e.index] = beforeAt;
           auto &tags = alsoTags[e.index];
+          bool established = !curA.views.empty();  // not the frame the new action's animation starts in
           for (auto &m : c.mutations) {
-            if (liveBefore(m)) tags.insert(m.tag);
+            // Its own, or a view neither knows that the earlier interaction's commit set (its
+            // staggered start, in a frame the new action's running animation shares).
+            bool startsBefore = established && !curA.views.count(m.tag) && !befA.views.count(m.tag) && startedBy(beforeAt, cur, m);
+            if (liveBefore(m) || startsBefore) tags.insert(m.tag);
           }
           for (auto &m : c.mutations) note(tags.count(m.tag) || keeps(m) ? befA : curA, m, e.t);
         } else {

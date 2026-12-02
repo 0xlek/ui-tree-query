@@ -3,6 +3,13 @@
 User-visible changes of @0xlek/ui-tree-query and @0xlek/ui-tree-query-cli, newest first. IDs refer to
 the canary.21 audit (A = bug, B = feature, C = gestures).
 
+## 0.1.0-canary.35
+
+### perf
+- A staggered animation (rows starting one after another) whose next row starts in a frame it shares
+  with the next action's running animation stays the earlier action's: its later frames are no longer
+  shared (Android, when Reanimated's push of values to React lands early in a second swipe).
+
 ## 0.1.0-canary.34
 
 Fixes from the canary.33 drive.

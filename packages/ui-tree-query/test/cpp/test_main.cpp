@@ -2498,6 +2498,58 @@ TEST(perf_attribution_a_value_push_does_not_hand_the_earlier_animations_views_ov
   }
 }
 
+TEST(perf_attribution_a_staggered_start_inside_a_shared_frame_stays_with_its_action) {
+  // swipe a's commit set fills 10-13, staggered. b's drag (20) starts; one frame carries the drag and
+  // the fills together, and fill 13 starts in that frame. The fill frames after it (their own commits)
+  // are a's alone.
+  namespace pf = uitq::perf;
+  pf::Session s;
+  s.start = 0;
+  s.stop = 1200;
+  s.marks = {{100, "swipe a", 1}, {400, "swipe b", 2}};
+  pf::Commit react;
+  react.t0 = 300; react.t1 = 302; react.mountT = 308; react.source = 1;
+  for (int tag = 10; tag < 14; tag++) react.mutations.push_back({16, tag, -1, "View", 1});
+  s.commits.push_back(react);
+  auto fill = [](int tag, float w) {
+    pf::Mutation m{16, tag, -1, "View", 2, w};
+    m.dw = w;
+    return m;
+  };
+  int fillsAfter = 0, drags = 0;
+  for (double t = 320; t <= 800; t += 16.7) {
+    pf::Commit c;
+    c.t0 = t; c.t1 = t + 1; c.mountT = t + 6; c.source = 0;
+    for (int tag = 10; tag < 13; tag++) c.mutations.push_back(fill(tag, 5));
+    bool both = t > 500 && t < 517;
+    if (t > 500) c.mutations.push_back(fill(13, both ? 20 : 5));
+    if (both) {
+      pf::Mutation d{16, 20, -1, "View", 1, 9};
+      d.dx = 9;
+      c.mutations.push_back(d);
+    }
+    s.commits.push_back(c);
+    if (t > 400 && !both) fillsAfter++;
+  }
+  for (double t = 450; t <= 750; t += 16.7, drags++) {
+    pf::Commit c;
+    c.t0 = t + 4; c.t1 = t + 5; c.mountT = t + 9; c.source = 0;
+    pf::Mutation d{16, 20, -1, "View", 1, 9};
+    d.dx = 9;
+    c.mutations = {d};
+    s.commits.push_back(c);
+  }
+  std::sort(s.commits.begin(), s.commits.end(), [](const pf::Commit &a, const pf::Commit &b) { return a.t0 < b.t0; });
+  Json a = pf::analyze(s);
+  const Json *iv = a.get("interactions");
+  CHECK(iv && iv->a.size() == 2);
+  if (iv && iv->a.size() == 2) {
+    CHECK_EQ(num(iv->a[1].get("commits")), drags + 1);
+    CHECK_EQ(num(iv->a[1].get("sharedCommits")), 1);
+    CHECK(fillsAfter > 20);
+  }
+}
+
 TEST(perf_findings_after_a_restart_read_after_the_restart) {
   namespace pf = uitq::perf;
   pf::Session s;
