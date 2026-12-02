@@ -6,6 +6,7 @@
 #include "Perf.hpp"
 #include "PerfSpool.hpp"
 #include "PerfWire.hpp"
+#include "StartupAnalyze.hpp"
 #include "Styles.hpp"
 #include "Trace.hpp"
 #include "UiTreeQueryCore.h"
@@ -6109,6 +6110,67 @@ TEST(motion_randomized_programs_are_recovered) {
   std::fprintf(stderr, "  %d of 1200 random programs were observable and checked\n", cases);
   CHECK(cases >= 900);  // the ambiguity filters must not hide most of the programs
   CHECK_EQ(missed, 0);
+}
+
+// A launch as the app records it (steady ms): process start at base, RN marks, mounts.
+static Json startupRun(int run, double base, double bundle, double lastMount, bool warmup = false, double load = 2) {
+  std::string mounts;
+  for (double t = base + bundle + 100; t <= base + lastMount; t += 50) mounts += (mounts.empty() ? "" : ",") + std::to_string(t);
+  std::string rec = R"({"now":)" + std::to_string(base + lastMount + 2000) + R"(,"marks":{"processStart":)" + std::to_string(base) +
+                    R"(,"appDelegate":)" + std::to_string(base + 40) + R"(},"reactNative":{"appStartupStart":)" + std::to_string(base + 60) +
+                    R"(,"runJSBundleStart":)" + std::to_string(base + bundle) + R"(},"mounts":[)" + mounts + "]}";
+  return Json::parse(R"({"run":)" + std::to_string(run) + R"(,"warmup":)" + (warmup ? "true" : "false") + R"(,"load":)" + std::to_string(load) +
+                     R"(,"record":)" + rec + "}");
+}
+
+TEST(startup_analysis_finds_milestones_phases_ready_and_outliers) {
+  // Mounts every 50 ms from 100 ms after the bundle runs to the last one given.
+  std::vector<Json> runs{startupRun(0, 1000, 900, 2000, true), startupRun(1, 5000, 300, 1200), startupRun(2, 9000, 300, 1250),
+                         startupRun(3, 13000, 300, 1150), startupRun(4, 17000, 300, 1200), startupRun(5, 21000, 900, 3000, false, 9)};
+  Json r = uitq::startup::analyze(runs);
+  CHECK_EQ(num(r.get("counted")), 5);  // the warm-up is left out
+  const Json *ms = r.get("milestones");
+  CHECK(ms && ms->a.size() == 6);
+  if (ms && ms->a.size() == 6) {
+    CHECK_EQ(str(ms->a[0].get("key")), "processStart");
+    CHECK_EQ(str(ms->a[3].get("key")), "runJSBundleStart");
+    CHECK_EQ(str(ms->a[5].get("key")), "ready");
+    CHECK_EQ(num(at(&ms->a[5], {"at", "median"})), 1200);  // the last mount before a second of quiet
+  }
+  // The slowest phase: first mount -> ready (about 0.8 s of mounting), named for people.
+  CHECK_EQ(str(at(r.get("slowestPhase"), {"label"})), "first mount → screen ready");
+  // Run 5: far slower than the rest, on a much busier host.
+  const Json *runs5 = &r.get("perRun")->a[5];
+  std::string notes = runs5->get("notes") ? runs5->get("notes")->dump() : "";
+  CHECK(notes.find("outlier: much slower") != std::string::npos);
+  CHECK(notes.find("much busier") != std::string::npos);
+  // A record taken while still mounting has no ready.
+  std::vector<Json> early{Json::parse(R"({"run":1,"record":{"now":1500,"marks":{"processStart":1000},"mounts":[1400,1450]}})")};
+  Json e = uitq::startup::analyze(early);
+  CHECK_EQ(num(e.get("counted")), 0);
+  CHECK(e.get("perRun")->a[0].dump().find("still mounting") != std::string::npos);
+}
+
+TEST(startup_moments_logged_together_are_one_milestone) {
+  // iOS logs React Native's start, runtime and bundle markers in the same microsecond.
+  std::string rec = R"({"now":5000,"marks":{"processStart":0},"reactNative":{"appStartupStart":500.0004,"initReactRuntimeStart":500.0002,"runJSBundleStart":500.0001},"mounts":[900,950]})";
+  std::vector<Json> runs{Json::parse(R"({"run":1,"record":)" + rec + "}"), Json::parse(R"({"run":2,"record":)" + rec + "}")};
+  Json r = uitq::startup::analyze(runs);
+  const Json *ms = r.get("milestones");
+  CHECK(ms && ms->a.size() == 4);
+  if (ms && ms->a.size() == 4) CHECK_EQ(str(ms->a[1].get("label")), "JS bundle runs · JS runtime starts · React Native starts");
+  for (auto &p : r.get("phases")->a) CHECK(num(at(&p, {"ms", "median"})) > 0);
+}
+
+TEST(startup_compare_says_faster_only_beyond_the_runs_spread) {
+  std::vector<Json> a{startupRun(1, 0, 300, 1200), startupRun(2, 9000, 300, 1250), startupRun(3, 19000, 300, 1150)};
+  std::vector<Json> b{startupRun(1, 0, 300, 900), startupRun(2, 9000, 300, 950), startupRun(3, 19000, 300, 850)};
+  std::vector<Json> c{startupRun(1, 0, 300, 1250), startupRun(2, 9000, 300, 1200), startupRun(3, 19000, 300, 1150)};
+  Json ra = uitq::startup::analyze(a), rb = uitq::startup::analyze(b), rc = uitq::startup::analyze(c);
+  Json ab = uitq::startup::compare(ra, rb);
+  CHECK_EQ(str(ab.get("verdict")), "faster");
+  CHECK_EQ(num(ab.get("readyChange")), -300);
+  CHECK_EQ(str(uitq::startup::compare(ra, rc).get("verdict")), "within noise");
 }
 
 int main() {

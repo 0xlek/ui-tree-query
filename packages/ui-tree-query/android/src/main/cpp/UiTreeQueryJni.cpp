@@ -300,3 +300,17 @@ extern "C" JNIEXPORT void JNICALL Java_expo_modules_uitreequery_UiTreeQueryCore_
   env->ReleaseStringUTFChars(json, j);
   env->ReleaseStringUTFChars(name, n);
 }
+
+extern "C" JNIEXPORT void JNICALL Java_expo_modules_uitreequery_UiTreeQueryCore_startupMark(JNIEnv *env, jobject, jstring name, jdouble t) {
+  const char *c = env->GetStringUTFChars(name, nullptr);
+  UiTreeQueryStartupMark(c, t);
+  env->ReleaseStringUTFChars(name, c);
+}
+
+extern "C" JNIEXPORT void JNICALL Java_expo_modules_uitreequery_UiTreeQueryCore_startupAttach(JNIEnv *, jobject, jlong runtime) {
+  UiTreeQueryStartupAttach(reinterpret_cast<void *>(runtime));
+}
+
+extern "C" JNIEXPORT jbyteArray JNICALL Java_expo_modules_uitreequery_UiTreeQueryCore_startupDumpRaw(JNIEnv *env, jobject) {
+  return ownedBytes(env, UiTreeQueryStartupDump());
+}

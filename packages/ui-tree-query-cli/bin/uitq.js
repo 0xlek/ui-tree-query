@@ -30,7 +30,7 @@ const ACTIONS = new Set(['tap', 'press', 'scroll', 'type', 'focus', 'blur', 'swi
 let jsonOutput = false;
 let userCommand = null;
 // Commands that only read; anything else sent may be the action itself.
-const READS = new Set([...WALK, 'route', 'screens', 'screenshot', 'perf', 'trace', 'ping', 'fps', 'scrollstate', 'textinputs', 'keyboard']);
+const READS = new Set([...WALK, 'route', 'screens', 'screenshot', 'perf', 'trace', 'ping', 'fps', 'scrollstate', 'textinputs', 'keyboard', 'startup']);
 let actionSent = false;
 async function query(args) {
   const res = await rawQuery(args);
@@ -53,6 +53,8 @@ const { decodePng, pixelAt } = require('../src/png');
 const traceFmt = require('../src/trace');
 const perfFmt = require('../src/perf');
 const layersFmt = require('../src/layers');
+const startupRun = require('../src/startup');
+const analyzer = require('../src/analyzer');
 const { version } = require('../package.json');
 
 const QUERY_COMMANDS = ['ping', 'tree', 'measure', 'fits', 'squeezed', 'testids', 'styles'];
@@ -148,6 +150,13 @@ Commands
   gesture     Any fingers as timed strokes (JSON): uitq gesture '{"strokes":[{"points":[{"t":0,"x":200,"y":600},
               {"t":300,"x":200,"y":200,"ease":"ease-out"}]}]}' | --file path. Up to 10 fingers; overlapping
               strokes are fingers down together; a stroke that ends with "cancel": true is cancelled.
+  startup     Cold-launches the app --runs times (default 5, plus one warm-up run not counted) and times
+              each launch from the process start: native launch, React Native start, JS runtime, bundle,
+              first mount, and ready (the last mount before --quiet ms without one, default 1000). The
+              app records raw timestamps; the analyzer gives median / p90 per milestone and phase, the
+              slowest phase, and outlier runs (host load is recorded per run). Saved with --out file.json
+              (default under ~/.uitq/startup). Simulators and emulators only (--serial picks an adb
+              device). uitq startup --compare before.json after.json: what moved beyond the runs' spread.
   check       The intent-free checks in one call, problems only, exit 1 on any: text that does not fit
               (truncated, squeezed, behind the keyboard, invisible), elements hidden under others, a
               transparent overlay taking touches, touchables a tap misses, touchables without an a11y role
@@ -262,6 +271,10 @@ async function main() {
       wait: { type: 'string', default: '15' },
       prune: { type: 'boolean', default: false },
       out: { type: 'string', short: 'o' },
+      runs: { type: 'string' },
+      quiet: { type: 'string' },
+      compare: { type: 'boolean', default: false },
+      serial: { type: 'string' },
       scale: { type: 'string' },
       quality: { type: 'string' },
       png: { type: 'boolean', default: false },
@@ -518,6 +531,73 @@ async function main() {
     if (action === 'clear') return console.log(`Cleared ${result.cleared} recording${result.cleared === 1 ? '' : 's'}.`);
     if (action === 'start' || action === 'watch') return console.log(traceFmt.list({ recordings: [result] }, format.c));
     return console.log(traceFmt.list(result, format.c));
+  }
+
+  if (cmd === 'startup') {
+    const quiet = o.quiet !== undefined ? wholeNumber(o.quiet, '--quiet') : 1000;
+    if (o.compare) {
+      const [a, b] = positionals.slice(1);
+      if (!a || !b) throw new Error('Usage: uitq startup --compare before.json after.json');
+      const read = (f) => {
+        const j = JSON.parse(fs.readFileSync(f, 'utf8'));
+        if (!j || !j.report) throw new Error(`${f} is not a uitq startup result`);
+        return j.report;
+      };
+      const cmp = await analyzer.analyze(`${JSON.stringify(read(a))}\n${JSON.stringify(read(b))}\n`, { args: ['startup-compare'] });
+      if (o.json) return console.log(JSON.stringify(cmp, null, 2));
+      if (cmp.verdict === 'slower') process.exitCode = 1;
+      return console.log(startupRun.formatCompare(cmp, a, b, format.c));
+    }
+    const runs = o.runs !== undefined ? wholeNumber(o.runs, '--runs') : 5;
+    if (runs < 1 || runs > 100) throw new Error('--runs must be 1 to 100');
+    const ping = await query({ port, device, cmd: 'ping', params: {}, waitMs: Number(o.wait) * 1000 });
+    const id = ping.device;
+    const recOf = async () => ((await api({ port, path: '/api/devices' })) || []).find((d) => d.id === id);
+    const rec = await recOf();
+    if (!rec) throw new Error(`device ${id} is not known to the server`);
+    const first = await query({ port, device: id, cmd: 'startup', params: {}, waitMs: 5000 });
+    const target = await startupRun.launcher(rec, { serial: o.serial, pid: first.result && first.result.pid });
+    const os = require('os');
+    const out = o.out || path.join(process.env.UITQ_HOME || path.join(os.homedir(), '.uitq'), 'startup', `${id}-${new Date().toISOString().replace(/[:.]/g, '-')}.json`);
+    fs.mkdirSync(path.dirname(path.resolve(out)), { recursive: true });
+    const rawPath = `${out}.runs.ndjson`;
+    fs.writeFileSync(rawPath, '');
+    const sleep = (t) => new Promise((r) => setTimeout(r, t));
+    const lines = [];
+    let session = rec.sessionId;
+    for (let k = 0; k <= runs; k++) {
+      process.stderr.write(format.c.dim(`run ${k}${k === 0 ? ' (warm-up)' : ''} of ${runs}: relaunching… `));
+      const load = os.loadavg()[0];
+      await target.kill();
+      await sleep(800);
+      await target.launch();
+      // The relaunched app connects again with a new session.
+      let now = null;
+      for (const until = Date.now() + 60000; Date.now() < until; await sleep(300)) {
+        now = await recOf().catch(() => null);
+        if (now && now.state === 'connected' && now.sessionId && now.sessionId !== session) break;
+        now = null;
+      }
+      if (!now) throw new Error(`run ${k}: the app did not connect again within 60 s after launching`);
+      session = now.sessionId;
+      // Raw record: taken once the screen stopped mounting for --quiet ms (or after 30 s).
+      let record = null;
+      for (const until = Date.now() + 30000; Date.now() < until; await sleep(400)) {
+        const r = await query({ port, device: id, cmd: 'startup', params: {}, waitMs: 5000 }).catch(() => null);
+        record = r && r.result;
+        if (startupRun.settled(record, quiet)) break;
+      }
+      const line = JSON.stringify({ run: k, warmup: k === 0, load: Math.round(load * 100) / 100, record });
+      lines.push(line);
+      fs.appendFileSync(rawPath, `${line}\n`);
+      process.stderr.write(format.c.dim('recorded\n'));
+    }
+    const report = await analyzer.analyze(`${lines.join('\n')}\n`, { args: ['startup', quiet] });
+    const saved = { device: id, app: rec.appName, platform: rec.platform, where: target.where, debug: true, quietMs: quiet, at: new Date().toISOString(), runs: lines.map((l) => JSON.parse(l)), report };
+    fs.writeFileSync(out, JSON.stringify(saved, null, 2));
+    if (o.json) return console.log(JSON.stringify(saved, null, 2));
+    console.log(startupRun.format(saved, format.c));
+    return console.log(format.c.dim(`saved: ${out} (raw runs: ${rawPath})`));
   }
 
   if (cmd === 'check') {

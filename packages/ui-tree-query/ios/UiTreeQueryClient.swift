@@ -172,6 +172,14 @@ final class UiTreeQueryClient: NSObject {
     }
   }
 
+  /// `uitq startup`: records the UIManager's mounts from now on (on the JS thread).
+  func attachStartup() {
+    DispatchQueue.main.async {
+      guard let runtime = try? self.appContext?.runtime else { return }
+      runtime.schedule { runtime.withUnsafePointee { UiTreeQueryStartupAttach($0) } }
+    }
+  }
+
   /// A recording stored before a restart or a JS reload goes on (does nothing otherwise).
   func resumePerf() {
     DispatchQueue.main.async { self.runPerf("{\"action\":\"resume\"}") { _ in } }
@@ -352,6 +360,11 @@ final class UiTreeQueryClient: NSObject {
     case "screens":
       let result = Self.json(["ok": true, "screens": NativeTree.screens()]) ?? "{\"ok\":false}"
       send(t, raw: "{\"type\":\"response\",\"id\":\(id),\"ok\":true,\"platform\":\"ios\",\"result\":\(result)}")
+    case "startup":
+      let out = UiTreeQueryStartupDump()
+      let body = out.map { String(cString: $0) } ?? "{\"ok\":false}"
+      if let out { UiTreeQueryFree(out) }
+      send(t, raw: "{\"type\":\"response\",\"id\":\(id),\"ok\":true,\"platform\":\"ios\",\"result\":\(body)}")
     case "perfflush":
       // Writes what is recorded so far as a chunk (the drain thread's work): never on main or JS.
       DispatchQueue.global(qos: .userInitiated).async {

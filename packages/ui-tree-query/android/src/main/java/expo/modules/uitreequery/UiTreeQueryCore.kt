@@ -35,6 +35,13 @@ object UiTreeQueryCore {
   external fun perfNowMs(): Double
   /** On the JS thread: a probe queued at sentMs ran now (late: a long task). */
   external fun perfJsProbe(sentMs: Double)
+  /** `uitq startup`: a named moment at tMs (perfNowMs's clock), now when tMs < 0. */
+  external fun startupMark(name: String, tMs: Double)
+  /** On the JS thread: records the UIManager's mounts during startup. */
+  external fun startupAttach(runtime: Long)
+  /** The raw startup record (JSON). */
+  fun startupDump(): String? = startupDumpRaw()?.toString(Charsets.UTF_8)
+  private external fun startupDumpRaw(): ByteArray?
   external fun reactWalkMs(walk: Long): Double
   external fun reactWalkFree(walk: Long)
   private external fun buildWalk(cmd: ByteArray, params: ByteArray, native: ByteArray, walk: Long, error: ByteArray): ByteArray?

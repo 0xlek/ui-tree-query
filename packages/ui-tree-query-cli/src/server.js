@@ -11,7 +11,7 @@ const { Registry, httpError } = require('./registry');
 const { SessionStore, SESSION_ID } = require('./sessions');
 const analyzer = require('./analyzer');
 
-const COMMANDS = new Set(['perfflush', 'ping', 'tree', 'measure', 'fits', 'squeezed', 'testids', 'styles', 'screenshot', 'fps', 'trace', 'covered', 'layers', 'touchmap', 'pressstate', 'align', 'perf', 'perfnodes', 'scrollstate', 'route', 'screens', 'open', 'back', 'touch', 'gesture', 'tap', 'scroll', 'focus', 'type', 'blur']);
+const COMMANDS = new Set(['startup', 'perfflush', 'ping', 'tree', 'measure', 'fits', 'squeezed', 'testids', 'styles', 'screenshot', 'fps', 'trace', 'covered', 'layers', 'touchmap', 'pressstate', 'align', 'perf', 'perfnodes', 'scrollstate', 'route', 'screens', 'open', 'back', 'touch', 'gesture', 'tap', 'scroll', 'focus', 'type', 'blur']);
 const WEB_ROOT = path.join(__dirname, '..', 'web');
 const STATIC = { '/': 'index.html', '/app.js': 'app.js', '/geometry.js': 'geometry.js', '/style.css': 'style.css' };
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8' };
@@ -289,7 +289,7 @@ function validateParams(params, cmd) {
     if (!Array.isArray(params.tags) || params.tags.length > 50 || !params.tags.every((t) => Number.isInteger(t) && t > 0)) throw httpError(400, 'tags must be a list of view tags');
     return { tags: params.tags };
   }
-  if (cmd === 'route' || cmd === 'screens' || cmd === 'back') {
+  if (cmd === 'route' || cmd === 'screens' || cmd === 'back' || cmd === 'startup') {
     for (const k of Object.keys(params)) throw httpError(400, `Unknown ${cmd} field "${k}"`);
     return {};
   }

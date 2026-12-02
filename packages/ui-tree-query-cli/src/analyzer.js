@@ -10,7 +10,7 @@ const os = require('os');
 const path = require('path');
 const { execFile, spawn } = require('child_process');
 
-const SOURCES = ['Json.hpp', 'Json.cpp', 'Perf.hpp', 'PerfAnalyze.cpp', 'PerfWire.hpp', 'PerfWire.cpp'];
+const SOURCES = ['Json.hpp', 'Json.cpp', 'Perf.hpp', 'PerfAnalyze.cpp', 'PerfWire.hpp', 'PerfWire.cpp', 'StartupAnalyze.hpp', 'StartupAnalyze.cpp'];
 
 /** Where the C++ sources are: the module's own (in this repository), else the copy shipped with the CLI. */
 function sourceDir() {
@@ -59,11 +59,11 @@ function ensure({ cxx = process.env.CXX || 'c++', binDir = process.env.UITQ_BIN 
   return promise;
 }
 
-/** Runs the analyzer over a session's chunks (text, one chunk per line): the report object. */
-async function analyze(chunksText, opts) {
+/** Runs the analyzer over JSON lines (a perf session's chunks; with opts.args, startup runs): the report object. */
+async function analyze(chunksText, opts = {}) {
   const bin = await ensure(opts);
   return new Promise((resolve, reject) => {
-    const child = spawn(bin, [], { stdio: ['pipe', 'pipe', 'pipe'] });
+    const child = spawn(bin, (opts.args || []).map(String), { stdio: ['pipe', 'pipe', 'pipe'] });
     const out = [];
     const err = [];
     child.stdout.on('data', (d) => out.push(d));

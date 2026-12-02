@@ -122,6 +122,14 @@ void UiTreeQueryTraceSamplerCost(double nanoseconds);
 typedef void (*UiTreeQueryTraceWakeFn)(void);
 void UiTreeQueryTraceSetWake(UiTreeQueryTraceWakeFn fn);
 
+/// `uitq startup` (Startup.cpp): raw timestamps of this launch, analysed by the server.
+/// A named moment at tMs (UiTreeQueryPerfNowMs's clock), or now when tMs < 0. The first one of a name counts.
+void UiTreeQueryStartupMark(const char *name, double tMs);
+/// On the JS thread: records every mount of this runtime's UIManager for the first two minutes.
+void UiTreeQueryStartupAttach(void *jsiRuntime);
+/// Everything recorded so far, as JSON (UiTreeQueryFree).
+char *UiTreeQueryStartupDump(void);
+
 #ifdef __cplusplus
 }
 #endif

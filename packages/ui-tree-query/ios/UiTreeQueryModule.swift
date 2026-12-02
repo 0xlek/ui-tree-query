@@ -8,6 +8,8 @@ public class UiTreeQueryModule: Module {
       UiTreeQueryClient.shared.appContext = appContext
       TraceSampler.install()
       UiTreeQueryClient.shared.resumePerf()
+      UiTreeQueryStartupMark("moduleCreate", -1)
+      UiTreeQueryClient.shared.attachStartup()
     }
 
     // Installs `global.__uitqTrace` (the C++ trace recorder) into this JS runtime. Synchronous

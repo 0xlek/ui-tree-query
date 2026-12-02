@@ -3,6 +3,18 @@
 User-visible changes of @0xlek/ui-tree-query and @0xlek/ui-tree-query-cli, newest first. IDs refer to
 the canary.21 audit (A = bug, B = feature, C = gestures).
 
+## 0.1.0-canary.69
+
+- `uitq startup`: cold-launches the app --runs times (plus a warm-up run) on a simulator or emulator
+  and times each launch from the process start: native launch (app delegate, didFinishLaunching,
+  app active; Application/Activity onCreate and resume), React Native's start, runtime and bundle
+  markers, first mount, and ready (the last mount before --quiet ms without one). The app only
+  records raw timestamps (Startup.cpp); the analyzer (StartupAnalyze.cpp, in uitq-analyze) gives
+  median / mean / p90 / min / max per milestone and phase, the slowest phase, and outlier runs
+  (slower than the rest, or a much busier host). Raw runs and the report are saved (--out).
+- `uitq startup --compare before.json after.json`: per milestone and phase, how the medians moved,
+  dimmed where within the runs' own spread; exit 1 when ready got slower.
+
 ## 0.1.0-canary.68
 
 - A cover without a test id and nothing with one inside it (a sheet's card or scrim) is named by the

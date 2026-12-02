@@ -137,6 +137,18 @@ object UiTreeQueryClient {
     }
   }
 
+  /** `uitq startup`: records the UIManager's mounts from now on (on the JS thread). */
+  fun attachStartup() {
+    val app = appContext.get() ?: return
+    try {
+      app.runtime.schedule {
+        val ptr = (app.reactContext as? com.facebook.react.bridge.ReactContext)?.javaScriptContextHolder?.get() ?: 0L
+        if (ptr != 0L) UiTreeQueryCore.startupAttach(ptr)
+      }
+    } catch (_: Throwable) {
+    }
+  }
+
   /** A recording stored before a restart or a JS reload goes on (does nothing otherwise). */
   fun resumePerf() {
     main.post { runPerf("{\"action\":\"resume\"}") {} }
@@ -424,6 +436,10 @@ object UiTreeQueryClient {
         val a = currentActivity()
         val list = if (a == null) org.json.JSONArray() else NativeTree.screens(a)
         socket.send("{\"type\":\"response\",\"id\":$id,\"ok\":true,\"platform\":\"android\",\"result\":${JSONObject().put("ok", true).put("screens", list)}}")
+      }
+      "startup" -> {
+        val body = try { UiTreeQueryCore.startupDump() } catch (_: Throwable) { null } ?: "{\"ok\":false}"
+        socket.send("{\"type\":\"response\",\"id\":$id,\"ok\":true,\"platform\":\"android\",\"result\":$body}")
       }
       "perfflush" -> joinExecutor.execute {
         // Writes what is recorded so far as a chunk (the drain thread's work): never on main or JS.

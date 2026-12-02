@@ -34,6 +34,7 @@ add_library(uitreequery SHARED
   ../cpp/PerfSpool.cpp
   ../cpp/PerfJsi.cpp
   ../cpp/PerfFabric.cpp
+  ../cpp/Startup.cpp
   src/main/cpp/UiTreeQueryJni.cpp
 )
 target_include_directories(uitreequery PRIVATE ../cpp)
