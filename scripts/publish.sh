@@ -35,6 +35,9 @@ for ws in packages/uitq-noop packages/ui-tree-query packages/ui-tree-query-cli; 
     BASE="$VERSION"
     if published "$NAME" "$VERSION"; then BASE="$(node -p "const [a,b,c]='$VERSION'.split('.').map(Number);[a,b,c+1].join('.')")"; fi
     VERSION="$BASE-canary.${GITHUB_RUN_NUMBER:-0}.$(git rev-parse --short=7 HEAD)"
+    # An all-digit short sha is a numeric identifier: semver forbids its leading zeros, and npm would
+    # publish it without them while the dependency on uitq-noop kept them (an unresolvable version).
+    VERSION="$(node -p "'$VERSION'.split('.').map((x) => (/^[0-9]+$/.test(x) ? String(Number(x)) : x)).join('.')")"
     setver "$ws" "$VERSION"
     npm publish -w "$ws" --tag canary "$@"
   else
