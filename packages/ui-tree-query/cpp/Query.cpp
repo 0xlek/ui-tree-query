@@ -2314,10 +2314,14 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
         return false;
       };
       long first = -1;
-      for (size_t w : layers::touchStackAt(lm, cx, cy)) {
-        if (hittable(w) || nativeTaker(w)) {
-          first = (long)w;
-          break;
+      // iOS answers with UIKit's own hit test at the middle (nativeHit): that view takes the finger.
+      for (size_t v = 0; v < lm.nodes.size() && first < 0; v++) if (lm.nodes[v].nativeHit) first = (long)v;
+      if (first < 0) {
+        for (size_t w : layers::touchStackAt(lm, cx, cy)) {
+          if (hittable(w) || nativeTaker(w)) {
+            first = (long)w;
+            break;
+          }
         }
       }
       // Its outermost full-screen container that something painted below it (and outside it) lies under.

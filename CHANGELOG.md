@@ -3,6 +3,15 @@
 User-visible changes of @0xlek/ui-tree-query and @0xlek/ui-tree-query-cli, newest first. IDs refer to
 the canary.21 audit (A = bug, B = feature, C = gestures).
 
+## 0.1.0-canary.56
+
+- Android: canary.55's `intercept` touch takers are taken back (any library container overriding
+  onInterceptTouchEvent, such as react-native-safe-area-context's, was listed as taking drags it
+  never takes).
+- covered (iOS): what takes a finger in the middle of the screen comes from UIKit's own hit test, so
+  a library's full-screen host that takes the touches natively (a modal bottom sheet's scrim) is
+  listed as an overlay.
+
 ## 0.1.0-canary.55
 
 - covered: a library container that takes touches itself is an overlay when it spans the screen over

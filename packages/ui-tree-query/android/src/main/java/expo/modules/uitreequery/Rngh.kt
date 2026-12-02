@@ -137,24 +137,13 @@ object Rngh {
     // A native control React Native does not model itself.
     if (out.length() == 0 && v.isEnabled) {
       val cls = v.javaClass.name
-      val ours = cls.startsWith("com.facebook.react.") || cls.startsWith("com.swmansion.gesturehandler.") || cls.startsWith("com.swmansion.reanimated.") ||
-        cls.startsWith("com.swmansion.rnscreens.") || cls.startsWith("expo.modules.")
+      val ours = cls.startsWith("com.facebook.react.") || cls.startsWith("com.swmansion.") || cls.startsWith("expo.modules.")
       val control = v is android.widget.CompoundButton || v is android.widget.SeekBar || v is android.webkit.WebView ||
         (v.hasOnClickListeners() && v !is android.view.ViewGroup)
       if (control && !ours && v !is android.widget.EditText) {
         out.put(JSONObject().put("kind", "control").put("tag", 0).put("enabled", true).put("continuous", v is android.widget.SeekBar).put("class", cls))
-      } else if (!ours && v is android.view.ViewGroup && !cls.startsWith("android.") && !cls.startsWith("androidx.") && interceptsTouches(v.javaClass)) {
-        // A library container that takes touches itself (a bottom sheet's host: its scrim taps and
-        // drags), before its children: what is under it gets none of them.
-        out.put(JSONObject().put("kind", "intercept").put("tag", 0).put("enabled", true).put("continuous", true).put("class", cls))
       }
     }
     return if (out.length() > 0) out else null
-  }
-
-  private val interceptCache = HashMap<Class<*>, Boolean>()
-  private fun interceptsTouches(cls: Class<*>): Boolean = interceptCache.getOrPut(cls) {
-    generateSequence(cls) { it.superclass }.takeWhile { it != android.view.ViewGroup::class.java && !it.name.startsWith("android.") }
-      .any { c -> try { c.getDeclaredMethod("onInterceptTouchEvent", android.view.MotionEvent::class.java); true } catch (_: Throwable) { false } }
   }
 }

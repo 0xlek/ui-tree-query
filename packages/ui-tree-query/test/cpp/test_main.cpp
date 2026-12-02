@@ -585,6 +585,19 @@ TEST(a_transparent_scrim_that_takes_the_touches_is_an_overlay_and_a_redbox_is_na
     for (auto &o : ch.get("overlays")->a) found = found || (str(o.get("testID")) == "sm-host" && truthyJ(o.get("transparent")));
     CHECK(found);
   }
+  {  // iOS: UIKit's own hit test at the middle returns the library's host (box-none to React).
+    std::string host = window(nv(10, 0, 0, 400, 800, R"(,"order":2,"backgroundColor":"#F4F5F7FF")", rows) + "," +
+                              nv(20, 0, 0, 400, 800, R"(,"order":9,"nativeHit":true)", nv(21, 0, 600, 400, 200, R"(,"order":10,"backgroundColor":"#FFFFFFFF")")));
+    std::string rb = react({fiber(-1, 3, nullptr, 0, "null"), fiber(0, 5, "RCTView", 10, R"({"testID":"list"})", arr4(0, 0, 400, 800)),
+                            fiber(1, 5, "RCTView", 11, R"({"testID":"sh-bg-row-2"})", arr4(0, 300, 400, 44), press),
+                            fiber(1, 5, "RCTView", 12, R"({"testID":"sh-bg-row-3"})", arr4(0, 400, 400, 44), press),
+                            fiber(0, 5, "BottomSheetView", 20, R"({"testID":"sm-host","pointerEvents":"box-none"})", arr4(0, 0, 400, 800)),
+                            fiber(4, 5, "RCTView", 21, R"({"testID":"sm-content"})", arr4(0, 600, 400, 200))});
+    Json ch = query("covered", R"({"min":0})", host, rb);
+    bool found = false;
+    for (auto &o : ch.get("overlays")->a) found = found || (str(o.get("testID")) == "sm-host" && truthyJ(o.get("transparent")));
+    CHECK(found);
+  }
   // Without the sheet: no overlay (the app's own full-screen containers are not one).
   std::string plain = window(nv(10, 0, 0, 400, 800, R"(,"order":2,"backgroundColor":"#F4F5F7FF")", rows));
   CHECK(query("covered", R"({"min":0})", plain, r).get("overlays")->a.empty());

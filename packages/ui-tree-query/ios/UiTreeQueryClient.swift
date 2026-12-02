@@ -267,6 +267,11 @@ final class UiTreeQueryClient: NSObject {
       var hitAt: CGPoint?
       if cmd == "layers", let at = params["at"] as? [String: Any], let x = (at["x"] as? NSNumber)?.doubleValue, let y = (at["y"] as? NSNumber)?.doubleValue {
         hitAt = CGPoint(x: x, y: y)
+      } else if cmd == "covered" {
+        // What takes a finger in the middle of the screen, by UIKit's own hit test: an overlay that
+        // takes the touches natively (a library's sheet host) is found even when React's model is not.
+        let b = UIScreen.main.bounds
+        hitAt = CGPoint(x: b.midX, y: b.midY)
       }
       let tracing = UiTreeQueryTraceRunning() != 0
       let shotOptions = params["screenshot"]
