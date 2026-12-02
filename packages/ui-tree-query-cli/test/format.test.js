@@ -159,3 +159,16 @@ test('styles shows why a declared value is not drawn, in the native column', () 
   const out = styles(res).replace(/\x1b\[[0-9;]*m/g, '');
   assert.match(out, /≠\s+shadow\.color\s+#000000FF\s+not drawn on Android \(use elevation or boxShadow\)/);
 });
+
+test('styles says when the system text size scaled a font, and measure says when screen readers skip an element', () => {
+  const { styles, measure } = require('../src/format');
+  const strip = (s) => s.replace(/\x1b\[[0-9;]*m/g, '');
+  const res = { device: 'd', result: { fontScale: 1.353, nodes: [{ testID: 'fs-scaled', type: 'RCTText', tag: 1, status: 'visible',
+    react: { text: { fontSize: 16 } }, native: { text: { fontSize: 21.65 } }, diffs: [{ prop: 'text.fontSize', react: 16, native: 21.65 }] }] } };
+  assert.match(strip(styles(res)), /≠\s+text\.fontSize\s+16\s+21\.65 \(system text size ×1\.35\)/);
+  // Without a raised system text size, a difference is just a difference.
+  res.result.fontScale = undefined;
+  assert.doesNotMatch(strip(styles(res)), /system text size/);
+  const m = { device: 'd', result: { joined: [{ testID: 'ax-aria', type: 'RCTView', status: 'visible', a11yHidden: 'aria-hidden', native: {} }] } };
+  assert.match(strip(measure(m)), /a11y\s+hidden from screen readers \(aria-hidden\)/);
+});

@@ -154,6 +154,8 @@ object NativeTree {
       .put("windows", windows)
       .put("keyboard", keyboard ?: JSONObject.NULL)
       .put("screen", JSONObject().put("w", r1(screenWidthPx / d)).put("h", r1(screenHeightPx / d)).put("scale", r1(d)))
+      // The system font size setting (large sizes scale text nonlinearly from Android 14).
+      .put("fontScale", roots.firstOrNull()?.first?.resources?.configuration?.fontScale?.toDouble() ?: 1.0)
   }
 
   // JSONObject.put throws on NaN and infinity; a broken transform must not lose the whole snapshot.

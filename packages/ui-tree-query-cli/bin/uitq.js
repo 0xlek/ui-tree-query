@@ -997,6 +997,8 @@ async function main() {
       if (!n.role) a11y.push('no accessibilityRole');
       const spoken = n.label || (typeof n.text === 'string' && n.text.trim()) || n.contentText;
       if (!spoken) a11y.push('no accessibilityLabel and no text inside');
+      // Pressable by a finger, but hidden from VoiceOver / TalkBack: a screen-reader user cannot reach it.
+      if (n.a11yHidden) a11y.push(`hidden from screen readers (${n.a11yHidden})`);
       const row = { testID: n.testID, type: n.type, owner: n.owner, at: n.at, atReason: n.atReason, hit: t.hit, receiver, role: n.role, label: n.label || null, spoken: spoken || null, disabled: !!n.disabled, coveredBy: n.coveredBy, problem, note, a11y };
       if (o.verify && n.testID && !note) {
         const r = await pressOnce(n.testID, { at: n.at, hold: 150, cancel: true, tag: n.tag });
@@ -1018,7 +1020,7 @@ async function main() {
       return;
     }
     const unlabeled = rows.filter((r) => r.a11y.length).length;
-    console.log(`${map.device} · ${rows.length} touchable element${rows.length === 1 ? '' : 's'} · ${bad.length ? c.red(`${bad.length} conflict${bad.length === 1 ? '' : 's'}`) : c.green('no conflicts')}${unlabeled ? ` · ${c.yellow(`${unlabeled} missing accessibility info`)}` : ''}${o.verify ? ' · each pressed and cancelled natively' : ''}`);
+    console.log(`${map.device} · ${rows.length} touchable element${rows.length === 1 ? '' : 's'} · ${bad.length ? c.red(`${bad.length} conflict${bad.length === 1 ? '' : 's'}`) : c.green('no conflicts')}${unlabeled ? ` · ${c.yellow(`${unlabeled} with accessibility issues`)}` : ''}${o.verify ? ' · each pressed and cancelled natively' : ''}`);
     for (const r of rows) {
       const name = c.cyan(r.testID || r.type);
       const verified = r.verified

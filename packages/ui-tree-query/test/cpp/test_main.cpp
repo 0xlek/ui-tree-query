@@ -632,6 +632,35 @@ TEST(a_transparent_scrim_that_takes_the_touches_is_an_overlay_and_a_redbox_is_na
   CHECK(str(at(&m, {"redBox", "message"})).find("Invalid bottom sheet detent") != std::string::npos);
 }
 
+TEST(elements_hidden_from_screen_readers_are_said_per_platform) {
+  // finance-sample's ax screen: four pressable buttons, three hidden from screen readers in three ways.
+  const char *press = R"(,"handlers":["onStartShouldSetResponder","onResponderGrant","onResponderRelease"])";
+  std::string r = react({fiber(-1, 3, nullptr, 0, "null"),
+                         fiber(0, 5, "RCTView", 10, R"({"testID":"ax-h","accessibilityElementsHidden":true})", arr4(0, 0, 400, 50)),
+                         fiber(1, 5, "RCTView", 11, R"({"testID":"ax-h-btn","accessibilityRole":"button"})", arr4(0, 0, 100, 40), press),
+                         fiber(0, 5, "RCTView", 12, R"({"testID":"ax-n","importantForAccessibility":"no-hide-descendants"})", arr4(0, 60, 400, 50)),
+                         fiber(3, 5, "RCTView", 13, R"({"testID":"ax-n-btn","accessibilityRole":"button"})", arr4(0, 60, 100, 40), press),
+                         fiber(0, 5, "RCTView", 14, R"({"testID":"ax-aria","aria-hidden":true,"accessibilityRole":"button"})", arr4(0, 120, 100, 40), press),
+                         fiber(0, 5, "RCTView", 15, R"({"testID":"ax-plain","accessibilityRole":"button"})", arr4(0, 180, 100, 40), press)});
+  auto hidden = [&](const char *platform, const char *id) {
+    std::string native = window(nv(10, 0, 0, 400, 50, "", nv(11, 0, 0, 100, 40)) + "," + nv(12, 0, 60, 400, 50, "", nv(13, 0, 60, 100, 40)) + "," +
+                                nv(14, 0, 120, 100, 40) + "," + nv(15, 0, 180, 100, 40));
+    native.insert(1, std::string("\"platform\":\"") + platform + "\",");
+    Json m = query("measure", R"({"visibleOnly":false})", native, r);
+    Json t = query("touchmap", "{}", native, r);
+    std::string a = str(at(find(*m.get("joined"), id), {"a11yHidden"})), b = str(at(find(*t.get("nodes"), id), {"a11yHidden"}));
+    CHECK_EQ(a, b);  // measure and touchmap agree
+    return a;
+  };
+  CHECK(hidden("ios", "ax-h-btn").find("accessibilityElementsHidden on ax-h") == 0);
+  CHECK_EQ(hidden("android", "ax-h-btn"), "<missing>");  // the iOS prop does nothing on Android
+  CHECK(hidden("android", "ax-n-btn").find("importantForAccessibility no-hide-descendants on ax-n") == 0);
+  CHECK_EQ(hidden("ios", "ax-n-btn"), "<missing>");
+  CHECK_EQ(hidden("ios", "ax-aria"), "aria-hidden");
+  CHECK_EQ(hidden("android", "ax-aria"), "aria-hidden");
+  CHECK_EQ(hidden("ios", "ax-plain"), "<missing>");
+}
+
 TEST(layers_coverage_overlays_touch_and_z_conflicts) {
   // Screen 400x800. Content (10, white) holds a toast (30) drawn before the header (20), a button
   // (50), and two overlapping cards (60 with zIndex 2, 61 drawn later because of its native z).

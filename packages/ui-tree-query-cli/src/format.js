@@ -170,6 +170,7 @@ function measure(res) {
     }
     if (j.contentRect) rows.push(['content', rect(j.contentRect)]);
     if (j.input) rows.push(['input', inputText(j.input)]);
+    if (j.a11yHidden) rows.push(['a11y', c.yellow(`hidden from screen readers (${clean(j.a11yHidden)})`)]);
     const sd = arr(obj(j.styles).diffs).map(obj);
     if (sd.length) rows.push(['styles', c.red(sd.map((d) => `${clean(d.prop)} ${value(d.react)} → ${value(d.native)}`).join('; '))]);
     if (fit.natural) rows.push(['text', `natural ${size(fit.natural)}   wrapped ${size(fit.wrapped)}   lines ${str(fit.lines) || '?'}/${str(fit.renderedLines) || '?'}`]);
@@ -371,9 +372,14 @@ function styles(res, { diffsOnly = false } = {}) {
       const text = typeof v === 'string' ? v : Array.isArray(v) ? JSON.stringify(v) : null;
       return text !== null && text.length > 40 ? c.dim(`${text.slice(0, 32)}… (${text.length} chars)`) : value(v);
     };
+    // A font size the system's text size setting scaled (allowFontScaling): said, so it is not taken for a mismatch.
+    const fontScale = num(obj(obj(res).result).fontScale);
+    const scaled = (k) => k === 'text.fontSize' && fontScale && fontScale > 1 && num(react[k]) && num(native[k]) &&
+      native[k] / react[k] > 1.001 && native[k] / react[k] <= fontScale + 0.05;
     const rows = keys.map((k) => [
       diffs.has(k) ? c.red('≠') : k in react && k in native ? c.green('=') : c.dim('·'),
-      c.dim(clean(k)), cell(react[k]), k in native || !why[k] ? cell(native[k]) : c.yellow(clean(why[k])),
+      c.dim(clean(k)), cell(react[k]), (k in native || !why[k] ? cell(native[k]) : c.yellow(clean(why[k]))) +
+        (diffs.has(k) && scaled(k) ? c.dim(` (system text size ×${Math.round((native[k] / react[k]) * 100) / 100})`) : ''),
     ]);
     const count = diffs.size ? c.red(` · ${diffs.size} difference${diffs.size === 1 ? '' : 's'}`) : '';
     const head = `${c.bold(label(n))} ${c.dim(`${clean(n.type)} #${str(n.tag) || '-'} · ${clean(n.status)}`)}${count}`;

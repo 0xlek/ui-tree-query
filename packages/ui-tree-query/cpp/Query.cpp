@@ -517,6 +517,7 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
   if (auto e = str(raw.get("error"))) out.set("reactError", Json::string(*e));
   if (auto je = raw.get("jsErrors"); je && je->isArr()) out.set("jsErrors", *je);
   if (!error.empty()) out.set("error", Json::string(error));
+  if (auto fs = native.get("fontScale"); fs && fs->isNum() && fs->n > 0 && std::fabs(fs->n - 1) > 0.01) out.set("fontScale", *fs);
   // React Native's native RedBox (a fatal native error in development) over the app: it has no React
   // host, so it is named from the native views (its testID or class), with the first of its texts.
   {
@@ -871,6 +872,27 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
       if (auto dv = reactNodes[(size_t)a].get("devOverlay")) reactNodes[i].set("devOverlay", *dv);
     }
   }
+
+  // Hidden from screen readers (VoiceOver, TalkBack), though drawn and touchable: the prop that hides
+  // it, on this platform. aria-hidden hides on both; accessibilityElementsHidden only on iOS and
+  // importantForAccessibility "no-hide-descendants" only on Android (each for the subtree); "no"
+  // only the element itself, on Android.
+  auto a11yHidden = [&](size_t i) -> std::string {
+    bool android = platformName == "android", ios = platformName == "ios";
+    for (long h = (long)i; h >= 0; h = hostParent[(size_t)h]) {
+      const Json &rn = reactNodes[(size_t)h];
+      auto who = [&]() {
+        auto id = str(rn.get("testID"));
+        return h == (long)i ? std::string() : " on " + (id ? *id : std::string("an ancestor"));
+      };
+      if (truthy(at(rn, "props", "aria-hidden"))) return "aria-hidden" + who();
+      if (!android && truthy(at(rn, "props", "accessibilityElementsHidden"))) return "accessibilityElementsHidden" + who();
+      auto ifa = str(at(rn, "props", "importantForAccessibility"));
+      if (!ios && ifa && *ifa == "no-hide-descendants") return "importantForAccessibility no-hide-descendants" + who();
+      if (!ios && ifa && *ifa == "no" && h == (long)i) return "importantForAccessibility no";
+    }
+    return "";
+  };
 
   struct HostGeom {
     std::optional<Rect> frame;
@@ -2086,6 +2108,7 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
       if (!hittable(it->second)) continue;
       Json e = Json::object();
       if (isDisabled(i)) e.set("disabled", Json::boolean(true));
+      if (auto hid = a11yHidden(i); !hid.empty()) e.set("a11yHidden", Json::string(hid));
       for (const char *k : {"testID", "type", "tag", "text", "pressState"}) {
         if (auto x = rn.get(k)) e.set(k, *x);
       }
@@ -2470,6 +2493,7 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
     for (const char *k : {"accessibilityRole", "role", "accessibilityLabel", "aria-label", "accessible"}) {
       if (auto v = at(rn, "props", k)) j.set(k, *v);
     }
+    if (auto hid = a11yHidden(i); !hid.empty()) j.set("a11yHidden", Json::string(hid));
     // A library's modal (a modal bottom sheet's host) while it is open: Back closes it, as it closes a
     // Modal. A sheet kept mounted while closed sits at index 0 (its closed detent): not shown.
     if (truthy(at(rn, "props", "modal"))) {

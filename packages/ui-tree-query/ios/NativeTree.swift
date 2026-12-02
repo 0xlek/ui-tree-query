@@ -231,6 +231,8 @@ enum NativeTree {
     var result: [String: Any] = ["windows": nodes, "keyboard": TextInputs.keyboard ?? NSNull(), "platform": "ios"]
     if let (size, scale) = screenSize {
       result["screen"] = ["w": finite(size.width), "h": finite(size.height), "scale": finite(scale)]
+      // The system text size (Dynamic Type), as React Native scales text by it (body at 17 pt).
+      result["fontScale"] = finite((UIFontMetrics.default.scaledValue(for: 17) / 17 * 1000).rounded() / 1000)
     }
     return result
   }

@@ -3,6 +3,15 @@
 User-visible changes of @0xlek/ui-tree-query and @0xlek/ui-tree-query-cli, newest first. IDs refer to
 the canary.21 audit (A = bug, B = feature, C = gestures).
 
+## 0.1.0-canary.61
+
+- Elements hidden from screen readers (aria-hidden; accessibilityElementsHidden on iOS;
+  importantForAccessibility no-hide-descendants or no on Android; inherited from ancestors) are said:
+  `measure` shows "a11y hidden from screen readers (…)", and `touches` flags a pressable element a
+  screen-reader user cannot reach.
+- `styles` notes a font size the system text size setting scaled ("system text size ×1.35"), so it
+  is not taken for a mismatch; snapshots carry the system `fontScale`.
+
 ## 0.1.0-canary.60
 
 - back (Android): a library modal kept mounted while closed (index 0) is not taken for one that is
