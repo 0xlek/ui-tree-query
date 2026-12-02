@@ -3,6 +3,12 @@
 User-visible changes of @0xlek/ui-tree-query and @0xlek/ui-tree-query-cli, newest first. IDs refer to
 the canary.21 audit (A = bug, B = feature, C = gestures).
 
+## 0.1.0-canary.59
+
+- covered: a transparent touch-catching overlay is the view a finger in the middle of the screen
+  reaches, not a large container around it (an inline bottom sheet's host around its card was
+  listed as one; it takes touches only where the card is).
+
 ## 0.1.0-canary.58
 
 - back (Android): a library's modal (an element with `modal`, such as a modal bottom sheet) takes

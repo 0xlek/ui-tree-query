@@ -604,6 +604,17 @@ TEST(a_transparent_scrim_that_takes_the_touches_is_an_overlay_and_a_redbox_is_na
     Json mm = query("measure", R"({"visibleOnly":false})", window(nv(20, 0, 0, 400, 800)), rm);
     CHECK(truthyJ(at(find(*mm.get("joined"), "add-money-sheet"), {"modal"})));
   }
+  {  // An inline sheet at 60 %: the middle of the screen is on its card, inside a full-height host
+     // that takes touches only where the card is: no overlay.
+    std::string inl = window(nv(10, 0, 0, 400, 800, R"(,"order":2,"backgroundColor":"#F4F5F7FF")", rows) + "," +
+                             nv(30, 0, 105, 400, 663, R"(,"order":9)", nv(31, 0, 320, 400, 448, R"(,"order":10,"backgroundColor":"#FFFFFFFF")")));
+    std::string ri = react({fiber(-1, 3, nullptr, 0, "null"), fiber(0, 5, "RCTView", 10, R"({"testID":"list"})", arr4(0, 0, 400, 800)),
+                            fiber(1, 5, "RCTView", 11, R"({"testID":"sh-bg-row-2"})", arr4(0, 300, 400, 44), press),
+                            fiber(1, 5, "RCTView", 12, R"({"testID":"sh-bg-row-3"})", arr4(0, 400, 400, 44), press),
+                            fiber(0, 5, "RCTView", 30, R"({"testID":"inline-host"})", arr4(0, 105, 400, 663)),
+                            fiber(4, 5, "RCTView", 31, R"({"testID":"inline-card"})", arr4(0, 320, 400, 448), press)});
+    CHECK(query("covered", R"({"min":0})", inl, ri).get("overlays")->a.empty());
+  }
   // Without the sheet: no overlay (the app's own full-screen containers are not one).
   std::string plain = window(nv(10, 0, 0, 400, 800, R"(,"order":2,"backgroundColor":"#F4F5F7FF")", rows));
   CHECK(query("covered", R"({"min":0})", plain, r).get("overlays")->a.empty());

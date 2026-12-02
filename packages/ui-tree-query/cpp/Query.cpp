@@ -2324,19 +2324,20 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
           }
         }
       }
-      // Its outermost large container that something painted below it (and outside it) lies under.
-      // Most of the screen, not all of it: a sheet's scrim spans the app's body between its header
-      // and the home indicator (83 % of a phone screen).
+      // The view that takes the finger is the catcher itself, when it spans most of the screen (not
+      // all of it: a sheet's scrim spans the app's body between its header and the home indicator,
+      // 83 % of a phone screen) over something painted below it and outside it. Not a large container
+      // around a smaller view that took it: that container takes touches only where its child is (an
+      // inline sheet's host around its card).
       long catcher = -1;
-      for (long k = first; k >= 0; k = lm.nodes[(size_t)k].parent) {
-        const layers::Painted &p = lm.nodes[(size_t)k];
-        if (!p.vis || p.vis->area() < 0.6 * screenArea) continue;
-        bool over = false;
-        for (size_t q : layers::stackAt(lm, cx, cy)) {
-          if (q == (size_t)k || lm.inside((size_t)k, q) || lm.inside(q, (size_t)k) || !lm.nodes[q].paints()) continue;
-          if (lm.nodes[q].order < p.order) over = true;
+      if (first >= 0) {
+        const layers::Painted &p = lm.nodes[(size_t)first];
+        if (p.vis && p.vis->area() >= 0.6 * screenArea) {
+          for (size_t q : layers::stackAt(lm, cx, cy)) {
+            if (q == (size_t)first || lm.inside((size_t)first, q) || lm.inside(q, (size_t)first) || !lm.nodes[q].paints()) continue;
+            if (lm.nodes[q].order < p.order) catcher = first;
+          }
         }
-        if (over) catcher = k;
       }
       bool covered = false;
       for (size_t v : listed) covered = covered || catcher == (long)v || (catcher >= 0 && (lm.inside(v, (size_t)catcher) || lm.inside((size_t)catcher, v)));
