@@ -3,6 +3,11 @@
 User-visible changes of @0xlek/ui-tree-query and @0xlek/ui-tree-query-cli, newest first. IDs refer to
 the canary.21 audit (A = bug, B = feature, C = gestures).
 
+## 0.1.0-canary.81
+
+- `tap` under the LogBox toast says why per case: the toast itself takes the finger ("a finger at its
+  middle would press … instead"), or on Android its wider box-none container's band does.
+
 ## 0.1.0-canary.80
 
 - `uitq run android` sets adb reverse for Metro and the server again every 5 s while it runs: adb drops

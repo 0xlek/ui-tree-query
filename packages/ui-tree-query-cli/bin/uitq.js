@@ -1435,7 +1435,9 @@ async function main() {
           const android = /^android/.test(String(l.device || ''));
           const overlay = stack.slice(0, own < 0 ? stack.length : own).find((v) => v.devOverlay && (v.takesTouch || android));
           if (overlay && !o.force) {
-            throw refusal(`${testID} is under ${overlay.devOverlay}, which takes touches there (its container is wider than the toast): a finger would not reach the app, so tap refuses to call its onPress. Dismiss the toast, or add --force.`, { status: 'covered', by: overlay });
+            // The toast itself takes the finger, or (Android) its wider, box-none container's band does.
+            const why = overlay.takesTouch ? `a finger at its middle would press ${overlay.devOverlay} instead` : `${overlay.devOverlay} takes touches there (its container is wider than the toast): a finger would not reach the app`;
+            throw refusal(`${testID} is under ${overlay.devOverlay}: ${why}, so tap refuses to call its onPress. Dismiss the toast, or add --force.`, { status: 'covered', by: overlay });
           }
           // Drawn over by something else (a sheet's backdrop, a scrim, a toast): a finger would press
           // that instead, so calling this onPress is something a user cannot do.
