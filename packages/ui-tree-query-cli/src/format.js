@@ -15,7 +15,7 @@ const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
 const clean = (s) => str(s).replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ');
 
 const VERDICT_COLOR = {
-  truncated: c.red, squeezed: c.magenta, 'exceeds-screen': c.magenta, 'clipping-content': c.yellow,
+  truncated: c.red, squeezed: c.magenta, 'exceeds-screen': c.magenta, 'clipping-content': c.yellow, 'letters-cut': c.yellow,
   overflowing: c.yellow, wraps: c.blue, fits: c.green, 'under-keyboard': c.red,
 };
 const visibleLen = (s) => String(s).replace(/\x1b\[[0-9;]*m/g, '').length;
@@ -61,6 +61,7 @@ function issueText(i) {
     case 'overflowing': case 'clipping-content': return Object.entries(obj(o.by)).filter(([, v]) => num(v) > 0).map(([k, v]) => `${clean(k)} +${v}`).join(' ') || clean(o.kind);
     case 'exceeds-screen': return `at ${rect(o.screenFrame)}`;
     case 'wraps': return `natural w ${str(o.naturalWidth) || '?'} in ${str(o.hasWidth) || '?'}`;
+    case 'letters-cut': return `lineHeight ${str(o.lineHeight) || '?'} for fontSize ${str(o.fontSize) || '?'}: the letters are taller than their line and cut off`;
     case 'under-keyboard': return `${Math.round((num(o.covered) ?? 0) * 100)}% behind the keyboard${o.focused === true ? ', focused' : ''}`;
     default: return clean(o.kind) || '?';
   }
@@ -113,7 +114,10 @@ function header(res) {
 /** One line for a text field: its text (or length when secure), focus, selection and placeholder. */
 function inputText(input) {
   const i = obj(input);
-  const text = i.secure === true ? `secure, ${num(i.length) ?? '?'} characters` : `"${clean(i.text)}"`;
+  // Quoted with its control characters escaped: a new line reads \n, not a space.
+  // JSON escapes C0 controls but not DEL and C1 (CSI is U+009B): those are escaped here.
+  const quoted = JSON.stringify(str(i.text)).replace(/[\u007f-\u009f]/g, (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`);
+  const text = i.secure === true ? `secure, ${num(i.length) ?? '?'} characters` : quoted;
   const sel = obj(i.selection);
   const parts = [text, i.focused === true ? c.cyan('focused') : 'not focused'];
   if (num(sel.start) !== null) parts.push(`selection ${num(sel.start)}-${num(sel.end)}`);

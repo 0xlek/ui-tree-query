@@ -105,8 +105,15 @@ object TextInputs {
         if (text.isNotEmpty()) ic.commitText(text, 1)
         ic.endBatchEdit()
         if (params.optBoolean("submit", false)) {
-          val action = field.imeOptions and EditorInfo.IME_MASK_ACTION
-          ic.performEditorAction(if (action == EditorInfo.IME_ACTION_UNSPECIFIED || action == EditorInfo.IME_ACTION_NONE) EditorInfo.IME_ACTION_DONE else action)
+          if (field.inputType and android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE != 0) {
+            // A multiline field's Return is the Enter key (a new line, or a submit when the field
+            // says so), as a keyboard sends it: no editor action.
+            ic.sendKeyEvent(android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_ENTER))
+            ic.sendKeyEvent(android.view.KeyEvent(android.view.KeyEvent.ACTION_UP, android.view.KeyEvent.KEYCODE_ENTER))
+          } else {
+            val action = field.imeOptions and EditorInfo.IME_MASK_ACTION
+            ic.performEditorAction(if (action == EditorInfo.IME_ACTION_UNSPECIFIED || action == EditorInfo.IME_ACTION_NONE) EditorInfo.IME_ACTION_DONE else action)
+          }
         }
       }
       else -> return error("unknown command")

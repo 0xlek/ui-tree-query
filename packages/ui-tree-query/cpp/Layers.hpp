@@ -58,6 +58,7 @@ struct Painted {
   bool opaqueContent = false;   // what it draws fills it and has no transparency (an opaque image)
   bool unknownContent = false;  // it draws something whose transparency is not known (Skia, video, web)
   double z = 0;
+  int touchIndex = -1;  // Android: its place among its siblings for touches (zIndex order, not elevation)
   std::string cls;
   std::vector<RoundClip> roundClips;  // rounded clips of the containers around it
 

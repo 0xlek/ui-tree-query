@@ -3,6 +3,37 @@
 User-visible changes of @0xlek/ui-tree-query and @0xlek/ui-tree-query-cli, newest first. IDs refer to
 the canary.21 audit (A = bug, B = feature, C = gestures).
 
+## 0.1.0-canary.48
+
+Fixes from the hunt5 rounds 4-11.
+
+### perf
+- A memoized component re-rendered by unstable props gets the unstable-prop finding only, not also
+  "wrap it in React.memo".
+
+### align
+- A wrapping parent (flexWrap wrap) is judged line by line: cross-axis alignment within each flex
+  line, gaps between neighbours on a line.
+
+### touches (Android)
+- A touch goes by child order and zIndex, as React Native's hit test does, not by elevation (which
+  draws a view on top without giving it the touch).
+
+### type
+- iOS: the field's delegate is asked first, as a keyboard does, so maxLength holds.
+- Android: --submit on a multiline field presses Enter (a new line, or a submit when the field
+  says so).
+- Typed text is shown with its control characters escaped ("one\n").
+
+### text
+- iOS: head and middle ellipses are reported (TextKit names only tail ones).
+- New verdict `letters-cut`: a lineHeight well below the fontSize cuts the letters at the line box.
+
+### trace
+- A rendered value that is not a position or size (opacity, scale, colors) is no longer judged on
+  the pixel grid, so a JS-driven opacity that freezes while frames keep coming is reported as a
+  stall.
+
 ## 0.1.0-canary.47
 
 Review fixes for canary.46.

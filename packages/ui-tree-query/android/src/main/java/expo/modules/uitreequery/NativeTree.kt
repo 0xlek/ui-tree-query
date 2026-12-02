@@ -229,7 +229,7 @@ object NativeTree {
    * The order a ViewGroup draws its children in: by Z (elevation + translationZ) first, then by the
    * group's drawing order (React Native implements zIndex through it), as ViewGroup.dispatchDraw does.
    */
-  private fun drawingOrder(v: ViewGroup): List<View> {
+  private fun drawingOrder(v: ViewGroup): List<Pair<View, Int>> {
     val n = v.childCount
     val byPosition = (0 until n).map { pos ->
       val index = if (Build.VERSION.SDK_INT >= 29) (try { v.getChildDrawingOrder(pos) } catch (_: Throwable) { pos }).takeIf { it in 0 until n } ?: pos else pos
@@ -237,7 +237,9 @@ object NativeTree {
     // Only real children: React Native's ReactModalHostView reports its dialog's views as its own
     // (getChildAt), and those are walked where they are drawn, in the dialog's window.
     }.filter { it?.parent === v }.filterNotNull()
-    return byPosition.withIndex().sortedWith(compareBy({ it.value.z }, { it.index })).map { it.value }
+    // Drawn by Z (elevation, translationZ) then drawing order (zIndex); touched by drawing order only:
+    // React Native's hit test walks children by zIndex, not elevation. The index is that touch order.
+    return byPosition.withIndex().sortedWith(compareBy({ it.value.z }, { it.index })).map { it.value to it.index }
   }
 
   private fun reflect(o: Any, name: String): Any? {
@@ -328,8 +330,8 @@ object NativeTree {
 
     val children = JSONArray()
     if (v is ViewGroup && !(visibleOnly && childClip == null) && depth < MAX_DEPTH) {
-      for (child in drawingOrder(v)) {
-        walk(child, childClip, origin, sx + v.scrollX, sy + v.scrollY, d, visibleOnly, depth + 1, effectiveOpacity, order)?.let { children.put(it) }
+      for ((child, touchIndex) in drawingOrder(v)) {
+        walk(child, childClip, origin, sx + v.scrollX, sy + v.scrollY, d, visibleOnly, depth + 1, effectiveOpacity, order)?.let { children.put(it.put("ti", touchIndex)) }
       }
     }
     if (visibleOnly && !hasVisible && children.length() == 0) return null

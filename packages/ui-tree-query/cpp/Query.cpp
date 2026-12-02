@@ -275,7 +275,7 @@ bool matches(const Json &rn, const Json *m) {
 }
 
 // Ordered from most to least severe; the verdict is the most severe issue found.
-const char *const kSeverity[] = {"truncated", "squeezed", "under-keyboard", "exceeds-screen", "clipping-content", "overflowing", "wraps"};
+const char *const kSeverity[] = {"truncated", "squeezed", "under-keyboard", "exceeds-screen", "clipping-content", "letters-cut", "overflowing", "wraps"};
 
 int severity(const std::string &kind) {
   int i = 0;
@@ -364,6 +364,11 @@ Json analyzeFit(const Json *nv, const Json &style, const Json &props, const std:
       } else if (natural && natural->w > frame->w + kEps) {
         issues.push(issue("wraps", {{"naturalWidth", Json::number(round1(natural->w))},
                                     {"hasWidth", Json::number(round1(frame->w))}}));
+      }
+      // Lines lower than the letters (lineHeight well below fontSize): both platforms cut the letters
+      // at the line box (their tops, or tops and bottoms).
+      if (auto lh = num(style.get("lineHeight")), fs = num(style.get("fontSize")); lh > 0 && fs > 0 && lh < 0.8 * fs) {
+        issues.push(issue("letters-cut", {{"lineHeight", Json::number(round1(lh))}, {"fontSize", Json::number(round1(fs))}}));
       }
     }
 
@@ -1669,6 +1674,39 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
     if (flexDir.empty()) flexDir = "column";
     bool rowDir = flexDir.rfind("row", 0) == 0;
 
+    // A wrapping parent (flexWrap wrap) lays its children out in lines: each line is its own row (or
+    // column). Cross-axis alignment is judged within each line, and gaps between neighbours on it.
+    std::unordered_map<size_t, std::pair<double, double>> lineSpanOf;  // node -> its line's cross extent
+    std::unordered_map<size_t, int> lineOf;
+    int lineCount = 1;
+    {
+      std::string wrap = styleStr((size_t)parent, "flexWrap");
+      if (globs.empty() && (wrap == "wrap" || wrap == "wrap-reverse") && nodes.size() >= 2) {
+        std::vector<size_t> byCross(nodes);
+        auto cs = [&](size_t i) { Rect b = *boxOf(i); return rowDir ? b.y : b.x; };
+        auto ce = [&](size_t i) { Rect b = *boxOf(i); return rowDir ? b.bottom() : b.right(); };
+        std::sort(byCross.begin(), byCross.end(), [&](size_t a, size_t b) { return cs(a) < cs(b); });
+        std::vector<std::vector<size_t>> lines;
+        double end = -INFINITY;
+        for (size_t i : byCross) {
+          if (lines.empty() || cs(i) >= end - 0.5) {
+            lines.push_back({});
+            end = -INFINITY;
+          }
+          lines.back().push_back(i);
+          end = std::max(end, ce(i));
+        }
+        lineCount = (int)lines.size();
+        if (lineCount > 1) {
+          for (size_t l = 0; l < lines.size(); l++) {
+            double a = INFINITY, b = -INFINITY;
+            for (size_t i : lines[l]) a = std::min(a, cs(i)), b = std::max(b, ce(i));
+            for (size_t i : lines[l]) lineSpanOf[i] = {a, b}, lineOf[i] = (int)l;
+          }
+        }
+      }
+    }
+
     Json axes = Json::object();
     // A parent's own children are stacked along its main axis, so by default only the cross axis
     // is an alignment question (the main axis is spacing); named nodes are checked on both.
@@ -1678,13 +1716,18 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
       if ((axisParam == "x" && !isX) || (axisParam == "y" && isX)) continue;
       const char *names[3] = {isX ? "left" : "top", "center", isX ? "right" : "bottom"};
       const char *startEdge = isX ? "Left" : "Top", *endEdge = isX ? "Right" : "Bottom", *axisKey = isX ? "Horizontal" : "Vertical";
-      double c0 = isX ? content.x : content.y, c1 = isX ? content.right() : content.bottom();
+      const double pc0 = isX ? content.x : content.y, pc1 = isX ? content.right() : content.bottom();
+      const bool perLine = lineCount > 1 && isX != rowDir;  // the cross axis of a wrapped parent
       Json list = Json::array();
       int holds[3] = {0, 0, 0};
       double lo[3] = {INFINITY, INFINITY, INFINITY}, hi[3] = {-INFINITY, -INFINITY, -INFINITY};
       bool allText = true;
       for (size_t i : nodes) {
         Rect b = *boxOf(i);
+        double c0 = pc0, c1 = pc1;  // what it is aligned in: the parent's content, or its flex line
+        if (perLine) {
+          if (auto it = lineSpanOf.find(i); it != lineSpanOf.end()) c0 = it->second.first, c1 = it->second.second;
+        }
         // Text is aligned by its type, not its box: the box holds line height and font padding
         // above and below the letters, and a stretched Text with textAlign center has its box at
         // the start but its letters in the middle. Horizontally: the extent of its drawn lines;
@@ -1823,26 +1866,30 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
 
     // Spacing along the parent's main axis between its in-flow children (when they are direct).
     if (globs.empty() && nodes.size() >= 2) {
-      std::vector<std::pair<double, double>> spans;  // start, end on the main axis (pt)
+      std::vector<std::tuple<int, double, double>> spans;  // line, start, end on the main axis (pt)
       for (size_t i : nodes) {
         Rect b = *boxOf(i);
-        spans.push_back(rowDir ? std::make_pair(b.x, b.right()) : std::make_pair(b.y, b.bottom()));
+        int l = lineOf.count(i) ? lineOf[i] : 0;
+        spans.push_back(rowDir ? std::make_tuple(l, b.x, b.right()) : std::make_tuple(l, b.y, b.bottom()));
       }
       std::sort(spans.begin(), spans.end());
       Json gaps = Json::array();
       double lo = INFINITY, hi = -INFINITY;
       for (size_t k = 1; k < spans.size(); k++) {
-        double g = px(spans[k].first) - px(spans[k - 1].second);
+        if (std::get<0>(spans[k]) != std::get<0>(spans[k - 1])) continue;  // the next flex line
+        double g = px(std::get<1>(spans[k])) - px(std::get<2>(spans[k - 1]));
         lo = std::min(lo, g);
         hi = std::max(hi, g);
         gaps.push(Json::number(r3(g)));
       }
+      const bool anyGap = !gaps.a.empty();
       Json sp = Json::object();
       sp.set("axis", Json::string(rowDir ? "x" : "y"));
       sp.set("gapsPx", std::move(gaps));
       double declared = styleNum((size_t)parent, {rowDir ? "columnGap" : "rowGap", "gap"}).value_or(NAN);
       if (std::isfinite(declared)) sp.set("declaredGap", Json::number(declared));
-      double spread = hi - lo;
+      if (lineCount > 1) sp.set("lines", Json::number(lineCount));
+      double spread = anyGap ? hi - lo : 0;
       sp.set("spreadPx", Json::number(r3(spread)));
       sp.set("verdict", Json::string(spread < 0.01 ? "ok" : spread <= 1 + 1e-6 ? "rounding" : "off"));
       out.set("spacing", std::move(sp));

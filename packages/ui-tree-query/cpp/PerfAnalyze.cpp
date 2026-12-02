@@ -971,7 +971,10 @@ Json analyze(const Session &s) {
       bool onlyMounts = a.mounts == a.renders;
       // Rendered again and again and changed nothing on screen.
       if (isLibraryComponent(a.type)) continue;
-      if (a.renders >= kWastedRenders && !onlyMounts && !a.hosts.empty() && did == 0 && !explained.count(a.type) && wastedDone.insert(a.type).second) {
+      // A memoized component re-rendered by unstable props is the unstable-prop finding's (below).
+      bool unstableReported = a.memo && a.unstableOnly >= kUnstableRenders;
+      if (a.renders >= kWastedRenders && !onlyMounts && !a.hosts.empty() && did == 0 && !explained.count(a.type) && !unstableReported &&
+          wastedDone.insert(a.type).second) {
         Json ev = Json::object();
         ev.set("subject", Json::string(a.type));
         ev.set("renders", Json::number(a.renders));
@@ -979,7 +982,9 @@ Json analyze(const Session &s) {
         ev.set("viewsUpdated", Json::number(0));
         ev.set("causes", Json::string(causeText(a)));
         bool fromProps = a.causes.count(CParent) || a.unstableOnly;
-        std::string fix = fromProps ? "wrap it in React.memo" + std::string(a.owner.empty() ? "" : " and keep the props " + a.owner + " passes stable (useCallback / useMemo)")
+        std::string stable = a.owner.empty() ? "" : "keep the props " + a.owner + " passes stable (useCallback / useMemo)";
+        std::string fix = fromProps ? (a.memo ? (stable.empty() ? std::string("it is memoized already: find which prop changes") : "it is memoized already: " + stable)
+                                              : "wrap it in React.memo" + std::string(stable.empty() ? "" : " and " + stable))
                                     : "find what changes in its " + std::string(a.causes.count(CContext) ? "context" : "state") + " without changing what it shows";
         push(finding("wasted-render", "warning",
                      "one " + a.type + " rendered " + std::to_string(a.renders) + " times " + during(w.label) + " and none of its " +

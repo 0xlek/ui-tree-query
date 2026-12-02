@@ -369,7 +369,12 @@ final class NativeTreeTests: XCTestCase {
     // One short line in a box shorter than the line (a pinned height with padding): drawn, cut at the bottom.
     let low = rnParagraph("Title", frame: CGRect(x: 0, y: 200, width: 200, height: 12), maxLines: 0)
     low.tag = 6
-    for v in [one, free, clipped, clipMode, low] { w.addSubview(v) }
+    // ellipsizeMode head and middle with one line: an ellipsis too (TextKit reports only tail ones).
+    let head = rnParagraph(long, frame: CGRect(x: 0, y: 240, width: 120, height: 22), maxLines: 1, mode: 1)
+    head.tag = 7
+    let middle = rnParagraph(long, frame: CGRect(x: 0, y: 270, width: 120, height: 22), maxLines: 1, mode: 3)
+    middle.tag = 8
+    for v in [one, free, clipped, clipMode, low, head, middle] { w.addSubview(v) }
     let snap = snapshot(w)
     let tm = { (tag: Int) in self.find(snap, tag: tag)?["textMetrics"] as? [String: Any] }
     XCTAssertEqual(NativeTree.paragraphAttributes(one)?.maxLines, 1)
@@ -384,6 +389,9 @@ final class NativeTreeTests: XCTestCase {
     XCTAssertEqual(tm(5)?["ellipsized"] as? Bool, false)
     XCTAssertEqual(tm(6)?["truncated"] as? Bool, true, "\(String(describing: tm(6)))")
     XCTAssertEqual(tm(6)?["ellipsized"] as? Bool, false)
+    XCTAssertEqual(tm(7)?["ellipsized"] as? Bool, true, "\(String(describing: tm(7)))")
+    XCTAssertEqual(tm(8)?["ellipsized"] as? Bool, true, "\(String(describing: tm(8)))")
+    XCTAssertEqual(tm(7)?["truncated"] as? Bool, true)
     XCTAssertNil(NativeTree.paragraphAttributes(UIView()))
   }
 

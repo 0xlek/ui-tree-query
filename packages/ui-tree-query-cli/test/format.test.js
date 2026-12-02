@@ -143,3 +143,10 @@ test('text fields, the keyboard and under-keyboard issues', () => {
   assert.match(format.fits({ device: 'd', result: { keyboard: { x: 0, y: 500, w: 390, h: 344 }, nodes: [] } }), /keyboard 0,500 390×344/);
   for (const v of [{}, { input: 5 }, { input: { text: {} } }]) assert.doesNotMatch(format.inputText(v.input), CONTROL);
 });
+
+test('typed text shows its new lines and never puts a control character on the terminal', () => {
+  const { inputText } = require('../src/format');
+  const out = inputText({ text: 'one\n\u009b2J\u001b[31m' });
+  assert.match(out, /"one\\n\\u009b2J\\u001b\[31m"/);
+  assert.doesNotMatch(out, /[\u0000-\u001f\u007f-\u009f]/);
+});

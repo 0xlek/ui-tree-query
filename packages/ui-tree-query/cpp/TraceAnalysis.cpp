@@ -409,7 +409,7 @@ struct Pacing {
 };
 
 Pacing pacing(const std::vector<Pt> &p, const Seg &s, const std::vector<double> &vs, double interval, const std::string &source,
-              double pixel) {
+              double pixel, const std::string &prop) {
   Pacing r;
   auto lb = std::lower_bound(vs.begin(), vs.end(), s.t0);
   auto ub = std::upper_bound(vs.begin(), vs.end(), s.t1 + 0.5);
@@ -445,7 +445,8 @@ Pacing pacing(const std::vector<Pt> &p, const Seg &s, const std::vector<double> 
       double vBefore = i >= 2 && i - 2 >= s.i0 ? std::fabs(p[i - 1].v - p[i - 2].v) / std::max(1e-6, p[i - 1].t - p[i - 2].t) : 0;
       double vAfter = i + 1 <= s.i1 ? std::fabs(p[i + 1].v - p[i].v) / std::max(1e-6, p[i + 1].t - p[i].t) : vBefore;
       double expectedMove = std::min(vBefore, vAfter) * gap;
-      double resolution = source == "view" ? pixel : 0;
+      // The pixel grid only quantizes positions and sizes (in points), not opacity, scale or colors.
+      double resolution = source == "view" && tolerance(prop) == 0.5 && prop != "rotate" ? pixel : 0;
       bool tooSlow = expectedMove < std::max(resolution, 1e-9) * (gap / interval);
       bool catchUp = std::fabs(p[i].v - p[i - 1].v) >= 1.8 * medStep;
       if (tooSlow || !catchUp) continue;
@@ -535,7 +536,7 @@ Json segJson(const Series &ser, const Seg &s, const std::vector<double> &vs, dou
     overshoot = std::max(0.0, to > from ? hi - to : to - lo) / amp;
     anticipation = std::max(0.0, to > from ? from - lo : hi - from) / amp;
   }
-  Pacing pc = pacing(p, s, vs, interval, ser.source, pixel);
+  Pacing pc = pacing(p, s, vs, interval, ser.source, pixel, ser.prop);
   Json j = Json::object();
   j.set("start", Json::number(r2(s.t0)));
   j.set("end", Json::number(r2(s.t1)));

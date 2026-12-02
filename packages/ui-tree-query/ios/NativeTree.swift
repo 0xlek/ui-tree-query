@@ -494,8 +494,11 @@ enum NativeTree {
           clipped = true
         }
       }
-      let ellipsized = last.location != NSNotFound && lm.truncatedGlyphRange(inLineFragmentForGlyphAt: last.location).location != NSNotFound
+      var ellipsized = last.location != NSNotFound && lm.truncatedGlyphRange(inLineFragmentForGlyphAt: last.location).location != NSNotFound
       let drawnChars = lm.characterRange(forGlyphRange: NSRange(location: 0, length: drawnEnd), actualGlyphRange: nil)
+      // TextKit reports only a tail truncation there: a head or middle one (ellipsizeMode head / middle
+      // with a line limit) is drawn whenever the text does not fit.
+      if !ellipsized && a.maxLines > 0 && (a.mode == 1 || a.mode == 3) && (clipped || NSMaxRange(drawnChars) < storage.length) { ellipsized = true }
       out["truncated"] = NSMaxRange(drawnChars) < storage.length || ellipsized || (clipped && !ellipsized) || cutBelow
       out["ellipsized"] = ellipsized
       out["renderedLines"] = drawn

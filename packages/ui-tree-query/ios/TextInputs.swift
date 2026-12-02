@@ -96,13 +96,24 @@ enum TextInputs {
         input.selectedTextRange = all
         input.deleteBackward()
       }
+      // As a keyboard does: the field's delegate is asked first. React Native answers there for
+      // maxLength (it puts in the part that fits itself and declines the rest) and onKeyPress.
+      func insert(_ s: String) {
+        if let tf = field as? UITextField, let sel = tf.selectedTextRange {
+          let range = NSRange(location: tf.offset(from: tf.beginningOfDocument, to: sel.start), length: tf.offset(from: sel.start, to: sel.end))
+          if tf.delegate?.textField?(tf, shouldChangeCharactersIn: range, replacementString: s) == false { return }
+        } else if let tv = field as? UITextView {
+          if tv.delegate?.textView?(tv, shouldChangeTextIn: tv.selectedRange, replacementText: s) == false { return }
+        }
+        input.insertText(s)
+      }
       let text = params["text"] as? String ?? ""
-      if !text.isEmpty { input.insertText(text) }
+      if !text.isEmpty { insert(text) }
       if params["submit"] as? Bool == true {
         if let tf = field as? UITextField {
           _ = tf.delegate?.textFieldShouldReturn?(tf)
         } else {
-          input.insertText("\n")
+          insert("\n")
         }
       }
     default:

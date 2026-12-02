@@ -52,6 +52,7 @@ void visit(const Json &n, long parent, double parentAlpha, Model &m, int &counte
     p.unknownContent = o->s == "unknown";
   }
   p.z = numOr(n.get("z"), 0);
+  if (auto ti = n.get("ti"); ti && ti->isNum() && ti->n >= 0 && ti->n < 1e6) p.touchIndex = (int)ti->n;
   if (auto c = n.get("cls"); c && c->isStr()) p.cls = c->s;
   if (auto tag = n.get("tag"); tag && tag->isNum() && tag->n >= 0 && tag->n < 9e15) p.tag = (long long)tag->n;
   p.roundClips = clips;
@@ -252,7 +253,19 @@ std::vector<size_t> touchStackAt(const Model &m, double x, double y) {
     if (!n.vis) continue;
     if (n.hit ? n.hit->contains(x, y) : n.vis->contains(x, y)) out.push_back(j);
   }
-  std::sort(out.begin(), out.end(), [&](size_t a, size_t b) { return m.nodes[a].order > m.nodes[b].order; });
+  // Which of two views a touch reaches first. Android hit-tests siblings by their touch order (zIndex),
+  // not by elevation, which draws one over another: compare where their branches part.
+  auto above = [&](size_t a, size_t b) {
+    if (m.inside(a, b)) return false;  // a subview is reached before its container
+    if (m.inside(b, a)) return true;
+    long ca = (long)a, cb = (long)b;
+    while (m.nodes[(size_t)ca].parent >= 0 && !m.inside((size_t)m.nodes[(size_t)ca].parent, b)) ca = m.nodes[(size_t)ca].parent;
+    while (m.nodes[(size_t)cb].parent >= 0 && m.nodes[(size_t)cb].parent != m.nodes[(size_t)ca].parent) cb = m.nodes[(size_t)cb].parent;
+    const Painted &pa = m.nodes[(size_t)ca], &pb = m.nodes[(size_t)cb];
+    if (pa.parent == pb.parent && pa.touchIndex >= 0 && pb.touchIndex >= 0 && pa.touchIndex != pb.touchIndex) return pa.touchIndex > pb.touchIndex;
+    return m.nodes[a].order > m.nodes[b].order;
+  };
+  std::sort(out.begin(), out.end(), above);
   return out;
 }
 

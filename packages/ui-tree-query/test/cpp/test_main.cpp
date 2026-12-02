@@ -485,6 +485,40 @@ TEST(styles_flag_declared_effects_the_platform_never_draws) {
   CHECK(diffsOf("ios", "vs-shadow").find("shadow") == std::string::npos);
 }
 
+TEST(android_touches_go_by_zindex_order_not_elevation) {
+  // finance-sample's z screen (Android): z-a (elevation 8) comes first, z-b after it; they overlap.
+  // Drawn: z-a over z-b (elevation). Touched: z-b (React Native's hit test goes by child order and
+  // zIndex). The snapshot lists children in drawing order with each one's touch index ("ti").
+  const char *press = R"(,"handlers":["onStartShouldSetResponder","onResponderGrant","onResponderRelease"])";
+  std::string native = window(nv(10, 0, 0, 400, 300, R"(,"order":2)",
+                                 nv(12, 80, 50, 120, 100, R"(,"order":3,"ti":1,"backgroundColor":"#00FF00FF")") + "," +
+                                 nv(11, 20, 20, 120, 80, R"(,"order":4,"ti":0,"z":8,"backgroundColor":"#FF0000FF")")));
+  std::string r = react({fiber(-1, 3, nullptr, 0, "null"), fiber(0, 5, "RCTView", 10, R"({"testID":"z-root"})", arr4(0, 0, 400, 300)),
+                         fiber(1, 5, "RCTView", 11, R"({"testID":"z-a","style":{"elevation":8}})", arr4(20, 20, 120, 80), press),
+                         fiber(1, 5, "RCTView", 12, R"({"testID":"z-b"})", arr4(80, 50, 120, 100), press)});
+  Json l = query("layers", R"({"at":{"x":110,"y":75}})", native, r);
+  CHECK_EQ(str(at(&l.get("stack")->a.at(0), {"testID"})), "z-a");  // drawn on top
+  CHECK_EQ(str(at(&l, {"touch", "receiver", "testID"})), "z-b");     // but z-b takes the touch
+  // Without touch indexes (iOS), the touch follows paint order.
+  std::string ios = window(nv(10, 0, 0, 400, 300, R"(,"order":2)",
+                              nv(11, 20, 20, 120, 80, R"(,"order":3,"backgroundColor":"#FF0000FF")") + "," +
+                              nv(12, 80, 50, 120, 100, R"(,"order":4,"backgroundColor":"#00FF00FF")")));
+  Json li = query("layers", R"({"at":{"x":110,"y":75}})", ios, r);
+  CHECK_EQ(str(at(&li, {"touch", "receiver", "testID"})), "z-b");
+}
+
+TEST(lines_lower_than_their_letters_cut_the_letters) {
+  // finance-sample's tf-tight: fontSize 24, lineHeight 12: the tops of the letters are cut off.
+  std::string tm = R"J(,"textMetrics":{"natural":{"w":157,"h":12},"wrapped":{"w":157,"h":12},"lines":1,"renderedLines":1,"truncated":false})J";
+  std::string native = window(nv(10, 0, 0, 200, 12, tm) + "," + nv(11, 0, 40, 200, 29, tm));
+  std::string r = react({fiber(-1, 3, nullptr, 0, "null"),
+                         fiber(0, 5, "RCTText", 10, R"({"testID":"tf-tight","style":{"fontSize":24,"lineHeight":12}})", arr4(0, 0, 200, 12)),
+                         fiber(0, 5, "RCTText", 11, R"({"testID":"tf-normal","style":{"fontSize":24,"lineHeight":24}})", arr4(0, 40, 200, 29))});
+  Json f = query("fits", R"({"visibleOnly":false})", native, r);
+  CHECK_EQ(str(at(find(*f.get("nodes"), "tf-tight"), {"verdict"})), "letters-cut");
+  CHECK_EQ(str(at(find(*f.get("nodes"), "tf-normal"), {"verdict"})), "fits");  // lineHeight = fontSize is common and fine
+}
+
 TEST(layers_coverage_overlays_touch_and_z_conflicts) {
   // Screen 400x800. Content (10, white) holds a toast (30) drawn before the header (20), a button
   // (50), and two overlapping cards (60 with zIndex 2, 61 drawn later because of its native z).
@@ -1015,6 +1049,9 @@ TEST(perf_analysis_finds_wasted_renders_unstable_props_and_slow_commits) {
   };
   CHECK(has("wasted-render", "Row rendered 3 times"));
   CHECK(has("unstable-prop", "memo(Chip)"));
+  // Chip is memo already: unstable-prop says why it re-renders; no "wrap it in React.memo" beside it.
+  CHECK(!has("wasted-render", "Chip"));
+  for (auto &f : a.get("findings")->a) CHECK(!(str(f.get("message")).find("memo(") == std::string::npos && str(f.get("message")).find("Chip") != std::string::npos && str(f.get("message")).find("wrap it in React.memo") != std::string::npos));
   CHECK(has("slow-commit", "39.0 ms"));
   CHECK(!has("wasted-render", "Counter"));
 }
@@ -3439,6 +3476,29 @@ TEST(align_reports_uneven_gaps) {
   CHECK(sp && num(sp->get("declaredGap")) == 8);
 }
 
+TEST(align_judges_a_wrapped_grid_line_by_line) {
+  // finance-sample's ly-grid: 300 wide, row, wrap, gap 15, seven 90x40 cells: three lines of
+  // 3, 3 and 1, columns at +0, +105, +210, rows at +0, +55, +110. A perfect grid.
+  std::string cells;
+  std::vector<std::string> fs = {fiber(-1, 3, nullptr, 0, "null"),
+                                 fiber(0, 5, "RCTView", 10, R"({"testID":"ly-grid","style":{"width":300,"flexDirection":"row","flexWrap":"wrap","gap":15}})", arr4(0, 0, 300, 150))};
+  for (int k = 0; k < 7; k++) {
+    double x = (k % 3) * 105, y = (k / 3) * 55;
+    cells += (k ? "," : "") + nv(20 + k, x, y, 90, 40);
+    fs.push_back(fiber(1, 5, "RCTView", 20 + k, "{}", arr4(x, y, 90, 40)));
+  }
+  std::string native = screenAt(3, nv(10, 0, 0, 300, 150, "", cells));
+  std::string r = "{\"error\":null,\"nodes\":[";
+  for (size_t k = 0; k < fs.size(); k++) r += (k ? "," : "") + fs[k];
+  r += "]}";
+  Json a = query("align", R"({"target":"ly-grid"})", native, r);
+  CHECK(at(&a, {"axes", "y", "aligned"}) && at(&a, {"axes", "y", "aligned"})->b);
+  const Json *sp = a.get("spacing");
+  CHECK(sp && str(sp->get("verdict")) == "ok" && num(sp->get("lines")) == 3);
+  CHECK(sp && sp->get("gapsPx")->a.size() == 4);  // 2 + 2 + 0 neighbours on a line
+  if (sp) for (auto &g : sp->get("gapsPx")->a) CHECK_EQ(g.n, 45);  // 15 pt at 3x
+}
+
 TEST(pressstate_reads_react_state_without_a_native_snapshot) {
   std::string r = react({fiber(-1, 3, nullptr, 0, "null"),
                          fiber(0, 1, "Pressable", 0, "{}", "null", R"(,"pressState":"RESPONDER_ACTIVE_PRESS_IN")"),
@@ -4484,6 +4544,32 @@ TEST(trace_float_noise_and_a_rotating_frame_are_not_animations) {
     CHECK_EQ(str(sg.get("curve")), "follows-rotation");
     CHECK_EQ(num(sg.get("overshoot")), 0);
   }
+}
+
+TEST(trace_finds_stalls_where_a_js_value_freezes_and_catches_up) {
+  // finance-sample's an-jank: the JS thread busy-waits 100 ms every 250 ms while an-js's opacity runs
+  // on the JS driver; the rendered view holds ~6 frames, then catches up. Frames keep coming (the UI
+  // thread is free): each freeze is a stall. Opacity is not on the pixel grid.
+  tr::Decoded d;
+  d.refreshHz = 60;
+  d.durationMs = 2000;
+  d.pixel = 1.0 / 3;
+  double iv = 1000.0 / 60;
+  d.vsyncMs = vsyncs(0, 2000, iv);
+  for (double t = 100; t <= 1900; t += iv) {
+    double phase = std::fmod(t - 100, 250);
+    if (phase >= 100 && phase < 200) continue;  // blocked: the view keeps its value
+    d.events.push_back(ev(t, tr::KSample, "an-js", {{"opacity", 1 - 0.8 * (t - 100) / 1800}}));
+  }
+  Json a = tr::analyze(d);
+  const Json *series = nullptr;
+  for (auto &x : a.get("series")->a) if (str(x.get("name")) == "view:an-js.opacity") series = &x;
+  CHECK(series && series->get("segments")->a.size() == 1);
+  double count = series && !series->get("segments")->a.empty() ? num(at(&series->get("segments")->a[0], {"stalls", "count"})) : 0;
+  CHECK(count >= 6);  // seven freezes; the first may sit at the start
+  bool finding = false;
+  for (auto &f : a.get("findings")->a) finding = finding || str(f.get("kind")) == "stall";
+  CHECK(finding);
 }
 
 TEST(trace_analysis_declared_vs_rendered) {
