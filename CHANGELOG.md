@@ -3,6 +3,15 @@
 User-visible changes of @0xlek/ui-tree-query and @0xlek/ui-tree-query-cli, newest first. IDs refer to
 the canary.21 audit (A = bug, B = feature, C = gestures).
 
+## 0.1.0-canary.60
+
+- back (Android): a library modal kept mounted while closed (index 0) is not taken for one that is
+  shown: canary.58 sent Back on the first screen with a closed modal sheet mounted, which put the
+  app in the background. Back with nothing to close on the first screen is refused again.
+- iOS: a view's background is read from React Native's own background layer only, not from a
+  subview's layer (a closed bottom sheet's scrim at alpha 0 made its host a 35 % overlay on every
+  screen).
+
 ## 0.1.0-canary.59
 
 - covered: a transparent touch-catching overlay is the view a finger in the middle of the screen

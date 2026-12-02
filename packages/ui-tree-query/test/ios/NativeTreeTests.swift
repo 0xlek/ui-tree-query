@@ -429,6 +429,24 @@ final class NativeTreeTests: XCTestCase {
     XCTAssertNil(find(snap, tag: 3)?["textMetrics"])
   }
 
+  func testABackgroundIsNotTakenFromAHiddenSubviewLayer() {
+    // A bottom sheet's host keeps its scrim view (the scrim color) at alpha 0 while closed: the host's
+    // background is still clear. React Native's own background sublayer (a plain CALayer) is read.
+    let host = UIView(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+    host.backgroundColor = .clear
+    let scrim = UIView(frame: host.bounds)
+    scrim.backgroundColor = UIColor(red: 17 / 255, green: 17 / 255, blue: 19 / 255, alpha: 0.35)
+    scrim.alpha = 0
+    host.addSubview(scrim)
+    XCTAssertEqual(Styles.rendered(host, effectiveOpacity: 1)["backgroundColor"] as? String, "#00000000")
+    let rn = UIView(frame: CGRect(x: 0, y: 0, width: 100, height: 40))
+    let bg = CALayer()
+    bg.frame = rn.bounds
+    bg.backgroundColor = UIColor.red.cgColor
+    rn.layer.addSublayer(bg)
+    XCTAssertEqual(Styles.rendered(rn, effectiveOpacity: 1)["backgroundColor"] as? String, "#FF0000FF")
+  }
+
   func testTextMetricsForPlainLabels() {
     let w = window()
     let fits = UILabel(frame: CGRect(x: 0, y: 0, width: 300, height: 30))

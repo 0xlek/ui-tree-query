@@ -50,7 +50,10 @@ enum Styles {
         out["borderColors"] = b.colors
       }
     }
-    if r == 0, let bgLayer = subs.first(where: { $0.contents == nil && $0.backgroundColor != nil && !($0 is CAGradientLayer) && $0.frame.size == layer.bounds.size }) {
+    // React Native's own background layer: a plain, shown CALayer. Not a subview's layer (a library's
+    // scrim view kept at alpha 0 while closed) nor one hidden or faded out.
+    if r == 0, let bgLayer = subs.first(where: { $0.contents == nil && $0.backgroundColor != nil && !($0 is CAGradientLayer) && $0.frame.size == layer.bounds.size &&
+                                                  !($0.delegate is UIView) && !$0.isHidden && $0.opacity >= 0.01 }) {
       if let c = bgLayer.backgroundColor { out["backgroundColor"] = hex(c) }
       if let radii = radii(of: bgLayer) { out["radii"] = radii }
     }

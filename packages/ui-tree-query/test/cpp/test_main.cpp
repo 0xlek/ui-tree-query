@@ -603,6 +603,12 @@ TEST(a_transparent_scrim_that_takes_the_touches_is_an_overlay_and_a_redbox_is_na
     std::string rm = react({fiber(-1, 3, nullptr, 0, "null"), fiber(0, 5, "BottomSheetView", 20, R"({"testID":"add-money-sheet","modal":true})", arr4(0, 0, 400, 800))});
     Json mm = query("measure", R"({"visibleOnly":false})", window(nv(20, 0, 0, 400, 800)), rm);
     CHECK(truthyJ(at(find(*mm.get("joined"), "add-money-sheet"), {"modal"})));
+    // Kept mounted while closed (index 0): not a modal that takes Back.
+    std::string rc = react({fiber(-1, 3, nullptr, 0, "null"), fiber(0, 5, "BottomSheetView", 20, R"({"testID":"add-money-sheet","modal":true,"index":0})", arr4(0, 0, 400, 800))});
+    Json mc = query("measure", R"({"visibleOnly":false})", window(nv(20, 0, 0, 400, 800)), rc);
+    CHECK(at(find(*mc.get("joined"), "add-money-sheet"), {"modal"}) == nullptr);
+    std::string ro = react({fiber(-1, 3, nullptr, 0, "null"), fiber(0, 5, "BottomSheetView", 20, R"({"testID":"add-money-sheet","modal":true,"index":1})", arr4(0, 0, 400, 800))});
+    CHECK(truthyJ(at(find(*query("measure", R"({"visibleOnly":false})", window(nv(20, 0, 0, 400, 800)), ro).get("joined"), "add-money-sheet"), {"modal"})));
   }
   {  // An inline sheet at 60 %: the middle of the screen is on its card, inside a full-height host
      // that takes touches only where the card is: no overlay.

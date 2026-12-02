@@ -2470,8 +2470,12 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
     for (const char *k : {"accessibilityRole", "role", "accessibilityLabel", "aria-label", "accessible"}) {
       if (auto v = at(rn, "props", k)) j.set(k, *v);
     }
-    // A library's modal (a modal bottom sheet's host): Back closes it, as it closes a Modal.
-    if (truthy(at(rn, "props", "modal"))) j.set("modal", Json::boolean(true));
+    // A library's modal (a modal bottom sheet's host) while it is open: Back closes it, as it closes a
+    // Modal. A sheet kept mounted while closed sits at index 0 (its closed detent): not shown.
+    if (truthy(at(rn, "props", "modal"))) {
+      const Json *index = at(rn, "props", "index");
+      if (!(index && index->isNum() && index->n <= 0)) j.set("modal", Json::boolean(true));
+    }
     j.set("status", Json::string(status));
     if (drawnShare) j.set("drawnShare", Json::number(*drawnShare));
     if (input) j.set("input", *input);
