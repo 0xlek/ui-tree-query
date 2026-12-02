@@ -25,6 +25,7 @@ const DEVICE = process.env.DEVICE || `stress,${platform}`;
 const CLI = process.env.UITQ_CLI || path.join(__dirname, '..', 'packages', 'ui-tree-query-cli', 'bin', 'uitq.js');
 
 let failures = 0, passes = 0;
+const skipped = [];
 function check(name, fn) {
   try {
     fn();
@@ -362,6 +363,7 @@ const modes = {
     const fatal = crashScreen();
     if (fatal && /bottom sheet detent/i.test(fatal.message || '')) {
       console.log(`SKIP  ${platform}: ${m}: the bottom-sheet library's crash (bug AB) is over the app; restart the app`);
+      skipped.push(m);
       continue;
     }
     if (fatal) {
@@ -374,12 +376,13 @@ const modes = {
     } catch (e) {
       if (e instanceof Skip) {
         console.log(`SKIP  ${platform}: ${m}: ${e.message}`);
+        skipped.push(m);
         continue;
       }
       failures++;
       console.log(`FAIL  ${platform}: ${m} could not run: ${e.message}`);
     }
   }
-  console.log(`\n${passes} passed, ${failures} failed`);
+  console.log(`\n${passes} passed, ${failures} failed${skipped.length ? `, modes skipped: ${skipped.join(', ')} (their checks did not run)` : ''}`);
   process.exit(failures ? 1 : 0);
 })();

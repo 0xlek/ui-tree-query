@@ -3,7 +3,7 @@
 User-visible changes of @0xlek/ui-tree-query and @0xlek/ui-tree-query-cli, newest first. IDs refer to
 the canary.21 audit (A = bug, B = feature, C = gestures).
 
-## Unreleased
+## 0.1.0-canary.85
 
 - `uitq run`: Metro watches only the module's copy in the shadow, not the whole shadow. Two runs of
   one project (iOS and Android) share it, and the other platform's build writing there made Metro

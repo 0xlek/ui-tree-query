@@ -33,7 +33,7 @@ PORT=8348 node scripts/test-fixtures.js ios
 PORT=8348 node scripts/test-fixtures.js android
 ```
 
-Expected: every check passes (29 on Android, 28 on iOS) on a freshly launched app.
+Expected: every check passes (29 on Android, 28 on iOS) on a freshly launched app. On iOS, a second run in the same app prints "26 passed, 0 failed, modes skipped: sheet": the sheet mode's 2 checks did not run because of the library's remount crash (see below). Relaunch the app to run them.
 
 - The fixture app has no uitq in its `package.json`. `uitq run` injects it, which also exercises the zero-trace path.
 - Start from a freshly launched app (relaunch it between full runs).
