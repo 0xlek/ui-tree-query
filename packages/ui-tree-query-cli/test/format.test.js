@@ -150,3 +150,12 @@ test('typed text shows its new lines and never puts a control character on the t
   assert.match(out, /"one\\n\\u009b2J\\u001b\[31m"/);
   assert.doesNotMatch(out, /[\u0000-\u001f\u007f-\u009f]/);
 });
+
+test('styles shows why a declared value is not drawn, in the native column', () => {
+  const { styles } = require('../src/format');
+  const res = { device: 'd', result: { nodes: [{ testID: 'vs-shadow', type: 'RCTView', tag: 1, status: 'visible',
+    react: { shadow: { color: '#000000FF', radius: 8 } }, native: {},
+    diffs: [{ prop: 'shadow.color', react: '#000000FF', native: 'not drawn on Android (use elevation or boxShadow)' }] }] } };
+  const out = styles(res).replace(/\x1b\[[0-9;]*m/g, '');
+  assert.match(out, /≠\s+shadow\.color\s+#000000FF\s+not drawn on Android \(use elevation or boxShadow\)/);
+});

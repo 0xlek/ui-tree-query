@@ -3,6 +3,11 @@
 User-visible changes of @0xlek/ui-tree-query and @0xlek/ui-tree-query-cli, newest first. IDs refer to
 the canary.21 audit (A = bug, B = feature, C = gestures).
 
+## 0.1.0-canary.51
+
+- `styles` prints why a declared value is not drawn ("not drawn on Android (use elevation or
+  boxShadow)") in the native column, instead of "—".
+
 ## 0.1.0-canary.50
 
 ### perf

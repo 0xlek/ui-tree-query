@@ -359,6 +359,8 @@ function styles(res, { diffsOnly = false } = {}) {
     const react = flatten(n.react);
     const native = flatten(n.native);
     const diffs = new Set(arr(n.diffs).map(obj).map((d) => clean(d.prop)));
+    // A declared value the platform never draws: the diff says why, in the native column.
+    const why = Object.fromEntries(arr(n.diffs).map(obj).filter((d) => typeof d.native === 'string' && d.native.startsWith('not drawn')).map((d) => [clean(d.prop), d.native]));
     let keys = [...new Set([...Object.keys(react), ...Object.keys(native)])].sort();
     if (diffsOnly) keys = keys.filter((k) => diffs.has(k) || [...diffs].some((d) => k.startsWith(d + '.')));
     // Long values (SVG path data, point lists) are shortened so they do not stretch the table; --json has them whole.
@@ -368,7 +370,7 @@ function styles(res, { diffsOnly = false } = {}) {
     };
     const rows = keys.map((k) => [
       diffs.has(k) ? c.red('≠') : k in react && k in native ? c.green('=') : c.dim('·'),
-      c.dim(clean(k)), cell(react[k]), cell(native[k]),
+      c.dim(clean(k)), cell(react[k]), k in native || !why[k] ? cell(native[k]) : c.yellow(clean(why[k])),
     ]);
     const count = diffs.size ? c.red(` · ${diffs.size} difference${diffs.size === 1 ? '' : 's'}`) : '';
     const head = `${c.bold(label(n))} ${c.dim(`${clean(n.type)} #${str(n.tag) || '-'} · ${clean(n.status)}`)}${count}`;

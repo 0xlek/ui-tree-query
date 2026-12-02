@@ -483,6 +483,13 @@ TEST(styles_flag_declared_effects_the_platform_never_draws) {
   CHECK(diffsOf("android", "vs-blur").find("filter") == std::string::npos);
   CHECK(diffsOf("android", "vs-shadow").find("shadow.color") != std::string::npos);  // one per printed line
   CHECK(diffsOf("android", "vs-shadow").find("shadow.radius") != std::string::npos);
+  {  // the reason travels with each diff (the CLI prints it in the native column)
+    std::string native = window(nv(10, 0, 0, 80, 40) + "," + nv(11, 0, 50, 80, 40));
+    native.insert(1, "\"platform\":\"android\",");
+    Json st = query("styles", R"({"visibleOnly":false})", native, r);
+    const Json *d = at(find(*st.get("nodes"), "vs-shadow"), {"diffs"});
+    CHECK(d && !d->a.empty() && str(d->a[0].get("native")).rfind("not drawn on Android", 0) == 0);
+  }
   CHECK(diffsOf("ios", "vs-shadow").find("shadow") == std::string::npos);
 }
 
