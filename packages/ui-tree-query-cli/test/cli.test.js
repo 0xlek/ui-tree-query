@@ -258,6 +258,31 @@ test('tap refuses an element a user cannot reach, and reports finger warnings in
   assert.equal(taps.length, n, 'no onPress was called');
 });
 
+test('tap reaches a run of nested Text through the paragraph that draws it', async (t) => {
+  const port = await freePort();
+  const server = await serve(port, tmpDir());
+  t.after(() => server.child.kill());
+  const asked = [];
+  const app = await fakeApp(port, hello(), (m) => {
+    const ok = (result) => ({ type: 'response', id: m.id, ok: true, result });
+    if (m.cmd === 'measure') return ok({ joined: [{ testID: 'tx-link', tag: 96, handlers: ['onPress'], status: 'flattened', textSpan: { screenFrame: { x: 80, y: 127, w: 86.8, h: 21.5 }, rects: [{ x: 80, y: 127, w: 86.8, h: 21.5 }] } }, { testID: 'bare', tag: 97, status: 'flattened' }] });
+    if (m.cmd === 'layers') {
+      asked.push(m.params.at);
+      return ok({ touch: { hit: { tag: 95, testID: 'tx-outer', relation: 'ancestor' }, receiver: { tag: 96, testID: 'tx-link', decidedIn: 'bubble', relation: 'self' } } });
+    }
+    return ok({ ok: true });
+  });
+  t.after(() => app.close());
+  await new Promise((r) => setTimeout(r, 100));
+  const r = await uitq(['tap', 'tx-link', '--direct', '--settle', '0', '--port', String(port)]);
+  assert.equal(r.code, 0, r.stdout + r.stderr);
+  assert.deepEqual(asked[0], { x: 80 + 86.8 / 2, y: 127 + 21.5 / 2 });
+  // A nested Text without measured runs is still refused.
+  const bare = await uitq(['tap', 'bare', '--settle', '0', '--port', String(port)]);
+  assert.equal(bare.code, 1, bare.stdout);
+  assert.match(bare.stderr, /bare is flattened/);
+});
+
 test('covered does not pass an element it could not judge (off screen)', async (t) => {
   const port = await freePort();
   const server = await serve(port, tmpDir());

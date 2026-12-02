@@ -35,7 +35,16 @@ function chooseCopy(joined, id, index) {
 /** What a person would do to make an element with this status touchable. */
 function reachAdvice(status) {
   return { offscreen: 'Scroll it into view (uitq scroll <list> --dy …)', keyboard: 'Close the keyboard (uitq blur) or scroll it into view', covered: 'Close what covers it',
-           detached: 'Navigate to its screen first', hidden: 'Show it first', flattened: 'Tap the element around it' }[status] || 'Bring it on screen';
+           detached: 'Navigate to its screen first', hidden: 'Show it first', 'zero-size': 'Give it a size first', flattened: 'Tap the element around it' }[status] || 'Bring it on screen';
 }
 
-module.exports = { chooseCopy, SHOWN, reachAdvice };
+/**
+ * Where a finger reaches a run of nested Text (<Text onPress> inside a paragraph), which has no view
+ * of its own: its first line in the paragraph that draws it. Null for anything else.
+ */
+function textRun(j) {
+  const rects = j && j.status === 'flattened' && j.textSpan && Array.isArray(j.textSpan.rects) ? j.textSpan.rects : [];
+  return rects.find((r) => r && r.w > 0 && r.h > 0) || null;
+}
+
+module.exports = { chooseCopy, SHOWN, reachAdvice, textRun };

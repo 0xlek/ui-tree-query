@@ -10,7 +10,7 @@ const { createServer } = require('../src/server');
 const { query: rawQuery, api } = require('../src/client');
 const { incomplete, WALK } = require('../src/complete');
 const alignFmt = require('../src/align');
-const { chooseCopy, reachAdvice } = require('../src/target');
+const { chooseCopy, reachAdvice, textRun } = require('../src/target');
 const { dragLines } = require('../src/drags');
 const afterDiff = require('../src/after');
 const settleNav = require('../src/settle');
@@ -548,7 +548,7 @@ async function main() {
       }
       if (note) process.stderr.write(format.c.dim(note) + '\n');
       // Only the visible part can be touched: a finger cannot reach an element below the fold.
-      const r = j.native && j.native.screenVisibleRect;
+      const r = (j.native && j.native.screenVisibleRect) || textRun(j);
       if (!(r && r.w > 0 && r.h > 0)) {
         const f = j.native && j.native.screenFrame;
         const where = j.status === 'detached' ? ' (on a screen that is not shown: an inactive tab, or under another screen)' : f ? ` (at y ${Math.round(f.y * 10) / 10}, height ${Math.round(f.h * 10) / 10})` : '';
@@ -1206,9 +1206,12 @@ async function main() {
         delete params.index;
       }
       const unreachable = { offscreen: 'scrolled away or off screen', hidden: 'hidden', keyboard: 'under the keyboard', covered: 'under another view',
+                            'zero-size': 'no area on screen: scaled to 0, 0 wide or high, or turned edge-on',
                             'not-mounted': 'not on screen', flattened: 'not drawn as a view of its own',
                             detached: 'on a screen that is not shown: an inactive tab, or under another screen; navigate there first' };
-      const reason = !j ? 'not found' : unreachable[j.status] ? `${j.status} (${unreachable[j.status]})` : null;
+      // A run of nested Text is drawn by its paragraph: a finger on the run reaches it.
+      const run = textRun(j);
+      const reason = !j ? 'not found' : unreachable[j.status] && !run ? `${j.status} (${unreachable[j.status]})` : null;
       if (reason && !o.force) {
         const advice = reachAdvice(j.status);
         throw refusal(`${testID} is ${reason}: a user cannot tap it now, so tap refuses to call its onPress. ${advice}, or add --force.`, { status: j.status });
@@ -1216,7 +1219,7 @@ async function main() {
       if (reason) warning = `${testID} is ${reason}; onPress was called anyway (--force)`;
       // Android delivers touches to a transparent view: a finger there presses it, though nobody sees it.
       if (j && j.status === 'invisible') warning = `${testID} is invisible (opacity 0): a user cannot see it, but a finger there presses it`;
-      const r = j && j.native && j.native.screenVisibleRect;
+      const r = (j && j.native && j.native.screenVisibleRect) || run;
       if (!reason && r && r.w > 0) {
         try {
           const l = await query({ port, device, cmd: 'layers', params: { at: { x: r.x + r.w / 2, y: r.y + r.h / 2 }, target: testID, ...(typeof j.tag === 'number' ? { targetTag: j.tag } : {}) }, waitMs: 5000 });

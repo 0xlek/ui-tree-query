@@ -181,6 +181,29 @@ class NativeTreeTest {
     for (tag in listOf(6, 7, 9)) assertNull("tag $tag pruned", find(visible, tag))
   }
 
+  @Test fun aModalHostsDialogViewsAreWalkedOnce() = onMain {
+    // React Native's ReactModalHostView reports its dialog's views as its own children (getChildAt):
+    // they are walked where they are drawn (the dialog's window), not under the host as well.
+    val r = root()
+    val dialog = FrameLayout(context).child(r, 0, 0, 400, 800, id = 30)
+    View(context).child(dialog, 10, 10, 50, 50, id = 31)
+    object : FrameLayout(context) {
+      override fun getChildCount() = dialog.childCount
+      override fun getChildAt(index: Int): View? = dialog.getChildAt(index)
+    }.child(r, 0, 100, 400, 700, id = 32)
+    val s = snap(r)
+    val found = mutableListOf<org.json.JSONObject>()
+    fun all(n: org.json.JSONObject) {
+      if (n.optInt("tag", -1) == 31) found.add(n)
+      val kids = n.optJSONArray("children") ?: return
+      for (i in 0 until kids.length()) all(kids.getJSONObject(i))
+    }
+    val windows = s.getJSONArray("windows")
+    for (i in 0 until windows.length()) all(windows.getJSONObject(i))
+    assertEquals(1, found.size)
+    assertTrue(find(s, 32)!!.getJSONArray("children").length() == 0)
+  }
+
   @Test fun scrollOffsetsAndScrollFlag() = onMain {
     val r = root()
     val scroll = ScrollView(context).child(r, 0, 0, 400, 400, id = 2)

@@ -412,6 +412,19 @@ enum NativeTree {
     return (storage, manager, container)
   }
 
+  /// The font scale React Native draws a Text at: below 1 when adjustsFontSizeToFit shrinks it, else nil.
+  static func drawnFontScale(_ v: UIView) -> CGFloat? {
+    guard let a = paragraphAttributes(v), a.adjusts, v.responds(to: attributedTextSelector),
+          let original = v.perform(attributedTextSelector)?.takeUnretainedValue() as? NSAttributedString, original.length > 0,
+          let before = original.attribute(.font, at: 0, effectiveRange: nil) as? UIFont, before.pointSize > 0 else { return nil }
+    let content = textContentFrame(v)
+    guard content.width > 0, content.height > 0, content.width.isFinite, content.height.isFinite else { return nil }
+    let (storage, _, _) = rnLayout(original, content.size, a)
+    guard let after = storage.attribute(.font, at: 0, effectiveRange: nil) as? UIFont else { return nil }
+    let scale = after.pointSize / before.pointSize
+    return scale < 0.999 ? scale : nil
+  }
+
   /// RCTApplyBaselineOffset: with a line height, React Native centres the glyphs in the line.
   private static func applyBaselineOffset(_ s: NSMutableAttributedString) {
     let all = NSRange(location: 0, length: s.length)
@@ -484,7 +497,18 @@ enum NativeTree {
       out["layoutSource"] = "react-native-layout"
       if a.adjusts, let before = original.attribute(.font, at: 0, effectiveRange: nil) as? UIFont,
          let after = storage.attribute(.font, at: 0, effectiveRange: nil) as? UIFont, before.pointSize > 0 {
-        out["fontScale"] = Double(after.pointSize / before.pointSize)
+        let scale = after.pointSize / before.pointSize
+        out["fontScale"] = Double(scale)
+        // adjustsFontSizeToFit: React Native draws the shrunk font, so measure that, not the declared size.
+        if scale < 0.999 {
+          let shrunk = wrapping(storage)
+          let n = shrunk.boundingRect(with: CGSize(width: unbounded, height: unbounded), options: options, context: nil).size
+          let w = shrunk.boundingRect(with: CGSize(width: content.width, height: unbounded), options: options, context: nil).size
+          let lh = shrunk.boundingRect(with: CGSize(width: unbounded, height: unbounded), options: [], context: nil).height
+          out["natural"] = size(CGSize(width: n.width + padW, height: n.height + padH))
+          out["wrapped"] = size(CGSize(width: w.width + padW, height: w.height + padH))
+          out["lines"] = lh > 0 ? max(count(w.height / lh, .toNearestOrAwayFromZero), 1) : 1
+        }
       }
     }
     // Typography for alignment, from the layout React Native draws (its settings when readable):

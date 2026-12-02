@@ -305,7 +305,8 @@ enum Styles {
     if let f = attrs[.font] as? UIFont {
       out["fontFamily"] = f.familyName
       out["fontName"] = f.fontName
-      out["fontSize"] = r2(f.pointSize)
+      // adjustsFontSizeToFit: the size React Native draws, after shrinking.
+      out["fontSize"] = r2(f.pointSize * (NativeTree.drawnFontScale(v) ?? 1))
       out["fontWeight"] = cssWeight(f)
       out["italic"] = f.fontDescriptor.symbolicTraits.contains(.traitItalic)
     }

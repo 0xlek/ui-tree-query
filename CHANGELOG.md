@@ -3,6 +3,24 @@
 User-visible changes of @0xlek/ui-tree-query and @0xlek/ui-tree-query-cli, newest first. IDs refer to
 the canary.21 audit (A = bug, B = feature, C = gestures).
 
+## 0.1.0-canary.38
+
+Fixes from the hunt5 corner-case drive.
+
+### touches and status
+- Android: a transparent Modal's views were snapshotted twice (React Native's Modal host reports its
+  dialog's views as its own children), so a card seemed to cover its own buttons: `tap` refused
+  them and `covered` listed the backdrop twice. Views are now walked once, where they are drawn.
+- `tap` and `press` reach a run of nested Text (`<Text onPress>` inside a paragraph) at its first
+  line, and `layers` names the innermost run under the point as the touch target, as React
+  Native's text hit test does.
+- A view with no area on screen (scaled to 0, a 0x0 box, turned edge-on with rotateY) has status
+  `zero-size`: no longer "visible" (iOS edge-on) or "offscreen (scrolled away)". `tap` refuses it.
+
+### text (iOS)
+- Text that shrinks to fit (adjustsFontSizeToFit) is measured at the size React Native draws: it
+  fits on its line instead of "wraps", and `styles` gives the shrunk font size, as on Android.
+
 ## 0.1.0-canary.37
 
 ### touches (Android)

@@ -43,7 +43,7 @@ function h(tag, attrs = {}, parent) {
 const verdictOf = (e) => str(e.fit ? obj(e.fit).verdict : e.verdict);
 const issuesOf = (e) => arr(e.fit ? obj(e.fit).issues : e.issues).map(obj);
 const cssVar = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim() || '#888';
-const colorVar = (e) => (e.status === 'hidden' || e.status === 'invisible' || e.status === 'offscreen' || !Object.hasOwn(VAR, verdictOf(e)) ? '--v-off' : VAR[verdictOf(e)]);
+const colorVar = (e) => (e.status === 'hidden' || e.status === 'invisible' || e.status === 'zero-size' || e.status === 'offscreen' || !Object.hasOwn(VAR, verdictOf(e)) ? '--v-off' : VAR[verdictOf(e)]);
 const keyOf = (e) => str(e.testID) || `#${str(e.tag) || '?'}`;
 const rectText = (r) => { const b = G.rect(r); return b ? `${n1(b.x)}, ${n1(b.y)}  ${n1(b.w)}×${n1(b.h)}` : '—'; };
 const nameOf = (e) => { const t = str(e.text); return str(e.testID) || (t ? `"${t.length > 30 ? t.slice(0, 29) + '…' : t}"` : str(e.type) || '?'); };

@@ -335,14 +335,16 @@ final class NativeTreeTests: XCTestCase {
     return cls
   }()
 
-  private func rnParagraph(_ text: String, frame: CGRect, maxLines: Int32, mode: Int32 = 2) -> UIView {
+  private func rnParagraph(_ text: String, frame: CGRect, maxLines: Int32, mode: Int32 = 2, adjusts: Bool = false, fontSize: CGFloat = 16) -> UIView {
     let p = (Self.rnParagraphClass as! UIView.Type).init(frame: frame)
-    objc_setAssociatedObject(p, &Self.textKey, NSAttributedString(string: text, attributes: [.font: UIFont.systemFont(ofSize: 16)]), .OBJC_ASSOCIATION_RETAIN)
+    objc_setAssociatedObject(p, &Self.textKey, NSAttributedString(string: text, attributes: [.font: UIFont.systemFont(ofSize: fontSize)]), .OBJC_ASSOCIATION_RETAIN)
     let ivar = class_getInstanceVariable(type(of: p), "_paragraphAttributes")!
     let ptr = UnsafeMutableRawPointer(Unmanaged.passUnretained(p).toOpaque()).advanced(by: ivar_getOffset(ivar))
     ptr.storeBytes(of: maxLines, as: Int32.self)
     ptr.storeBytes(of: mode, toByteOffset: 4, as: Int32.self)
-    ptr.storeBytes(of: false, toByteOffset: 12, as: Bool.self)
+    ptr.storeBytes(of: adjusts, toByteOffset: 12, as: Bool.self)
+    ptr.storeBytes(of: CGFloat.nan, toByteOffset: 24, as: CGFloat.self)
+    ptr.storeBytes(of: CGFloat.nan, toByteOffset: 32, as: CGFloat.self)
     let inner = FakeParagraphTextView(frame: p.bounds)
     inner.drawingFrame = p.bounds
     p.addSubview(inner)
@@ -383,6 +385,22 @@ final class NativeTreeTests: XCTestCase {
     XCTAssertEqual(tm(6)?["truncated"] as? Bool, true, "\(String(describing: tm(6)))")
     XCTAssertEqual(tm(6)?["ellipsized"] as? Bool, false)
     XCTAssertNil(NativeTree.paragraphAttributes(UIView()))
+  }
+
+  func testAdjustsFontSizeToFitIsMeasuredAtTheShrunkSize() {
+    // finance-sample's tx-fit: numberOfLines 1, adjustsFontSizeToFit, fontSize 30 in a 120 pt box.
+    // React Native draws it on one line at about 13 pt: it fits, it does not wrap.
+    let w = window()
+    let fit = rnParagraph("Shrinks to fit the box", frame: CGRect(x: 0, y: 0, width: 120, height: 15), maxLines: 1, adjusts: true, fontSize: 30)
+    fit.tag = 2
+    w.addSubview(fit)
+    let tm = find(snapshot(w), tag: 2)?["textMetrics"] as? [String: Any]
+    let scale = tm?["fontScale"] as? Double ?? 1
+    XCTAssertLessThan(scale, 0.6, "\(String(describing: tm))")
+    XCTAssertEqual(tm?["lines"] as? Int, 1)
+    XCTAssertLessThanOrEqual((tm?["natural"] as? [String: Any])?["w"] as? CGFloat ?? 999, 121)
+    let size = Styles.text(fit)?["fontSize"] as? CGFloat ?? 30
+    XCTAssertEqual(size, CGFloat(30 * scale), accuracy: 0.05)
   }
 
   func testTextMetricsForPlainLabels() {

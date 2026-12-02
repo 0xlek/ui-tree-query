@@ -3335,6 +3335,52 @@ TEST(query_nested_text_is_measured_from_its_paragraph_runs) {
   CHECK(at(find(*m2.get("joined"), "cents"), {"textSpan"}) == nullptr);
 }
 
+TEST(a_view_with_no_area_on_screen_is_zero_size_not_offscreen) {
+  // finance-sample's geo screen: scale(0) (iOS and Android give it no visible rect), a 0x0 parent, and
+  // rotateY 90deg (iOS: a 0-wide frame with a 0-wide visible rect). None is scrolled away; none can be touched.
+  std::string native = window(nv(10, 240, 421, 0, 0, R"(,"visibleRect":null)") + "," + nv(11, 200, 261, 0, 0, R"(,"visibleRect":null)") + "," +
+                              nv(12, 240, 468.8, 0, 44.4) + "," + nv(13, 200, 261, 60, 30) + "," + nv(14, 20, 20, 300, 0.33));
+  std::string r = react({fiber(-1, 3, nullptr, 0, "null"), fiber(0, 5, "RCTView", 10, R"({"testID":"geo-scale0"})", arr4(240, 421, 0, 0)),
+                         fiber(0, 5, "RCTView", 11, R"({"testID":"geo-zero"})", arr4(200, 261, 0, 0)),
+                         fiber(0, 5, "RCTView", 12, R"({"testID":"geo-edge"})", arr4(240, 471, 0, 40)),
+                         fiber(0, 5, "RCTView", 13, R"({"testID":"geo-zero-child"})", arr4(200, 261, 60, 30)),
+                         fiber(0, 5, "RCTView", 14, R"({"testID":"hairline"})", arr4(20, 20, 300, 0.33))});
+  Json m = query("measure", R"({"visibleOnly":false})", native, r);
+  for (const char *id : {"geo-scale0", "geo-zero", "geo-edge"}) CHECK_EQ(str(at(find(*m.get("joined"), id), {"status"})), "zero-size");
+  CHECK_EQ(str(at(find(*m.get("joined"), "geo-zero-child"), {"status"})), "visible");
+  CHECK_EQ(str(at(find(*m.get("joined"), "hairline"), {"status"})), "visible");  // one pixel high on a 3x screen
+}
+
+TEST(a_finger_on_a_nested_text_run_reaches_the_run) {
+  // finance-sample's tx-outer: "Read the terms and " + tx-link "the deep part" holding tx-deep "deep".
+  // React Native's text hit test makes the innermost run under the finger the touch target.
+  const char *press = R"(,"handlers":["onStartShouldSetResponder","onResponderGrant","onResponderRelease"])";
+  std::string runs = R"J(,"textMetrics":{"natural":{"w":300,"h":20},"wrapped":{"w":300,"h":20},"lines":1,"truncated":false,
+    "runs":[{"start":0,"end":19,"rects":[{"x":0,"y":0,"w":150,"h":20}]},{"start":19,"end":23,"rects":[{"x":150,"y":0,"w":30,"h":20}]},
+            {"start":23,"end":28,"rects":[{"x":180,"y":0,"w":40,"h":20}]},{"start":28,"end":32,"rects":[{"x":220,"y":0,"w":30,"h":20}]}]})J";
+  std::string native = window(nv(95, 20, 100, 350, 20, runs));
+  std::string r = react({
+      fiber(-1, 3, nullptr, 0, "null"),
+      fiber(0, 5, "RCTText", 95, R"({"testID":"tx-outer"})", arr4(20, 100, 350, 20), press),
+      fiber(1, 6, nullptr, 0, "null", "null", R"(,"text":"Read the terms and ")"),
+      fiber(1, 5, "RCTVirtualText", 96, R"({"testID":"tx-link"})", "null", press),
+      fiber(3, 6, nullptr, 0, "null", "null", R"(,"text":"the ")"),
+      fiber(3, 5, "RCTVirtualText", 97, R"({"testID":"tx-deep"})", "null", press),
+      fiber(5, 6, nullptr, 0, "null", "null", R"(,"text":"deep ")"),
+      fiber(3, 6, nullptr, 0, "null", "null", R"(,"text":"part")"),
+  });
+  auto receiver = [&](double x) {
+    Json l = query("layers", "{\"at\":{\"x\":" + std::to_string(x) + ",\"y\":110}}", native, r);
+    return str(at(&l, {"touch", "receiver", "testID"}));
+  };
+  CHECK_EQ(receiver(60), "tx-outer");   // "Read the terms"
+  CHECK_EQ(receiver(185), "tx-link");   // "the "
+  CHECK_EQ(receiver(220), "tx-deep");   // "deep "
+  CHECK_EQ(receiver(255), "tx-link");   // "part"
+  Json l = query("layers", R"({"at":{"x":220,"y":110},"target":"tx-deep"})", native, r);
+  CHECK_EQ(str(at(&l, {"touch", "receiver", "relation"})), "self");
+}
+
 TEST(query_scroll_svg_and_nested_text_are_not_false_positives) {
   // Screen 400x800. A vertical scroll view (tag 80) whose content (81) runs past the bottom holds:
   // a row (82) past the bottom, a row (83) wider than the screen, and a horizontal scroll view (84)

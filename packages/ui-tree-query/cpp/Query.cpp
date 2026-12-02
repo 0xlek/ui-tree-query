@@ -12,6 +12,7 @@ namespace layers = uitq::layers;
 #include <set>
 #include <unordered_set>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
@@ -187,6 +188,9 @@ std::string statusOf(const Json *n, bool hasTag, const std::optional<Rect> &keyb
     auto sv = Rect::from(n->get("screenVisibleRect"));
     return sv && sv->area() > 0 ? "invisible" : "hidden";
   }
+  // No area to touch or see, wherever it is (scaled to 0, a 0x0 box, turned edge-on with rotateY):
+  // scrolling would not help, so it is not "offscreen". Less than a third of a pixel on a 3x screen.
+  if (auto sf = Rect::from(n->get("screenFrame")); sf && (sf->w < 0.1 || sf->h < 0.1)) return "zero-size";
   auto vis = Rect::from(n->get("visibleRect"));
   if (!vis) {
     // Out of view where the keyboard is (a scroll view that shrank for it): the keyboard is what hides it.
@@ -1031,7 +1035,30 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
       // element up (onStartShouldSetResponder). Elements with other touch handlers along the way are
       // listed as competitors: a press on the hit element may reach one of them instead.
       std::vector<size_t> chain;  // hit element first, root last
-      for (long h = hostOfView(v); h >= 0; h = hostParent[(size_t)h]) {
+      const long paragraph = hostOfView(v);
+      long start = paragraph;
+      // A finger on a run of nested Text (<Text onPress> inside a paragraph): React Native's text hit
+      // test makes the innermost run under the point the touch target, not the paragraph.
+      if (paragraph >= 0) {
+        size_t best = SIZE_MAX;
+        for (auto &[run, para] : paragraphOf) {
+          if (para != paragraph || run == paragraph) continue;
+          auto range = textRange.find(run);
+          if (range == textRange.end()) continue;
+          size_t len = range->second.second - range->second.first;
+          // The shorter run is the inner one; at equal length (a run wrapping one run), the deeper.
+          auto inside = [&](long a, long b) { for (long h = hostParent[(size_t)a]; h >= 0; h = hostParent[(size_t)h]) if (h == b) return true; return false; };
+          if (len > best || (len == best && !inside(run, start))) continue;
+          auto span = nestedTextSpan((size_t)run);
+          const Json *rects = span ? span->get("rects") : nullptr;
+          bool under = false;
+          if (rects && rects->isArr()) for (auto &r : rects->a) if (auto rr = Rect::from(&r); rr && x >= rr->x && x < rr->right() && y >= rr->y && y < rr->bottom()) under = true;
+          if (!under) continue;
+          best = len;
+          start = run;
+        }
+      }
+      for (long h = start; h >= 0; h = hostParent[(size_t)h]) {
         if (kindOf((size_t)h) == kHost) chain.push_back((size_t)h);
       }
       // Gesture Handler's own host views (detectors, buttons) carry responder props that never claim

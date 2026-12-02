@@ -159,7 +159,8 @@ object TraceSampler {
       val r = UiTreeQueryCore.traceResolve(id)
       if (r >= 0) out.add(Entry((r and 0xffffffffL).toInt(), v, (r ushr 32).toInt()))
     }
-    if (v is ViewGroup) for (i in 0 until v.childCount) walk(v.getChildAt(i), out)
+    // Real children only: a Modal host view reports its dialog's views as its own.
+    if (v is ViewGroup) for (i in 0 until v.childCount) v.getChildAt(i)?.takeIf { it.parent === v }?.let { walk(it, out) }
   }
 
   private fun sample(e: Entry, v: View, d: Float) {

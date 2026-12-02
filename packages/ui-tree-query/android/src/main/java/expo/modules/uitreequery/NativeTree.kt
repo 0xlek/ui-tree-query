@@ -231,7 +231,9 @@ object NativeTree {
     val byPosition = (0 until n).map { pos ->
       val index = if (Build.VERSION.SDK_INT >= 29) (try { v.getChildDrawingOrder(pos) } catch (_: Throwable) { pos }).takeIf { it in 0 until n } ?: pos else pos
       v.getChildAt(index)
-    }.filterNotNull()
+    // Only real children: React Native's ReactModalHostView reports its dialog's views as its own
+    // (getChildAt), and those are walked where they are drawn, in the dialog's window.
+    }.filter { it?.parent === v }.filterNotNull()
     return byPosition.withIndex().sortedWith(compareBy({ it.value.z }, { it.index })).map { it.value }
   }
 
