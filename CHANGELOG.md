@@ -3,6 +3,20 @@
 User-visible changes of @0xlek/ui-tree-query and @0xlek/ui-tree-query-cli, newest first. IDs refer to
 the canary.21 audit (A = bug, B = feature, C = gestures).
 
+## 0.1.0-canary.65
+
+- `uitq check`: the intent-free checks in one call, problems only, exit 1 on any (text that does not
+  fit or is behind the keyboard, invisible text, elements hidden under others, a transparent overlay
+  taking touches, touchables a tap misses, touchables without an a11y role or name or hidden from
+  screen readers); `--allow glob[=kind]` accepts known ones.
+- New verdict `invisible-text`: text drawn fully transparent, or in the colour of the opaque
+  background under it.
+- `nav` and `back` say when a modal or an open library sheet is still shown over the new screen.
+- `focus` / `type --software-keyboard` (iOS simulator): shows the software keyboard even with a
+  hardware keyboard connected, so keyboard coverage can be judged.
+- A library's native view that its library moves itself (a bottom sheet's surface at a detent) is
+  placed where it is drawn: no "overflowing" or "exceeds-screen" for it and its ancestors.
+
 ## 0.1.0-canary.64
 
 - Android: a text input's text color is the one drawn: React Native's color span on the typed text,

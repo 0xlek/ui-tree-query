@@ -211,4 +211,27 @@ function fmt(v) {
   return typeof v === 'string' ? v : JSON.stringify(v);
 }
 
-module.exports = { layers, covered, styleChanges, verdict, changeLines, touchLines, who, rect };
+// What is wrong with how a touch reaches an element with handlers (problem), what is only worth
+// saying (note), and what a screen reader misses (a11y).
+function touchProblem(n, { verify = false } = {}) {
+  const t = n.touch || {};
+  const receiver = t.receiver;
+  let problem = null, note = null;
+  if (n.disabled) note = 'disabled: refuses touches';
+  else if (n.coveredBy) note = `under ${who(n.coveredBy)}, which takes the touch (a sheet, scrim or overlay drawn over it)`;
+  else if (t.alsoFires && receiver && receiver.tag === n.tag) problem = `a tap also fires ${who(t.alsoFires)} (${t.alsoFires.decidedIn}): both handlers run`;
+  else if (!t.hit) problem = 'nothing takes a touch at its middle';
+  else if (!receiver) problem = `the touch lands on ${who(t.hit)}, which has no handlers`;
+  else if (receiver.tag !== n.tag && !(t.mayCapture || []).some((m) => m.tag === n.tag)) problem = `${who(receiver)} takes it (${receiver.decidedIn})`;
+  else if (t.mayCapture && t.mayCapture.some((m) => m.tag !== n.tag) && !verify) problem = `may be captured by ${t.mayCapture.filter((m) => m.tag !== n.tag).map(who).join(', ')}; run with --verify to press it`;
+  // Screen readers announce the role and the label (visible text is the fallback label).
+  const a11y = [];
+  if (!n.role) a11y.push('no accessibilityRole');
+  const spoken = n.label || (typeof n.text === 'string' && n.text.trim()) || n.contentText;
+  if (!spoken) a11y.push('no accessibilityLabel and no text inside');
+  // Pressable by a finger, but hidden from VoiceOver / TalkBack: a screen-reader user cannot reach it.
+  if (n.a11yHidden) a11y.push(`hidden from screen readers (${n.a11yHidden})`);
+  return { problem, note, a11y, spoken };
+}
+
+module.exports = { touchProblem, layers, covered, styleChanges, verdict, changeLines, touchLines, who, rect };

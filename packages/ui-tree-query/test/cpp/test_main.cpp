@@ -663,6 +663,46 @@ TEST(elements_hidden_from_screen_readers_are_said_per_platform) {
   CHECK_EQ(hidden("ios", "ax-plain"), "<missing>");
 }
 
+TEST(a_library_view_its_library_slid_down_is_not_overflowing_or_off_screen) {
+  // finance-sample's Add money sheet (iOS): BottomSheetSurfaceView is laid out full height by React
+  // (0,0 390x844) and slid down natively to its detent (0,359): its ancestors do not overflow, and it
+  // is not "exceeds-screen". An app view placed wrong still is.
+  std::string native = window(nv(10, 0, 0, 390, 844, "", nv(11, 0, 359, 390, 844, R"(,"visibleRect":{"x":0,"y":359,"w":390,"h":485})",
+                                                                   nv(12, 0, 359, 390, 797, R"(,"visibleRect":{"x":0,"y":359,"w":390,"h":485})"))), 390, 844);
+  std::string r = react({fiber(-1, 3, nullptr, 0, "null"), fiber(0, 5, "BottomSheetView", 10, "{}", arr4(0, 0, 390, 844)),
+                         fiber(1, 5, "BottomSheetSurfaceView", 11, "{}", arr4(0, 0, 390, 844)),
+                         fiber(2, 5, "BottomSheetContentWrapperView", 12, "{}", arr4(0, 0, 390, 797))});
+  Json f = query("squeezed", R"({"visibleOnly":false})", native, r);
+  CHECK(f.get("nodes")->a.empty());
+}
+
+TEST(text_nobody_can_read_is_invisible_text) {
+  // finance-sample's dm-native-text: drawn with alpha 0; a label the colour of the card under it; and
+  // a normal one.
+  std::string tm = R"(,"textMetrics":{"natural":{"w":80,"h":20},"wrapped":{"w":80,"h":20},"lines":1,"truncated":false})";
+  std::string native = window(nv(10, 0, 0, 400, 300, R"(,"order":2,"backgroundColor":"#FFFFFFFF")",
+                                 nv(11, 10, 10, 100, 20, std::string(R"(,"order":3,"style":{"text":{"color":"#000D3000"}})") + tm) + "," +
+                                 nv(12, 10, 40, 100, 20, std::string(R"(,"order":4,"style":{"text":{"color":"#FEFEFEFF"}})") + tm) + "," +
+                                 nv(13, 10, 70, 100, 20, std::string(R"(,"order":5,"style":{"text":{"color":"#111113FF"}})") + tm)));
+  std::string r = react({fiber(-1, 3, nullptr, 0, "null"), fiber(0, 5, "RCTView", 10, R"({"testID":"card"})", arr4(0, 0, 400, 300)),
+                         fiber(1, 5, "RCTText", 11, R"({"testID":"dm-native-text"})", arr4(10, 10, 100, 20)),
+                         fiber(1, 5, "RCTText", 12, R"({"testID":"white-on-white"})", arr4(10, 40, 100, 20)),
+                         fiber(1, 5, "RCTText", 13, R"({"testID":"normal"})", arr4(10, 70, 100, 20))});
+  Json f = query("fits", R"({"visibleOnly":false})", native, r);
+  CHECK_EQ(str(at(find(*f.get("nodes"), "dm-native-text"), {"verdict"})), "invisible-text");
+  // Over an opaque image (no single colour) under the white card: nothing is compared.
+  std::string withImage = window(nv(10, 0, 0, 400, 300, R"(,"order":2,"backgroundColor":"#FFFFFFFF")",
+                                    nv(14, 0, 30, 400, 40, R"(,"order":3,"contentOpacity":"opaque","backgroundColor":"#FFFFFFFF","cls":"RCTImageView")") + "," +
+                                    nv(12, 10, 40, 100, 20, std::string(R"(,"order":4,"style":{"text":{"color":"#FEFEFEFF"}})") + tm)));
+  std::string r2 = react({fiber(-1, 3, nullptr, 0, "null"), fiber(0, 5, "RCTView", 10, R"({"testID":"card"})", arr4(0, 0, 400, 300)),
+                          fiber(1, 5, "RCTImageView", 14, R"({"testID":"photo"})", arr4(0, 30, 400, 40)),
+                          fiber(1, 5, "RCTText", 12, R"({"testID":"white-on-photo"})", arr4(10, 40, 100, 20))});
+  Json f2 = query("fits", R"({"visibleOnly":false})", withImage, r2);
+  CHECK_EQ(str(at(find(*f2.get("nodes"), "white-on-photo"), {"verdict"})), "fits");
+  CHECK_EQ(str(at(find(*f.get("nodes"), "white-on-white"), {"verdict"})), "invisible-text");
+  CHECK_EQ(str(at(find(*f.get("nodes"), "normal"), {"verdict"})), "fits");
+}
+
 TEST(layers_coverage_overlays_touch_and_z_conflicts) {
   // Screen 400x800. Content (10, white) holds a toast (30) drawn before the header (20), a button
   // (50), and two overlapping cards (60 with zIndex 2, 61 drawn later because of its native z).

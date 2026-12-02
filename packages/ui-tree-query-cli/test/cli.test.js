@@ -428,6 +428,57 @@ test('nav opens a deep link and waits until the route and screens settle; back s
   assert.match(bad.stderr, /Usage: uitq nav <deep link>/);
 });
 
+test('check lists every invariant problem in one call and exits 1; --allow accepts them', async (t) => {
+  const port = await freePort();
+  const server = await serve(port, tmpDir());
+  t.after(() => server.child.kill());
+  const app = await fakeApp(port, hello({ platform: 'ios', os: 'iOS 26' }), (m) => {
+    const ok = (result) => ({ type: 'response', id: m.id, ok: true, result });
+    if (m.cmd === 'squeezed') return ok({ nodes: [{ testID: 'home-greeting-name', type: 'RCTText', verdict: 'truncated', fit: { verdict: 'truncated', issues: [{ kind: 'truncated' }] } },
+                                                 { testID: 'dm-native-text', type: 'RCTText', fit: { verdict: 'invisible-text', issues: [{ kind: 'invisible-text', why: 'its color is fully transparent (#000D3000)' }] } }] });
+    if (m.cmd === 'covered') return ok({ nodes: [{ text: 'Blue Bottle', type: 'RCTText', coverage: { opaque: 0.62, by: [{ testID: 'add-money-sheet', opaque: true, share: 0.62 }] } },
+                                                 { testID: 'chip-2', type: 'RCTView', stack: { overlap: 8, count: 3, axis: 'x' }, coverage: { opaque: 0.2, by: [{ testID: 'chip-1', opaque: true }] } }],
+                                         overlays: [] });
+    if (m.cmd === 'touchmap') return ok({ nodes: [{ testID: 'pay', tag: 5, role: 'button', label: 'Pay', touch: { hit: { tag: 9, testID: 'scrim' }, receiver: null } },
+                                                  { testID: 'ok', tag: 6, role: 'button', label: 'OK', touch: { hit: { tag: 6 }, receiver: { tag: 6, decidedIn: 'JS' } } }] });
+    return ok({});
+  });
+  t.after(() => app.close());
+  await new Promise((r) => setTimeout(r, 100));
+  const r = await uitq(['check', '--port', String(port)]);
+  assert.equal(r.code, 1, r.stdout + r.stderr);
+  assert.match(r.stdout, /check · 4 problems/);
+  assert.match(r.stdout, /truncated\s+home-greeting-name/);
+  assert.match(r.stdout, /invisible-text\s+dm-native-text\s+nobody can read it: its color is fully transparent/);
+  assert.match(r.stdout, /covered\s+"Blue Bottle"\s+62% hidden under add-money-sheet/);
+  assert.match(r.stdout, /touch\s+pay\s+the touch lands on scrim, which has no handlers/);
+  assert.doesNotMatch(r.stdout, /chip-2|\bok\b/);
+  const a = await uitq(['check', '--port', String(port), '--allow', 'home-*', '--allow', 'dm-*', '--allow', 'Blue*', '--allow', 'pay=touch']);
+  assert.equal(a.code, 0, a.stdout + a.stderr);
+  assert.match(a.stdout, /no problems[\s\S]*4 allowed by --allow/);
+});
+
+test('nav warns about a modal left over from the previous screen', async (t) => {
+  // finance-sample: the Add money sheet stayed open over Budgets after a push.
+  const port = await freePort();
+  const server = await serve(port, tmpDir());
+  t.after(() => server.child.kill());
+  let focused = ['(tabs)', 'index'];
+  const app = await fakeApp(port, hello({ platform: 'android', os: 'Android 17' }), (m) => {
+    const ok = (result) => ({ type: 'response', id: m.id, ok: true, result });
+    if (m.cmd === 'open') { focused = ['budgets']; return ok({ ok: true, action: 'open' }); }
+    if (m.cmd === 'route') return ok({ ok: true, found: true, focused, navigators: [{ type: 'stack', index: focused[0] === 'budgets' ? 1 : 0, routes: [{ name: '(tabs)' }, { name: 'budgets' }] }] });
+    if (m.cmd === 'screens') return ok({ ok: true, screens: [] });
+    if (m.cmd === 'measure') return ok({ joined: [{ testID: 'add-money-sheet', type: 'BottomSheetView', tag: 9, status: 'visible', modal: true }] });
+    return ok({});
+  });
+  t.after(() => app.close());
+  await new Promise((r) => setTimeout(r, 100));
+  const r = await uitq(['nav', 'financesample://budgets', '--port', String(port)]);
+  assert.equal(r.code, 0, r.stdout + r.stderr);
+  assert.match(r.stdout, /still shown over budgets: add-money-sheet \(left over from \(tabs\) › index\)/);
+});
+
 test('back that closes a sheet without changing the route says what it closed; iOS points a sheet to --dismiss', async (t) => {
   const port = await freePort();
   const server = await serve(port, tmpDir());

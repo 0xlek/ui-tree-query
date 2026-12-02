@@ -82,6 +82,11 @@ enum TextInputs {
     guard let host = matches[safe: index ?? 0] else { return ["ok": false, "error": "index \(index ?? 0) is out of range"] }
     guard let field = editable(in: host) else { return ["ok": false, "error": "\"\(id)\" contains no text field"] }
 
+    if params["softwareKeyboard"] as? Bool == true, cmd != "blur" {
+      forceSoftwareKeyboard()
+      if field.isFirstResponder { field.reloadInputViews() }
+    }
+
     switch cmd {
     case "focus":
       _ = field.becomeFirstResponder()
@@ -123,6 +128,21 @@ enum TextInputs {
     if let i = info(field) { out["input"] = i }
     if let k = keyboard { out["keyboard"] = k }
     return out
+  }
+
+  /// The simulator hides the software keyboard while a hardware keyboard is connected ("automatic
+  /// minimization"). Turned off here, as KIF and EarlGrey do, the keyboard shows and covers what it
+  /// would on a phone. It stays off until the app restarts.
+  static func forceSoftwareKeyboard() {
+    #if targetEnvironment(simulator)
+    guard let cls = NSClassFromString("UIKeyboardImpl") as? NSObject.Type else { return }
+    let shared = NSSelectorFromString("sharedInstance")
+    guard cls.responds(to: shared), let impl = cls.perform(shared)?.takeUnretainedValue() as? NSObject else { return }
+    let set = NSSelectorFromString("setAutomaticMinimizationEnabled:")
+    guard impl.responds(to: set) else { return }
+    typealias Setter = @convention(c) (AnyObject, Selector, Bool) -> Void
+    unsafeBitCast(impl.method(for: set), to: Setter.self)(impl, set, false)
+    #endif
   }
 
   private static func views(withTestID id: String) -> [UIView] {

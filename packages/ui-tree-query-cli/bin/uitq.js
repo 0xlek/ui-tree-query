@@ -90,6 +90,8 @@ Commands
               (--x/--y are offsets from the top; --dx/--dy scroll by an amount from where it is, negative = back)
               (onScroll fires on both platforms; Android fires no momentum-end events for it)
   focus       Focus a text field (shows the keyboard): uitq focus <testID>
+              --software-keyboard (focus, type; iOS simulator): show the software keyboard even with a
+              hardware keyboard connected, so keyboard coverage can be judged (until the app restarts)
   type        Type like a keyboard does: uitq type <testID> "text" [--clear] [--submit]
               (--submit presses return 300 ms after typing, once the app has re-rendered)
               (fires onChangeText / onSubmitEditing; prints the field afterwards and whether
@@ -146,6 +148,10 @@ Commands
   gesture     Any fingers as timed strokes (JSON): uitq gesture '{"strokes":[{"points":[{"t":0,"x":200,"y":600},
               {"t":300,"x":200,"y":200,"ease":"ease-out"}]}]}' | --file path. Up to 10 fingers; overlapping
               strokes are fingers down together; a stroke that ends with "cancel": true is cancelled.
+  check       The intent-free checks in one call, problems only, exit 1 on any: text that does not fit
+              (truncated, squeezed, behind the keyboard, invisible), elements hidden under others, a
+              transparent overlay taking touches, touchables a tap misses, touchables without an a11y role
+              or name or hidden from screen readers. [--testID glob] [--allow glob[=kind]]... [--json]
   touches     Every element with touch handlers and who a touch reaches, pressed where the element itself
               takes it (not a nested button): conflicts such as a card that takes its button's press;
               disabled elements and elements under a sheet are listed, not conflicts; missing a11y role or
@@ -271,6 +277,7 @@ async function main() {
       animated: { type: 'boolean', default: false },
       settle: { type: 'string', default: '300' },
       clear: { type: 'boolean', default: false },
+      'software-keyboard': { type: 'boolean', default: false },
       submit: { type: 'boolean', default: false },
       tolerance: { type: 'string', default: '1' },
       align: { type: 'string' },
@@ -511,6 +518,41 @@ async function main() {
     if (action === 'clear') return console.log(`Cleared ${result.cleared} recording${result.cleared === 1 ? '' : 's'}.`);
     if (action === 'start' || action === 'watch') return console.log(traceFmt.list({ recordings: [result] }, format.c));
     return console.log(traceFmt.list(result, format.c));
+  }
+
+  if (cmd === 'check') {
+    const waitMs = Number(o.wait) * 1000;
+    const match = o.testID ? { match: { testID: o.testID } } : {};
+    const sq = await query({ port, device, cmd: 'squeezed', params: { ...match }, waitMs });
+    const dev = sq.device || device;
+    const ask = (c, params) => query({ port, device: dev, cmd: c, params, waitMs });
+    const cv = await ask('covered', { min: 0.1, ...match });
+    const tm = await ask('touchmap', match);
+    const found = [];
+    const add = (n, kind, text) => found.push({ testID: n.testID, text: typeof n.text === 'string' ? n.text : undefined, type: n.type, verdict: kind, kind, problem: text });
+    for (const n of (sq.result && sq.result.nodes) || []) add(n, (n.fit && n.fit.verdict) || n.verdict, ((n.fit && n.fit.issues) || n.issues || []).map(format.issueText).join('; '));
+    for (const n of (cv.result && cv.result.nodes) || []) {
+      const by = ((n.coverage || {}).by || []).filter((b) => b.opaque && !b.devOverlay);
+      if (n.stack || !by.length || !((n.coverage || {}).opaque >= 0.1)) continue;
+      add(n, 'covered', `${Math.round(n.coverage.opaque * 100)}% hidden under ${by.map(layersFmt.who).join(', ')}`);
+    }
+    for (const ov of (cv.result && cv.result.overlays) || []) {
+      if (ov.transparent) add(ov, 'touch-blocker', `draws nothing over ${Math.round(ov.coversScreen * 100)}% of the screen but takes the touches there`);
+    }
+    for (const n of (tm.result && tm.result.nodes) || []) {
+      const p = layersFmt.touchProblem(n, { verify: true });
+      if (p.problem) add(n, 'touch', p.problem);
+      if (p.a11y.length && !n.disabled) add(n, 'a11y', p.a11y.join('; '));
+    }
+    let kept = found, allowed = 0;
+    if (o.allow) ({ kept, allowed } = allowNodes(found, o.allow));
+    if (kept.length) process.exitCode = 1;
+    if (o.json) return console.log(JSON.stringify({ device: dev, ok: kept.length === 0, problems: kept.map(({ verdict, ...rest }) => rest), allowed }, null, 2));
+    const { c } = format;
+    const lines = [`${dev} · check · ${kept.length ? c.red(`${kept.length} problem${kept.length === 1 ? '' : 's'}`) : c.green('no problems')}`];
+    for (const f of kept) lines.push(`  ${c.yellow(f.kind.padEnd(16))} ${c.cyan(f.testID || (f.text ? `"${f.text}"` : f.type) || '?')}  ${f.problem}`);
+    if (allowed) lines.push(c.dim(`${allowed} allowed by --allow`));
+    return console.log(lines.join('\n'));
   }
 
   if (cmd === 'layers' || cmd === 'covered' || cmd === 'press' || cmd === 'touches' || (cmd === 'swipe' && !o.back) || cmd === 'pinch' || cmd === 'gesture') {
@@ -984,21 +1026,7 @@ async function main() {
     for (const n of list) {
       const t = n.touch || {};
       const receiver = t.receiver;
-      let problem = null, note = null;
-      if (n.disabled) note = 'disabled: refuses touches';
-      else if (n.coveredBy) note = `under ${layersFmt.who(n.coveredBy)}, which takes the touch (a sheet, scrim or overlay drawn over it)`;
-      else if (t.alsoFires && receiver && receiver.tag === n.tag) problem = `a tap also fires ${layersFmt.who(t.alsoFires)} (${t.alsoFires.decidedIn}): both handlers run`;
-      else if (!t.hit) problem = 'nothing takes a touch at its middle';
-      else if (!receiver) problem = `the touch lands on ${layersFmt.who(t.hit)}, which has no handlers`;
-      else if (receiver.tag !== n.tag && !(t.mayCapture || []).some((m) => m.tag === n.tag)) problem = `${layersFmt.who(receiver)} takes it (${receiver.decidedIn})`;
-      else if (t.mayCapture && t.mayCapture.some((m) => m.tag !== n.tag) && !o.verify) problem = `may be captured by ${t.mayCapture.filter((m) => m.tag !== n.tag).map(layersFmt.who).join(', ')}; run with --verify to press it`;
-      // Screen readers announce the role and the label (visible text is the fallback label).
-      const a11y = [];
-      if (!n.role) a11y.push('no accessibilityRole');
-      const spoken = n.label || (typeof n.text === 'string' && n.text.trim()) || n.contentText;
-      if (!spoken) a11y.push('no accessibilityLabel and no text inside');
-      // Pressable by a finger, but hidden from VoiceOver / TalkBack: a screen-reader user cannot reach it.
-      if (n.a11yHidden) a11y.push(`hidden from screen readers (${n.a11yHidden})`);
+      const { problem, note, a11y, spoken } = layersFmt.touchProblem(n, { verify: o.verify });
       const row = { testID: n.testID, type: n.type, owner: n.owner, at: n.at, atReason: n.atReason, hit: t.hit, receiver, role: n.role, label: n.label || null, spoken: spoken || null, disabled: !!n.disabled, coveredBy: n.coveredBy, problem, note, a11y };
       if (o.verify && n.testID && !note) {
         const r = await pressOnce(n.testID, { at: n.at, hold: 150, cancel: true, tag: n.tag });
@@ -1098,7 +1126,7 @@ async function main() {
       const modal = joined.find((j) => (/^(RCT)?ModalHostView$|^RNSModalScreen$/.test(String(j.type)) || j.modal === true) && j.status !== 'detached');
       return { state: afterDiff.state(joined), modal: modal && (modal.testID || modal.type) };
     };
-    const shown = isBack ? await onScreen() : null;
+    const shown = isBack || cmd === 'nav' ? await onScreen() : null;
     // iOS: the screen on top may be presented (a modal / formSheet route, a page sheet). The back
     // swipe belongs to the navigation stack under it; a person pulls the sheet down instead.
     let sheet = null;
@@ -1151,7 +1179,14 @@ async function main() {
       const d = afterDiff.diff(shown.state, (await onScreen()).state);
       if (d.disappeared.length || d.screenChanged) closed = d.disappeared;
     }
-    const result = { action: cmd, url: cmd === 'nav' ? positionals[1] : undefined, before: was, after: st.focused, changed, closed, settled: st.settled, settledMs: st.settledMs,
+    // A Modal or a library's open modal (a bottom sheet) shown before and still shown after the route
+    // changed: left over from the previous screen, drawn over the new one.
+    let leftover;
+    if (changed && shown && shown.modal) {
+      const now = await onScreen();
+      if (now.modal && now.modal === shown.modal) leftover = now.modal;
+    }
+    const result = { action: cmd, url: cmd === 'nav' ? positionals[1] : undefined, before: was, after: st.focused, changed, closed, leftover, settled: st.settled, settledMs: st.settledMs,
                      ...(sheet && sheet.dismissible && !o.force ? { how: 'pulled the sheet down', sheet: { presentation: sheet.presentation, presentationOf: 'UIKit' } } : {}) };
     if (!st.settled) process.exitCode = 1;
     else if (isBack && !changed && !closed) process.exitCode = 1;
@@ -1162,6 +1197,7 @@ async function main() {
     if (closed) line += ` (the route stayed; closed: ${closed.slice(0, 6).join(', ')}${closed.length > 6 ? ` and ${closed.length - 6} more` : ''})`;
     else if (!changed) line += c.yellow(isBack ? (sheet ? ` (the ${sheet.presentation} sheet was pulled down but did not close)` : ((before.result && before.result.navigators) || []).some((n) => n.index > 0) ? ' (nothing went back: something else took the back gesture, or the screen disabled it)' : ' (nothing went back: the first screen)') : ' (the route did not change)');
     else if (sheet) line += c.dim(' (pulled the sheet down)');
+    if (leftover) line += '\n' + c.yellow(`  still shown over ${settleNav.routeText(st.focused)}: ${leftover} (left over from ${settleNav.routeText(was)})`);
     return console.log(line);
   }
 
@@ -1363,6 +1399,7 @@ async function main() {
     const params = {};
     if (testID) params.testID = testID;
     if (o.index !== undefined) params.index = wholeNumber(o.index, '--index');
+    if (o['software-keyboard']) params.softwareKeyboard = true;
     if (cmd === 'type') {
       if (positionals[2] === undefined && !o.clear) throw new Error('Usage: uitq type <testID> "text" [--clear] [--submit]');
       params.text = positionals[2] ?? '';

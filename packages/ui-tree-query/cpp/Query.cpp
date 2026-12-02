@@ -8,6 +8,7 @@ namespace layers = uitq::layers;
 #include "Styles.hpp"
 
 #include <algorithm>
+#include <array>
 #include <map>
 #include <set>
 #include <unordered_set>
@@ -275,7 +276,7 @@ bool matches(const Json &rn, const Json *m) {
 }
 
 // Ordered from most to least severe; the verdict is the most severe issue found.
-const char *const kSeverity[] = {"truncated", "squeezed", "under-keyboard", "exceeds-screen", "clipping-content", "letters-cut", "overflowing", "wraps"};
+const char *const kSeverity[] = {"invisible-text", "truncated", "squeezed", "under-keyboard", "exceeds-screen", "clipping-content", "letters-cut", "overflowing", "wraps"};
 
 int severity(const std::string &kind) {
   int i = 0;
@@ -736,11 +737,20 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
         if (nativeOf(fibers[(size_t)a].get("tag"))) break;
       }
     }
-    if (auto ty = str(f.get("type")); modalChild || (ty && (ty->rfind("RNSModalScreen", 0) == 0 || ty->rfind("RNSScreen", 0) == 0 || ty->rfind("RNSFullWindowOverlay", 0) == 0))) {
+    // A library's own native component that its library moves itself (a bottom sheet's surface resting
+    // at a detent, laid out full height by React and slid down natively): the same, so it and what is
+    // inside it are where the library put them, not misplaced or off screen.
+    auto ty0 = str(f.get("type"));
+    bool libraryPlaced = ty0 && !ty0->empty() && ty0->rfind("RCT", 0) != 0 && ty0->rfind("RNS", 0) != 0 && ty0->rfind("RNSVG", 0) != 0 &&
+                         ty0->rfind("RNG", 0) != 0 && *ty0 != "View" && *ty0 != "Text" && *ty0 != "Image" && nativeOf(f.get("tag")) &&
+                         !(at(f, "props", "style") && at(f, "props", "style")->get("transform"));
+    if (auto ty = str(f.get("type")); modalChild || libraryPlaced || (ty && (ty->rfind("RNSModalScreen", 0) == 0 || ty->rfind("RNSScreen", 0) == 0 || ty->rfind("RNSFullWindowOverlay", 0) == 0))) {
       auto nv = nativeOf(f.get("tag"));
       auto nf = nv ? Rect::from(nv->get("frame")) : std::nullopt;
       auto r = Rect::from(f.get("rect"));
-      if (nf && r) {
+      // A library's view counts as moved only when it kept its size (an offset, not a wrong layout).
+      bool sameSize = nf && r && std::fabs(nf->w - r->w) <= 1 && std::fabs(nf->h - r->h) <= 1;
+      if (nf && r && (!libraryPlaced || modalChild || sameSize)) {
         double dx = nf->x - (r->x + rp.wx), dy = nf->y - (r->y + rp.wy);
         if (std::fabs(dx) > kEps || std::fabs(dy) > kEps) {
           shift = {dx, dy};
@@ -947,6 +957,8 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
     for (size_t c : hostChildren[(long)*it]) {
       const HostGeom &cg = geom[c];
       if (cg.hidden || !cg.frame || cg.inSvg) continue;
+      // Moved by its library or the platform (a sheet slid down to a detent): not an overflow of this one.
+      if (nativeShift.count(c) && !nativeShift.count(*it)) continue;
       Rect extent = *cg.frame;
       if (cg.painted && !cg.clips) extent = extent.unite(*cg.painted);
       g.painted = g.painted ? g.painted->unite(extent) : extent;
@@ -2475,6 +2487,7 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
         for (auto &ow : o->a) moved = moved || (ow.isStr() && (ow.s.rfind("AnimatedComponent(", 0) == 0 || ow.s.rfind("Animated(", 0) == 0));
       }
       if (auto hv = nativeOf(fibers[(size_t)h].get("tag")); hv && truthy(hv->get("transformed"))) moved = true;
+      if (nativeShift.count((size_t)h)) moved = true;  // placed by its library or the platform
     }
     std::optional<Rect> bounds = screen;
     if (nv) {
@@ -2482,6 +2495,68 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
     }
     Json fit = analyzeFit(nv, *rn.get("style"), *rn.get("props"), box ? box : layout, g.frame, g.clips, g.scroll,
                           g.inSvg ? std::nullopt : g.painted, bounds, g.inSvg ? kScrollX | kScrollY : g.scrollAxes, input, keyboard, moved);
+    // Text nobody can read: drawn fully transparent (wherever it is scrolled), or in the colour of the
+    // opaque background under it on screen (its own, or the first opaque view below its middle).
+    bool onScreen = status == "visible" || status == "clipped" || status == "covered";
+    if (nv && nv->get("textMetrics") && (onScreen || status == "offscreen" || status == "keyboard")) {
+      auto rgba = [](const Json *c) -> std::optional<std::array<int, 4>> {
+        auto s = str(c);
+        if (!s || s->size() != 9 || (*s)[0] != '#') return std::nullopt;
+        std::array<int, 4> v{};
+        for (int k = 0; k < 4; k++) {
+          char *end = nullptr;
+          std::string part = s->substr(1 + 2 * k, 2);
+          long x = std::strtol(part.c_str(), &end, 16);
+          if (end != part.c_str() + 2) return std::nullopt;
+          v[k] = (int)x;
+        }
+        return v;
+      };
+      const Json *ts = at(*nv, "style", "text");
+      auto tc = rgba(ts ? ts->get("color") : nullptr);
+      std::string why;
+      if (tc && (*tc)[3] < 5) why = "its color is fully transparent (" + *str(ts->get("color")) + ")";
+      else if (tc && onScreen) {
+        auto t = asInt(rn.get("tag"));
+        auto it = t ? lm.byTag.find(*t) : lm.byTag.end();
+        if (it != lm.byTag.end() && lm.nodes[it->second].vis) {
+          const layers::Painted &self = lm.nodes[it->second];
+          double cx = self.vis->x + self.vis->w / 2, cy = self.vis->y + self.vis->h / 2;
+          auto bgOf = [&](const layers::Painted &p) -> const Json * {
+            if (!p.node || p.opaqueContent) return nullptr;  // an image drawn over its background
+            if (auto b = at(*p.node, "style", "backgroundColor")) return b;
+            return p.node->get("backgroundColor");
+          };
+          // The first opaque thing under its middle; an image or other content there has no single
+          // colour, so nothing is compared.
+          const Json *under = nullptr;
+          if (self.opaque()) under = bgOf(self);
+          else {
+            for (size_t q : layers::stackAt(lm, cx, cy)) {
+              if (lm.nodes[q].order >= self.order || !lm.nodes[q].opaque()) continue;
+              under = bgOf(lm.nodes[q]);
+              break;
+            }
+          }
+          auto bc = rgba(under);
+          if (bc && (*tc)[3] >= 5) {
+            int d = std::max({std::abs((*tc)[0] - (*bc)[0]), std::abs((*tc)[1] - (*bc)[1]), std::abs((*tc)[2] - (*bc)[2])});
+            if (d <= 8) why = "its color " + *str(ts->get("color")) + " is the background's under it (" + *str(under) + ")";
+          }
+        }
+      }
+      if (!why.empty()) {
+        Json is = Json::object();
+        is.set("kind", Json::string("invisible-text"));
+        is.set("why", Json::string(why));
+        if (auto iss = fit.get("issues"); iss && iss->isArr()) {
+          Json copy = *iss;
+          copy.push(std::move(is));
+          fit.set("issues", std::move(copy));
+        }
+        fit.set("verdict", Json::string("invisible-text"));
+      }
+    }
     // A screen that is not shown (an inactive tab, under a pushed screen) has no native views: its
     // layout says nothing about what a user sees, so it is not judged.
     if (status == "detached") {

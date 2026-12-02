@@ -60,6 +60,10 @@ export default function App() {
           <Text testID="height-cut" style={[styles.wrapping, { height: 20 }]}>
             No numberOfLines here, the fixed height cuts the second line off
           </Text>
+          {/* Not 'transparent': Android draws color 0 as its default black. */}
+          <Text testID="invisible-label" style={{ color: 'rgba(255, 0, 0, 0)' }}>
+            Drawn fully transparent: nobody can read it
+          </Text>
           <Text testID="nested-text" style={styles.wrapping}>
             To <Text testID="nested-bold" style={styles.bold}>Jordan Lee</Text> · 3310
           </Text>

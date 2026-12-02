@@ -5,8 +5,8 @@
 // off-screen scroll content, and overlays from the joined React/native data.
 
 const G = window.UitqGeometry;
-const VERDICTS = ['truncated', 'squeezed', 'exceeds-screen', 'clipping-content', 'letters-cut', 'overflowing', 'wraps', 'fits'];
-const VAR = { truncated: '--v-truncated', squeezed: '--v-squeezed', 'exceeds-screen': '--v-exceeds', 'clipping-content': '--v-clipping', 'letters-cut': '--v-clipping', overflowing: '--v-overflowing', wraps: '--v-wraps', fits: '--v-fits' };
+const VERDICTS = ['invisible-text', 'truncated', 'squeezed', 'exceeds-screen', 'clipping-content', 'letters-cut', 'overflowing', 'wraps', 'fits'];
+const VAR = { 'invisible-text': '--v-truncated', truncated: '--v-truncated', squeezed: '--v-squeezed', 'exceeds-screen': '--v-exceeds', 'clipping-content': '--v-clipping', 'letters-cut': '--v-clipping', overflowing: '--v-overflowing', wraps: '--v-wraps', fits: '--v-fits' };
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s).replace(/[&<>"]/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[ch]));
 // Responses come from apps and may be malformed; these coerce anything into safe shapes.

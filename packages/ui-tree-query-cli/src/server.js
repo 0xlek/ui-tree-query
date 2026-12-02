@@ -115,9 +115,9 @@ function validateAction(params, cmd) {
   return out;
 }
 
-/** focus: { testID, index? }; type: { testID, text, clear?, submit?, index? }; blur: { testID?, index? }. */
+/** focus: { testID, index?, softwareKeyboard? }; type: { testID, text, clear?, submit?, index?, softwareKeyboard? }; blur: { testID?, index? }. */
 function validateTextInput(params, cmd) {
-  const allowed = cmd === 'type' ? ['testID', 'index', 'text', 'clear', 'submit'] : ['testID', 'index'];
+  const allowed = cmd === 'type' ? ['testID', 'index', 'text', 'clear', 'submit', 'softwareKeyboard'] : cmd === 'focus' ? ['testID', 'index', 'softwareKeyboard'] : ['testID', 'index'];
   for (const k of Object.keys(params)) if (!allowed.includes(k)) throw httpError(400, `Unknown ${cmd} field "${k}"`);
   const out = {};
   if (params.testID !== undefined || cmd !== 'blur') {
@@ -127,6 +127,10 @@ function validateTextInput(params, cmd) {
   if (params.index !== undefined) {
     if (!Number.isInteger(params.index) || params.index < 0 || params.index > 10000) throw httpError(400, 'index must be a whole number from 0 to 10000');
     out.index = params.index;
+  }
+  if (params.softwareKeyboard !== undefined) {
+    if (typeof params.softwareKeyboard !== 'boolean') throw httpError(400, 'softwareKeyboard must be true or false');
+    if (params.softwareKeyboard) out.softwareKeyboard = true;
   }
   if (cmd === 'type') {
     if (typeof params.text !== 'string' || params.text.length > 10000) throw httpError(400, 'type needs text (a string of at most 10000 characters)');

@@ -30,7 +30,7 @@ const EXPECTED = {
   'padded-fits': 'wraps', 'padded-cut': 'truncated', 'clip-mode': 'truncated', 'height-cut': 'truncated',
   // scroll content past the edge and nested Text are not layout problems
   'nested-text': 'fits', 'press-me': 'fits', chips: 'fits', 'chip-0': 'fits', 'chip-7': 'fits',
-  'field-name': 'fits', 'field-secret': 'fits',
+  'field-name': 'fits', 'field-secret': 'fits', 'invisible-label': 'invisible-text',
 };
 const STATUS = { 'clipped-child': 'clipped', invisible: 'hidden', offscreen: 'offscreen', title: 'visible', 'box-a': 'visible' };
 const ELLIPSIS = { squeezed: true, 'truncated-2': true, 'padded-cut': true, 'clip-mode': false, 'height-cut': false };
@@ -269,7 +269,8 @@ async function main() {
         assert.equal(notAField.result.ok, false);
       });
 
-      await run(platform, 'focus', { testID: 'field-bottom' });
+      // softwareKeyboard: a simulator with a hardware keyboard connected shows the keyboard anyway.
+      await run(platform, 'focus', { testID: 'field-bottom', softwareKeyboard: true });
       await sleep(1200);
       const covered = await fieldOf('field-bottom');
       await run(platform, 'blur', {});
