@@ -180,11 +180,21 @@ Coverage coverage(const Model &m, size_t i, int grid, const std::function<bool(s
   }
   if (cand.empty()) return out;
   std::unordered_map<size_t, int> top;
-  int opaque = 0, unknown = 0, translucent = 0, total = grid * grid;
+  // Shares are of what shows of it: a point its container's rounded corners cut off is not counted
+  // (a clip it fills, an image in a round avatar, is its shape and cuts nothing).
+  auto fills = [&](const RoundClip &c) {
+    return std::fabs(c.box.x - t.vis->x) <= 1 && std::fabs(c.box.y - t.vis->y) <= 1 && std::fabs(c.box.w - t.vis->w) <= 2 && std::fabs(c.box.h - t.vis->h) <= 2;
+  };
+  auto showsOwn = [&](double px, double py) {
+    for (auto &c : t.roundClips) if (!fills(c) && !c.contains(px, py)) return false;
+    return true;
+  };
+  int opaque = 0, unknown = 0, translucent = 0, total = 0;
   for (int gy = 0; gy < grid; gy++) {
     for (int gx = 0; gx < grid; gx++) {
       double px = t.vis->x + (gx + 0.5) / grid * t.vis->w, py = t.vis->y + (gy + 0.5) / grid * t.vis->h;
-      if (!t.shows(px, py)) continue;  // cut off by a rounded clip: nothing of it to cover there
+      if (!showsOwn(px, py)) continue;  // cut off by a rounded clip: nothing of it to cover there
+      total++;
       bool any = false, hidden = false, maybe = false;
       for (size_t j : cand) {
         const Painted &c = m.nodes[j];
@@ -200,6 +210,7 @@ Coverage coverage(const Model &m, size_t i, int grid, const std::function<bool(s
       else translucent++;
     }
   }
+  if (total == 0) return out;
   out.opaque = double(opaque) / total;
   out.unknown = double(unknown) / total;
   out.translucent = double(translucent) / total;

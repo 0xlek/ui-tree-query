@@ -469,12 +469,31 @@ Json testIDs(const std::vector<size_t> &hosts, std::unordered_map<size_t, Json> 
     add(std::move(e), *id, status, frame);
   }
 
+  // Reading order: rows top to bottom (tops within kEps of the row's first are one row), left to
+  // right in a row. Rows are numbered first so the order is a strict weak ordering.
   std::stable_sort(entries.begin(), entries.end(), [](const Entry &a, const Entry &b) {
     if (a.frame.has_value() != b.frame.has_value()) return a.frame.has_value();
-    if (!a.frame) return false;
-    if (std::fabs(a.frame->y - b.frame->y) > kEps) return a.frame->y < b.frame->y;
-    return a.frame->x < b.frame->x;
+    return a.frame && a.frame->y < b.frame->y;
   });
+  std::vector<int> row(entries.size(), 0);
+  for (size_t k = 1, start = 0; k < entries.size(); k++) {
+    bool same = entries[k].frame && entries[start].frame && entries[k].frame->y - entries[start].frame->y <= kEps;
+    if (!same) start = k;
+    row[k] = same ? row[k - 1] : row[k - 1] + 1;
+  }
+  {
+    std::vector<size_t> order(entries.size());
+    for (size_t k = 0; k < order.size(); k++) order[k] = k;
+    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+      if (row[a] != row[b]) return row[a] < row[b];
+      if (!entries[a].frame || !entries[b].frame) return false;
+      return entries[a].frame->x < entries[b].frame->x;
+    });
+    std::vector<Entry> sorted;
+    sorted.reserve(entries.size());
+    for (size_t k : order) sorted.push_back(std::move(entries[k]));
+    entries = std::move(sorted);
+  }
   std::unordered_map<std::string, int> counts;
   for (auto &e : entries) counts[e.id]++;
   Json out = Json::array();
@@ -943,7 +962,16 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
     }
     if (top == 0 && left == 0 && bottom == 0 && right == 0) continue;
     layers::Box b = *lm.nodes[it->second].vis;
-    lm.nodes[it->second].hit = layers::Box{b.x - left, b.y - top, b.w + left + right, b.h + top + bottom};
+    layers::Box h{b.x - left, b.y - top, b.w + left + right, b.h + top + bottom};
+    // A clipping container (a scroll view) cuts the slop too: no touch beyond its edge reaches it.
+    for (long k = lm.nodes[it->second].parent; k >= 0; k = lm.nodes[(size_t)k].parent) {
+      const layers::Painted &a = lm.nodes[(size_t)k];
+      if (!a.node || !truthy(a.node->get("clips")) || !a.vis) continue;
+      double x0 = std::max(h.x, a.vis->x), y0 = std::max(h.y, a.vis->y);
+      double x1 = std::min(h.x + h.w, a.vis->x + a.vis->w), y1 = std::min(h.y + h.h, a.vis->y + a.vis->h);
+      h = layers::Box{x0, y0, std::max(0.0, x1 - x0), std::max(0.0, y1 - y0)};
+    }
+    lm.nodes[it->second].hit = h;
   }
   // The React host a native view belongs to: its own tag, or the nearest tagged ancestor's.
   auto hostOfView = [&](size_t v) -> long {
@@ -961,7 +989,7 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
       if (auto id = rn.get("testID")) d.set("testID", *id);
       if (auto t = rn.get("type")) d.set("type", *t);
       if (auto t = rn.get("tag")) d.set("tag", *t);
-      if (auto t = rn.get("text"); t && t->isStr() && !t->s.empty()) d.set("text", Json::string(t->s.substr(0, 60)));
+      if (auto t = rn.get("text"); t && t->isStr() && !t->s.empty()) d.set("text", Json::string(uitq::utf8Prefix(t->s, 60)));
       if (auto dv = rn.get("devOverlay")) d.set("devOverlay", *dv);
     } else if (auto id = p.node->get("testID")) {
       d.set("testID", *id);
@@ -1011,6 +1039,8 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
   // (none: not it nor its children; box-none: its children only; box-only: it, not its children).
   auto hittable = [&](size_t v) {
     if (!lm.nodes[v].touch || lm.nodes[v].passThrough) return false;
+    // iOS: a container with user interaction off (a screen mid-transition) takes its subviews out too.
+    for (long k = lm.nodes[v].parent; k >= 0; k = lm.nodes[(size_t)k].parent) if (!lm.nodes[(size_t)k].touch) return false;
     long h = hostOfView(v);
     if (h < 0) return true;
     std::string own = pointerEvents((size_t)h);
@@ -1773,7 +1803,7 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
         Json n = Json::object();
         if (auto id = reactNodes[i].get("testID")) n.set("testID", *id);
         if (auto ty = reactNodes[i].get("type")) n.set("type", *ty);
-        if (auto t = reactNodes[i].get("text"); t && t->isStr() && !t->s.empty()) n.set("text", Json::string(t->s.substr(0, 40)));
+        if (auto t = reactNodes[i].get("text"); t && t->isStr() && !t->s.empty()) n.set("text", Json::string(uitq::utf8Prefix(t->s, 40)));
         Json rel = Json::object();
         n.set("measuredOn", Json::string(textBody ? (isX ? "text lines (the letters' extent)" : "text (cap height to baseline)") : "layout box"));
         for (int k = 0; k < 3; k++) {
@@ -2061,7 +2091,7 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
           }
         };
         collect(i);
-        if (!content.empty()) e.set("contentText", Json::string(content.substr(0, 120)));
+        if (!content.empty()) e.set("contentText", Json::string(uitq::utf8Prefix(content, 120)));
       }
       auto label = str(at(rn, "props", "accessibilityLabel"));
       if (!label) label = str(at(rn, "props", "aria-label"));
@@ -2571,12 +2601,14 @@ uitq::Json uitq::buildQuery(const std::string &cmd, const Json &params, Json nat
 }
 
 extern "C" char *UiTreeQueryBuild(const char *cmd, const char *params, const char *native, const char *react, const char *error) {
-  std::string result = build(cmd ? cmd : "",
-                             Json::parse(params ? params : "{}"),
-                             Json::parse(native ? native : "null"),
-                             Json::parse(react ? react : "null"),
-                             error ? error : "")
-                           .dump();
+  std::string result;
+  try {
+    result = build(cmd ? cmd : "", Json::parse(params ? params : "{}"), Json::parse(native ? native : "null"), Json::parse(react ? react : "null"),
+                   error ? error : "")
+                 .dump();
+  } catch (...) {
+    result = "{\"error\":\"query failed\"}";  // never into the app (a JNI caller would abort)
+  }
   char *buf = static_cast<char *>(std::malloc(result.size() + 1));
   if (buf) std::memcpy(buf, result.c_str(), result.size() + 1);
   return buf;

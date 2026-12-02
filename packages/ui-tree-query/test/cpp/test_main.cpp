@@ -527,6 +527,35 @@ TEST(lines_lower_than_their_letters_cut_the_letters) {
   CHECK_EQ(str(at(find(*f.get("nodes"), "tf-normal"), {"verdict"})), "fits");  // lineHeight = fontSize is common and fine
 }
 
+TEST(review_fixes_round_avatar_coverage_slop_clip_and_disabled_ancestors) {
+  const char *press = R"(,"handlers":["onStartShouldSetResponder","onResponderGrant","onResponderRelease"])";
+  {  // An avatar's image (filling its round container) under an opaque sheet is covered, not 78 %.
+    std::string native = window(nv(20, 10, 10, 40, 40, R"(,"order":2,"clips":true,"style":{"radii":{"topLeft":20,"topRight":20,"bottomRight":20,"bottomLeft":20}})",
+                                   nv(21, 10, 10, 40, 40, R"(,"order":3,"contents":true)")) + "," +
+                                nv(30, 0, 0, 400, 800, R"(,"order":9,"backgroundColor":"#FFFFFFFF")"));
+    std::string r = react({fiber(-1, 3, nullptr, 0, "null"), fiber(0, 5, "RCTView", 20, R"({"testID":"avatar"})", arr4(10, 10, 40, 40)),
+                           fiber(1, 5, "RCTImageView", 21, R"({"testID":"avatar-img"})", arr4(10, 10, 40, 40)),
+                           fiber(0, 5, "RCTView", 30, R"({"testID":"sheet"})", arr4(0, 0, 400, 800))});
+    Json m = query("measure", R"({"visibleOnly":false})", native, r);
+    CHECK_EQ(str(at(find(*m.get("joined"), "avatar-img"), {"status"})), "covered");
+  }
+  {  // hitSlop does not reach past the scroll view that clips the row: a touch above it is the header's.
+    std::string native = window(nv(40, 0, 0, 400, 60, R"(,"order":2,"backgroundColor":"#EEEEEEFF")") + "," +
+                                nv(50, 0, 60, 400, 700, R"(,"order":3,"clips":true)", nv(51, 0, 60, 400, 44, R"(,"order":4)")));
+    std::string r = react({fiber(-1, 3, nullptr, 0, "null"), fiber(0, 5, "RCTView", 40, R"({"testID":"header"})", arr4(0, 0, 400, 60), press),
+                           fiber(0, 5, "RCTScrollView", 50, R"({"testID":"list"})", arr4(0, 60, 400, 700)),
+                           fiber(2, 5, "RCTView", 51, R"({"testID":"row","hitSlop":20})", arr4(0, 60, 400, 44), press)});
+    Json l = query("layers", R"({"at":{"x":200,"y":50}})", native, r);
+    CHECK_EQ(str(at(&l, {"touch", "receiver", "testID"})), "header");
+  }
+  {  // iOS: a container with user interaction off (mid-transition) takes its subviews out of touches.
+    std::string native = window(nv(60, 0, 0, 400, 800, R"(,"order":2,"touch":false)", nv(61, 100, 100, 100, 44, R"(,"order":3,"backgroundColor":"#3B5BFDFF")")));
+    std::string r = react({fiber(-1, 3, nullptr, 0, "null"), fiber(0, 5, "RCTView", 61, R"({"testID":"next"})", arr4(100, 100, 100, 44), press)});
+    Json l = query("layers", R"({"at":{"x":150,"y":120}})", native, r);
+    CHECK(at(&l, {"touch", "receiver"}) == nullptr);
+  }
+}
+
 TEST(layers_coverage_overlays_touch_and_z_conflicts) {
   // Screen 400x800. Content (10, white) holds a toast (30) drawn before the header (20), a button
   // (50), and two overlapping cards (60 with zIndex 2, 61 drawn later because of its native z).
@@ -2881,6 +2910,39 @@ TEST(perf_reports_a_blocked_js_thread) {
   bool found = false;
   for (auto &f : a.get("findings")->a) found = found || (str(f.get("rule")) == "js-blocked" && str(f.get("message")).find("2000 ms in 20 long tasks") != std::string::npos);
   CHECK(found);
+}
+
+TEST(perf_a_context_fan_out_seen_again_is_said_once) {
+  // finance-sample's cx screen: each bump renders 12 Readers and the Ticker through one context, and
+  // only one changes anything. Five bumps in five taps: one finding, seen in 5 interactions.
+  namespace pf = uitq::perf;
+  pf::Session s;
+  s.start = 0;
+  s.stop = 6000;
+  for (int k = 0; k < 5; k++) {
+    double t = 100 + k * 1000;
+    s.marks.push_back({t, "tap cx-bump", uint64_t(k + 1)});
+    pf::Commit c;
+    c.t0 = t + 20; c.t1 = t + 21; c.mountT = t + 30; c.source = 1;
+    c.mutations = {{16, 500, -1, "Paragraph", 1}};
+    s.commits.push_back(c);
+    pf::RenderCommit rc;
+    rc.t = t + 22;
+    for (int i = 0; i < 13; i++) {
+      pf::Render r;
+      r.type = i < 12 ? "Reader" : "Ticker";
+      r.cause = pf::CContext;
+      r.hosts = {i < 12 ? 100 + i : 500};
+      rc.renders.push_back(r);
+    }
+    s.renders.push_back(rc);
+  }
+  Json a = pf::analyze(s);
+  int n = 0;
+  std::string msg;
+  for (auto &f : a.get("findings")->a) if (str(f.get("rule")) == "context-fan-out") n++, msg = str(f.get("message"));
+  CHECK_EQ(n, 1);
+  CHECK(msg.find("Seen in 5 interactions") != std::string::npos);
 }
 
 TEST(perf_findings_after_a_restart_read_after_the_restart) {

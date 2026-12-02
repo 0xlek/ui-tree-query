@@ -438,7 +438,7 @@ Pacing pacing(const std::vector<Pt> &p, const Seg &s, const std::vector<double> 
     int expectedInGap = std::max(1, int(std::lround(gap / interval)) - 1);
     std::string cause;
     if (vs.empty()) cause = "unknown";
-    else if (inGap >= expectedInGap * 3 / 4) {
+    else if (inGap * 4 >= expectedInGap * 3) {
       // Frames ran and the value held. Not a stall when the motion is slower than what can change
       // between frames (a slow move on a pixel grid only changes every few frames), or when it
       // resumes calmly (a planned delay). A hitch resumes with a catch-up step.

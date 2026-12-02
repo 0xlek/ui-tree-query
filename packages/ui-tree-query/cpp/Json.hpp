@@ -44,4 +44,12 @@ struct JsonMember {
 
 inline void Json::push(Json value) { a.push_back(std::move(value)); }
 
+/// The first `max` bytes of UTF-8 text, cut back to a character boundary (never half a character).
+inline std::string utf8Prefix(const std::string &s, size_t max) {
+  if (s.size() <= max) return s;
+  size_t n = max;
+  while (n > 0 && (static_cast<unsigned char>(s[n]) & 0xC0) == 0x80) n--;
+  return s.substr(0, n);
+}
+
 } // namespace uitq

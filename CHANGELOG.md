@@ -3,6 +3,21 @@
 User-visible changes of @0xlek/ui-tree-query and @0xlek/ui-tree-query-cli, newest first. IDs refer to
 the canary.21 audit (A = bug, B = feature, C = gestures).
 
+## 0.1.0-canary.53
+
+Fixes from a review of the C++ core.
+- covered: shares are of what shows of an element; an image filling its round avatar under an
+  opaque sheet is "covered" (its cut-off corners no longer cap the share at 78 %).
+- touches: hitSlop stops at the edge of a clipping container (a scroll view); a container with
+  user interaction off (iOS: a screen mid-transition) takes its subviews out of touches.
+- trace: a single dropped frame is "frame-dropped", not a stall (integer rounding).
+- testids: the reading order is stable (rows, then left to right) for elements a fraction of a
+  point apart.
+- perf: a render record sharing its commit's time is paired with it; a context fan-out seen in
+  several interactions is said once ("Seen in N interactions").
+- Text cut for output never splits a character (emoji, CJK, Cyrillic); a query that fails returns
+  an error instead of reaching the app.
+
 ## 0.1.0-canary.52
 
 - perf's JS long-task probe: on iOS it runs on a user-interactive timer (a utility thread's sleeps

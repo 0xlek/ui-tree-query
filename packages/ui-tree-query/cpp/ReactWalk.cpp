@@ -167,12 +167,12 @@ std::string errorText(jsi::Runtime &rt, const jsi::Value *args, size_t count) {
       } else if (!args[i].isUndefined()) part = args[i].toString(rt).utf8(rt);
     } catch (...) {
     }
-    if (part.size() > 600) part.resize(600);
+    if (part.size() > 600) part = uitq::utf8Prefix(part, 600);
     size += part.size();
     parts.push_back(std::move(part));
   }
   std::string out = uitq::errorLine(uitq::consoleText(parts));
-  if (out.size() > 300) out = out.substr(0, 297) + "...";
+  if (out.size() > 300) out = uitq::utf8Prefix(out, 297) + "...";
   return out;
 }
 

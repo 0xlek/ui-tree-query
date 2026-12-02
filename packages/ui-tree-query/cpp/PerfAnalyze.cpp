@@ -330,7 +330,8 @@ Json analyze(const Session &s) {
   std::vector<Ev> evs;
   for (size_t i = 0; i < s.commits.size(); i++) evs.push_back({s.commits[i].t0, true, i});
   for (size_t i = 0; i < s.renders.size(); i++) evs.push_back({s.renders[i].t, false, i});
-  std::sort(evs.begin(), evs.end(), [](const Ev &a, const Ev &b) { return a.t < b.t; });
+  // A commit before its render record when they share a time (the record pairs with the commit before it).
+  std::stable_sort(evs.begin(), evs.end(), [](const Ev &a, const Ev &b) { return a.t != b.t ? a.t < b.t : a.commit && !b.commit; });
   enum Kind { None, Own, Animation, Frame };
   // By where the update started (even when no recorded component rendered: an animation wrapper
   // pushing values into React records only React Native's own components).
@@ -1133,6 +1134,7 @@ Json analyze(const Session &s) {
         Json ev = Json::object();
         ev.set("consumers", Json::number(ctx));
         ev.set("changedSomething", Json::number(useful));
+        ev.set("subject", Json::string(joinKeys(names, 5)));  // the same consumers again: said once, "seen in N interactions"
         push(finding("context-fan-out", "warning",
                      "one context change rendered " + std::to_string(ctx) + " consumers (" + joinKeys(names, 5) + ") and only " +
                          std::to_string(useful) + " changed anything: split the context, or select only what each consumer uses.",
