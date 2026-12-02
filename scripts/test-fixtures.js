@@ -80,9 +80,19 @@ function hits() {
   const e = el('stress-hits');
   return e && typeof e.text === 'string' ? e.text : '';
 }
+class Skip extends Error {}
+function crashScreen() {
+  const top = json('testids');
+  return top.result && (top.result.redBox || top.result.fatalError);
+}
 function open(mode) {
   const r = uitq('nav', `uitqstress://stress?m=${mode}`);
   assert(r.code === 0, `nav to ${mode}: ${r.out}`);
+  pause(500);
+  // The SWM bottom sheet's own crash when its screen mounts again (bug AB, iOS): a library bug, not
+  // uitq's; this mode needs a fresh app.
+  const fatal = crashScreen();
+  if (fatal && /bottom sheet detent/i.test(fatal.message || '')) throw new Skip('the bottom-sheet library crashed on remount (its bug AB, a RedBox); restart the app to run this mode');
   uitq('tap', 'stress-reset');
 }
 const want = (m) => !only.size || only.has(m);
@@ -218,6 +228,93 @@ const modes = {
     });
   },
 
+  vis() {
+    open('vis');
+    check('vis: SVG shapes measured in the canvas (viewBox 100x50 drawn 200x100) (L)', () => {
+      const r = rel('vs-rect', 'vs-svg-box');
+      near(r.x, 16, 1, 'vs-rect x'); near(r.y, 26, 1, 'vs-rect y'); near(r.w, 68, 1, 'vs-rect w'); near(r.h, 48, 1, 'vs-rect h');
+      const c = rel('vs-circle', 'vs-svg-box');
+      near(c.x, 108, 1, 'vs-circle x'); near(c.w, 64, 1, 'vs-circle w');
+      const d = rel('vs-diamond', 'vs-svg-box');
+      near(d.x, 85.9, 1, 'vs-diamond x'); near(d.w, 28.3, 1, 'vs-diamond w');
+    });
+    check('vis: a rounded clip draws about 13.5 % of the corner child (M)', () => {
+      const e = el('vs-corner');
+      assert(e.status === 'clipped', `status ${e.status}`);
+      near(e.drawnShare, 0.135, 0.02, 'drawn share');
+    });
+    if (platform === 'ios') {
+      check('vis: iOS says the blur filter is not drawn', () => {
+        const r = uitq('styles', '--testID', 'vs-blur', '--diffs');
+        assert(/filter/.test(r.out), r.out);
+      });
+    } else {
+      check('vis: Android says the iOS shadow props are not drawn (N)', () => {
+        const r = uitq('styles', '--testID', 'vs-shadow', '--diffs');
+        assert((r.out.match(/not drawn on Android/g) || []).length >= 4, r.out);
+      });
+    }
+  },
+
+  scr() {
+    open('scr');
+    check('scr: horizontal scroll to the end reaches its max', () => {
+      const r = uitq('scroll', 'sc-h', '--to', 'end');
+      const m = /now at ([\d.]+),[\d.]+ of max ([\d.]+),/.exec(r.out);
+      assert(r.code === 0 && m && Math.abs(Number(m[1]) - Number(m[2])) < 1, r.out);
+    });
+  },
+
+  stk() {
+    open('stk');
+    check('stk: rows under the sticky header refuse, the next row is tapped', () => {
+      uitq('scroll', 'stk-scroll', '--y', '200');
+      pause(400);
+      const r5 = uitq('tap', 'stk-row-5');
+      assert(r5.code === 0 && /row5:1/.test(hits()), `${r5.out} hits ${hits()}`);
+      assert(uitq('tap', 'stk-row-4').code !== 0, 'tap stk-row-4 under the header should refuse');
+    });
+  },
+
+  ax() {
+    open('ax');
+    check('ax: hidden from screen readers, with the reason (AD)', () => {
+      const aria = el('ax-aria');
+      assert(/aria-hidden/.test(String(aria.a11yHidden)), JSON.stringify(aria.a11yHidden));
+      const own = platform === 'ios' ? 'ax-h-btn' : 'ax-n-btn';
+      assert(el(own).a11yHidden, `${own} should be hidden from screen readers`);
+    });
+  },
+
+  dm() {
+    open('dm');
+    check('dm: text in the colour of the background under it is invisible-text; a clear contrast fits', () => {
+      assert(el('dm-same').fit.verdict === 'invisible-text', JSON.stringify(el('dm-same').fit));
+      assert(el('dm-near').fit.verdict === 'invisible-text', JSON.stringify(el('dm-near').fit));
+      assert(el('dm-far').fit.verdict === 'fits', JSON.stringify(el('dm-far').fit));
+    });
+  },
+
+  gest() {
+    open('gest');
+    check('gest: a single tap and a double tap', () => {
+      uitq('press', 'gs-taps');
+      pause(600);
+      uitq('press', 'gs-taps', '--taps', '2');
+      pause(600);
+      assert(/single:1/.test(hits()) && /double:1/.test(hits()), `hits ${hits()}`);
+    });
+    check('gest: a long press held 800 ms goes to gs-long, no conflict', () => {
+      const r = uitq('press', 'gs-long', '--hold', '800');
+      assert(r.code === 0 && /long:1/.test(hits()) && !/CONFLICT/.test(r.out), `${r.out} hits ${hits()}`);
+    });
+    check('gest: a pinch with both fingers on screen (K)', () => {
+      const r = uitq('pinch', 'gs-pinch', '--scale', '2');
+      pause(500);
+      assert(r.code === 0 && /pinchEnd/.test(hits()), `${r.out} hits ${hits()}`);
+    });
+  },
+
   lay() {
     open('lay');
     check('lay: align ly-grid, even spacing (P)', () => {
@@ -225,6 +322,31 @@ const modes = {
       assert(r.code === 0, r.out);
     });
   },
+  // Last: on iOS the sheet library can crash on remount (bug AB, a RedBox), which ends the run.
+  sheet() {
+    open('sheet');
+    check('sheet: no bottom-sheet internals in check at any detent (canary.66)', () => {
+      // iOS: the library crashes on remount once the percentage detent was used (bug AB, its own case in
+      // EXPECTED.md), so the routine run uses the point detent there.
+      for (const i of platform === 'ios' ? [1] : [1, 2]) {
+        uitq('tap', `sh-open-${i}`);
+        pause(900);
+        const r = uitq('check');
+        assert(!/BottomSheet(View|SurfaceView|ContentWrapperView|PortalHostView)\s/.test(r.out), `detent ${i}: ${r.out}`);
+      }
+      uitq('tap', 'sh-open-0');
+      pause(900);
+    });
+    check('sheet: the modal sheet\'s backdrop is a named touch-blocker', () => {
+      uitq('tap', 'sh-open-modal');
+      pause(1200);
+      const r = uitq('check');
+      uitq('tap', 'sm-close');
+      pause(900);
+      assert(/touch-blocker\s+\S+ (around|near) sm-content/.test(r.out), r.out);
+    });
+  },
+
 };
 
 (async () => {
@@ -235,9 +357,24 @@ const modes = {
   }
   for (const [m, fn] of Object.entries(modes)) {
     if (!want(m)) continue;
+    // A RedBox or fatal error screen over the app (a crash) makes every check meaningless: said once.
+    const fatal = crashScreen();
+    if (fatal && /bottom sheet detent/i.test(fatal.message || '')) {
+      console.log(`SKIP  ${platform}: ${m}: the bottom-sheet library's crash (bug AB) is over the app; restart the app`);
+      continue;
+    }
+    if (fatal) {
+      failures++;
+      console.log(`FAIL  ${platform}: ${m} not run: a crash screen is over the app (${fatal.message || fatal.title || 'RedBox'}); restart the app`);
+      continue;
+    }
     try {
       fn();
     } catch (e) {
+      if (e instanceof Skip) {
+        console.log(`SKIP  ${platform}: ${m}: ${e.message}`);
+        continue;
+      }
       failures++;
       console.log(`FAIL  ${platform}: ${m} could not run: ${e.message}`);
     }

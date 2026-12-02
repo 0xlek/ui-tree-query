@@ -24,6 +24,9 @@ cd ../.. && PORT=8348 node scripts/test-fixtures.js ios && PORT=8348 node script
 ```
 
 - The fixture app has no uitq in its `package.json`. `uitq run` injects it, which also exercises the zero-trace path.
+- Start from a freshly launched app (relaunch it between full runs).
+  - On iOS, the bottom-sheet library crashes when its screen mounts a second time (its bug AB, a RedBox). The sheet mode then reports SKIP, not FAIL. Run it first after a relaunch with `… test-fixtures.js ios sheet`.
+- Warning toasts are off in the fixture (`LogBox.ignoreAllLogs`); fatal errors still show. They cover the bottom rows, and uitq rightly refuses taps under them. For the LogBox cases, run it with `EXPO_PUBLIC_LOGBOX=1 uitq run …`.
 - Ground truth: every button calls `hit(name)`, and the `stress-hits` text shows the counters. A tap that uitq reports must also move the app's own counter.
 - `EXPECTED.md` lists all checks, including ones not yet automated: perf counts, startup cases, dark mode, font scale, RTL, the iOS remount crash.
 

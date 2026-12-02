@@ -3,7 +3,15 @@
 User-visible changes of @0xlek/ui-tree-query and @0xlek/ui-tree-query-cli, newest first. IDs refer to
 the canary.21 audit (A = bug, B = feature, C = gestures).
 
-## 0.1.0-canary.82
+## Unreleased
+
+- Regression suite, second batch: vis (SVG geometry, rounded clip, styles), scr, stk, ax, dm, gest,
+  sheet (29 checks on Android, 28 on iOS). A mode that opens under a crash screen is reported once;
+  the bottom-sheet library's own iOS remount crash (bug AB) is a SKIP with the reason.
+- The fixture runs without LogBox warning toasts (fatal errors still show; EXPO_PUBLIC_LOGBOX=1 for
+  the LogBox cases).
+
+## 0.1.0-canary.83
 
 - Android: a view skewed by React Native (skewX / skewY, applied through View.setAnimationMatrix) is
   measured where it is drawn: geo-skew 103.1 wide, not its unskewed 80. Frames, "transformed" and the
