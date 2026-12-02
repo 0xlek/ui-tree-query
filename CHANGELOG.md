@@ -3,6 +3,12 @@
 User-visible changes of @0xlek/ui-tree-query and @0xlek/ui-tree-query-cli, newest first. IDs refer to
 the canary.21 audit (A = bug, B = feature, C = gestures).
 
+## 0.1.0-canary.57
+
+- covered (iOS): a transparent layer that takes the touches is an overlay when it spans most of the
+  screen (60 %), not all of it: a modal sheet's scrim spans the app's body between its header and
+  the home indicator (83 % of a phone screen), and was missed.
+
 ## 0.1.0-canary.56
 
 - Android: canary.55's `intercept` touch takers are taken back (any library container overriding

@@ -586,8 +586,9 @@ TEST(a_transparent_scrim_that_takes_the_touches_is_an_overlay_and_a_redbox_is_na
     CHECK(found);
   }
   {  // iOS: UIKit's own hit test at the middle returns the library's host (box-none to React).
+    // As on the device: the host spans the app's body (0,111 390x699 of a 390x844 screen: 83 %).
     std::string host = window(nv(10, 0, 0, 400, 800, R"(,"order":2,"backgroundColor":"#F4F5F7FF")", rows) + "," +
-                              nv(20, 0, 0, 400, 800, R"(,"order":9,"nativeHit":true)", nv(21, 0, 600, 400, 200, R"(,"order":10,"backgroundColor":"#FFFFFFFF")")));
+                              nv(20, 0, 105, 400, 663, R"(,"order":9,"nativeHit":true)", nv(21, 0, 600, 400, 168, R"(,"order":10,"backgroundColor":"#FFFFFFFF")")));
     std::string rb = react({fiber(-1, 3, nullptr, 0, "null"), fiber(0, 5, "RCTView", 10, R"({"testID":"list"})", arr4(0, 0, 400, 800)),
                             fiber(1, 5, "RCTView", 11, R"({"testID":"sh-bg-row-2"})", arr4(0, 300, 400, 44), press),
                             fiber(1, 5, "RCTView", 12, R"({"testID":"sh-bg-row-3"})", arr4(0, 400, 400, 44), press),

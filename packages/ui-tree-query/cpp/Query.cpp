@@ -2324,11 +2324,13 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
           }
         }
       }
-      // Its outermost full-screen container that something painted below it (and outside it) lies under.
+      // Its outermost large container that something painted below it (and outside it) lies under.
+      // Most of the screen, not all of it: a sheet's scrim spans the app's body between its header
+      // and the home indicator (83 % of a phone screen).
       long catcher = -1;
       for (long k = first; k >= 0; k = lm.nodes[(size_t)k].parent) {
         const layers::Painted &p = lm.nodes[(size_t)k];
-        if (!p.vis || p.vis->area() < 0.9 * screenArea) continue;
+        if (!p.vis || p.vis->area() < 0.6 * screenArea) continue;
         bool over = false;
         for (size_t q : layers::stackAt(lm, cx, cy)) {
           if (q == (size_t)k || lm.inside((size_t)k, q) || lm.inside(q, (size_t)k) || !lm.nodes[q].paints()) continue;
