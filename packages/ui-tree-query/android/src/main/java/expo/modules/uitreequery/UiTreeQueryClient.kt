@@ -79,6 +79,42 @@ object UiTreeQueryClient {
         if (socket == null || !socket.send("{\"type\":\"perfChunk\",\"chunk\":$body}")) UiTreeQueryCore.perfResend()
       }
     }, "uitq-perf-send").apply { isDaemon = true; start() }
+    startJsProbe()
+  }
+
+  /** While perf records: one tiny job at a time on the JS thread, every 25 ms; how late it runs is how
+   *  long the JS thread was busy (a long task, with no commit to show for it). */
+  private val probeInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
+  @Volatile private var probeSentAt = 0.0
+  private fun startJsProbe() {
+    Thread({
+      while (true) {
+        try { Thread.sleep(25) } catch (_: InterruptedException) {}
+        val active = try { UiTreeQueryCore.perfActive() } catch (_: Throwable) { false }
+        if (!active) {
+          try { Thread.sleep(250) } catch (_: InterruptedException) {}
+          continue
+        }
+        // A job that never ran (its runtime was replaced by a reload) does not hold the probe up.
+        if (probeInFlight.get() && UiTreeQueryCore.perfNowMs() - probeSentAt > 10_000) probeInFlight.set(false)
+        if (!probeInFlight.compareAndSet(false, true)) continue
+        probeSentAt = UiTreeQueryCore.perfNowMs()
+        val runtime = appContext.get()?.runtime
+        if (runtime == null) {
+          probeInFlight.set(false)
+          continue
+        }
+        val sent = UiTreeQueryCore.perfNowMs()
+        try {
+          runtime.schedule {
+            try { UiTreeQueryCore.perfJsProbe(sent) } catch (_: Throwable) {}
+            probeInFlight.set(false)
+          }
+        } catch (_: Throwable) {
+          probeInFlight.set(false)
+        }
+      }
+    }, "uitq-js-probe").apply { isDaemon = true; start() }
   }
 
   /** start / stop / status / resume: on the JS thread (the render recorder lives in the JS runtime). */

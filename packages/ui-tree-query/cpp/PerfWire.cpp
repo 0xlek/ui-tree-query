@@ -188,6 +188,16 @@ Json toJson(const Chunk &c) {
   Json un = Json::array();
   for (auto id : c.unmarks) un.push(num(double(id)));
   o.set("unmarks", std::move(un));
+  if (!c.jsLags.empty()) {
+    Json jl = Json::array();
+    for (auto &l : c.jsLags) {
+      Json e = Json::array();
+      e.push(num(l.t));
+      e.push(num(l.ms));
+      jl.push(std::move(e));
+    }
+    o.set("jl", std::move(jl));
+  }
   Json rs = Json::array();
   for (auto &rc : c.renders) {
     Json e = Json::object();
@@ -251,6 +261,10 @@ Chunk chunkFromJson(const Json &o) {
   for (auto &e : getArr(o, "marks")) {
     if (!e.isArr() || e.a.size() < 3 || !e.a[0].isNum() || !e.a[1].isStr() || !e.a[2].isNum()) continue;
     c.marks.push_back({e.a[0].n, e.a[1].s, uint64_t(std::max(0.0, e.a[2].n))});
+  }
+  for (auto &e : getArr(o, "jl")) {
+    if (e.isArr() && e.a.size() >= 2 && e.a[0].isNum() && e.a[1].isNum() && e.a[1].n >= 0 && e.a[1].n < 600000 && c.jsLags.size() < 20000)
+      c.jsLags.push_back({e.a[0].n, e.a[1].n});
   }
   for (auto &e : getArr(o, "unmarks")) {
     if (e.isNum() && e.n >= 0) c.unmarks.push_back(uint64_t(e.n));
@@ -337,6 +351,7 @@ Session assemble(std::vector<Chunk> chunks, uint64_t *gaps) {
     for (auto &m : c.marks) {
       if (!unmarked.count(m.id)) s.marks.push_back({m.t + shift, m.what, m.id});
     }
+    for (auto &l : c.jsLags) s.jsLags.push_back({l.t + shift, l.ms});
     for (auto &[type, tags] : c.names) {
       for (int t : tags) s.names[t] = type;  // a later snapshot (after a restart) wins: tags are reused
     }

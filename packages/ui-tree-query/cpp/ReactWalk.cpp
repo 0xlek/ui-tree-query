@@ -5,6 +5,7 @@
 #include "ErrorMatch.hpp"
 #include "FiberWalk.hpp"
 #include "Json.hpp"
+#include "Perf.hpp"
 #include "Query.hpp"
 #include "UiTreeQueryCore.h"
 
@@ -274,6 +275,7 @@ extern "C" void *UiTreeQueryReactWalk(void *runtime, const char *cmd) {
     w->fabric = false;
   }
   w->ms = nowMs() - t0;
+  uitq::perf::toolSpan(uitq::perf::nowMs() - w->ms, uitq::perf::nowMs());
   return w;
 }
 
@@ -310,5 +312,8 @@ extern "C" char *UiTreeQueryReactAction(void *runtime, const char *params) {
   } catch (...) {
     return copyOut("{\"ok\":false,\"error\":\"params are not valid JSON\"}");
   }
-  return copyOut(uitq::react::action(*static_cast<jsi::Runtime *>(runtime), p));
+  double t0 = uitq::perf::nowMs();
+  char *out = copyOut(uitq::react::action(*static_cast<jsi::Runtime *>(runtime), p));
+  uitq::perf::toolSpan(t0, uitq::perf::nowMs());
+  return out;
 }

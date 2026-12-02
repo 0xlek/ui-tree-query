@@ -23,6 +23,7 @@ struct Chunk {
   std::vector<uint64_t> unmarks;
   std::vector<RenderCommit> renders;
   std::vector<Commit> commits;
+  std::vector<JsLag> jsLags;  // key "jl": [[t, ms], ...]
   ViewNames names;  // a key of its own: an older reader ignores it (never counted as renders)
 };
 

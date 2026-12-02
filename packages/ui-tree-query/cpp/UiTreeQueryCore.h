@@ -52,6 +52,12 @@ void UiTreeQueryPerfResend(void);
 unsigned long long UiTreeQueryPerfMark(const char *what);
 /// Takes back a mark (by the id UiTreeQueryPerfMark returned) whose action then failed.
 void UiTreeQueryPerfUnmark(unsigned long long id);
+/// Whether a perf recording runs (the JS-thread probe runs only then).
+int UiTreeQueryPerfActive(void);
+/// The recorder's clock (ms), for UiTreeQueryPerfJsProbe.
+double UiTreeQueryPerfNowMs(void);
+/// On the JS thread: a probe queued at sentMs ran now. Late by kJsLagMs or more, it records a long task.
+void UiTreeQueryPerfJsProbe(double sentMs);
 
 // FPS meter and recorder. Call UiTreeQueryFpsFrame once per hardware vsync callback with the
 // vsync timestamp in seconds and the wall clock in epoch milliseconds.

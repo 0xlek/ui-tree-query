@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <deque>
 #include <mutex>
 #include <memory>
 #include <unordered_set>
@@ -60,6 +61,33 @@ uint64_t mark(const std::string &what) {
   uint64_t id = (uint64_t(gProc) << 32) | ++gNextMark;
   gBatch.marks.push_back({t, what, id});
   return id;
+}
+
+namespace {
+std::mutex gToolMu;
+std::deque<std::pair<double, double>> gToolSpans;  // recent spans of uitq's own JS-thread work
+}  // namespace
+
+void toolSpan(double start, double end) {
+  if (!(end > start)) return;
+  std::lock_guard<std::mutex> lock(gToolMu);
+  gToolSpans.push_back({start, end});
+  while (gToolSpans.size() > 64) gToolSpans.pop_front();
+}
+
+void jsProbe(double sentMs) {
+  double now = nowMs();
+  double lag = now - sentMs;
+  if (!(lag >= kJsLagMs) || lag > 600000) return;
+  {
+    // uitq's own reads in that time are not the app's long task.
+    std::lock_guard<std::mutex> lock(gToolMu);
+    for (auto &[a, b] : gToolSpans) lag -= std::max(0.0, std::min(b, now) - std::max(a, sentMs));
+  }
+  if (lag < kJsLagMs) return;
+  std::lock_guard<std::mutex> lock(gMu);
+  if (!gActive || gBatch.jsLags.size() >= 5000) return;
+  gBatch.jsLags.push_back({sentMs, lag});
 }
 
 void unmark(uint64_t id) {
@@ -270,3 +298,6 @@ extern "C" unsigned long long UiTreeQueryPerfMark(const char *what) {
 }
 
 extern "C" void UiTreeQueryPerfUnmark(unsigned long long id) { uitq::perf::unmark(id); }
+extern "C" int UiTreeQueryPerfActive(void) { return uitq::perf::active() ? 1 : 0; }
+extern "C" double UiTreeQueryPerfNowMs(void) { return uitq::perf::nowMs(); }
+extern "C" void UiTreeQueryPerfJsProbe(double sentMs) { uitq::perf::jsProbe(sentMs); }

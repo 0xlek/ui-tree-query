@@ -2840,6 +2840,42 @@ TEST(perf_leaves_react_natives_logbox_surface_out) {
   }
 }
 
+TEST(perf_reports_a_blocked_js_thread) {
+  // finance-sample's an-jank: 20 busy-waits of 100 ms, every 250 ms, after the tap; no commit shows
+  // them. The JS-thread probe ran late each time.
+  namespace pf = uitq::perf;
+  pf::begin("j");
+  for (int i = 0; i < 3; i++) pf::jsProbe(pf::nowMs() - 100.0 * (i + 1));  // queued 100-300 ms ago: late
+  pf::jsProbe(pf::nowMs() - 5);  // on time: nothing
+  {  // late only because of uitq's own walk: not the app's long task
+    double now = pf::nowMs();
+    pf::toolSpan(now - 190, now - 10);
+    pf::jsProbe(now - 200);
+  }
+  pf::Batch b = pf::takeBatch();
+  pf::end();
+  CHECK_EQ(b.jsLags.size(), 3u);
+  // Over the wire, then the report.
+  pf::Chunk c;
+  c.session = "p-1"; c.tag = "t"; c.proc = 0; c.seq = 0; c.t0 = 0; c.t1 = 6000; c.wall = 1e12; c.begins = "start"; c.final = true; c.stopT = 6000;
+  c.marks = {{100, "tap an-jank", 1}, {5500, "tap an-burst", 2}};
+  for (int i = 0; i < 20; i++) c.jsLags.push_back({600 + 250.0 * i, 100});
+  pf::Chunk back = pf::chunkFromJson(Json::parse(pf::toJson(c).dump()));
+  CHECK_EQ(back.jsLags.size(), 20u);
+  pf::Session s = pf::assemble({back});
+  Json a = pf::analyze(s);
+  const Json *iv = a.get("interactions");
+  CHECK(iv && iv->a.size() == 2);
+  if (iv && iv->a.size() == 2) {
+    CHECK_EQ(num(iv->a[0].get("jsBlockedMs")), 2000);
+    CHECK_EQ(num(iv->a[0].get("jsLongTasks")), 20);
+    CHECK(iv->a[1].get("jsBlockedMs") == nullptr);
+  }
+  bool found = false;
+  for (auto &f : a.get("findings")->a) found = found || (str(f.get("rule")) == "js-blocked" && str(f.get("message")).find("2000 ms in 20 long tasks") != std::string::npos);
+  CHECK(found);
+}
+
 TEST(perf_findings_after_a_restart_read_after_the_restart) {
   namespace pf = uitq::perf;
   pf::Session s;

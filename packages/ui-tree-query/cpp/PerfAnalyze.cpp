@@ -762,8 +762,46 @@ Json analyze(const Session &s) {
     return m.component;
   };
 
+  // Long tasks on the JS thread (probes that ran late), merged where they overlap, by window: what
+  // blocked JS-driven animations, touches and React work, even with no commit to show for it.
+  struct Blocked { double ms = 0, longest = 0; int count = 0; };
+  std::vector<Blocked> blockedIn(windows.size());
+  {
+    std::vector<JsLag> lags = s.jsLags;
+    std::sort(lags.begin(), lags.end(), [](const JsLag &a, const JsLag &b) { return a.t < b.t; });
+    double curStart = 0, curEnd = -1;
+    auto close = [&]() {
+      if (curEnd <= curStart) return;
+      size_t w = timeWindow(curStart);
+      blockedIn[w].ms += curEnd - curStart;
+      blockedIn[w].longest = std::max(blockedIn[w].longest, curEnd - curStart);
+      blockedIn[w].count++;
+    };
+    for (auto &l : lags) {
+      if (l.t <= curEnd) curEnd = std::max(curEnd, l.t + l.ms);
+      else {
+        close();
+        curStart = l.t;
+        curEnd = l.t + l.ms;
+      }
+    }
+    close();
+  }
+
   for (size_t wi = 0; wi < windows.size(); wi++) {
     const Window &w = windows[wi];
+    if (const Blocked &b = blockedIn[wi]; b.count && (b.ms >= 200 || b.longest >= 100)) {
+      Json ev = Json::object();
+      ev.set("blockedMs", Json::number(r2(b.ms)));
+      ev.set("tasks", Json::number(b.count));
+      ev.set("longestMs", Json::number(r2(b.longest)));
+      push(finding("js-blocked", "warning",
+                   "the JS thread was blocked for " + std::to_string(int(std::lround(b.ms))) + " ms in " + std::to_string(b.count) +
+                       (b.count == 1 ? " long task" : " long tasks") + " (the longest " + std::to_string(int(std::lround(b.longest))) + " ms) " +
+                       during(w.label) + ": JS-driven animations, touches and React work wait meanwhile.",
+                   std::move(ev)),
+           wi);
+    }
     std::vector<const Commit *> commits, alsoHere;  // its own, and frames shared with a later interaction
     size_t sharedCommits = 0;
     for (size_t i = 0; i < s.commits.size(); i++) {
@@ -1409,6 +1447,10 @@ Json analyze(const Session &s) {
     iv.set("maxCommitMs", Json::number(r2(maxCommit)));
     iv.set("maxMountMs", Json::number(r2(maxMount)));
     iv.set("recordingMs", Json::number(r2(walkMs)));  // what recording the renders cost on the JS thread
+    if (blockedIn[wi].count) {
+      iv.set("jsBlockedMs", Json::number(r2(blockedIn[wi].ms)));
+      iv.set("jsLongTasks", Json::number(blockedIn[wi].count));
+    }
     iv.set("components", std::move(comps));
     interactions.push(std::move(iv));
   }

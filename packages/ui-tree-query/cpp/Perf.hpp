@@ -106,6 +106,11 @@ struct Restart {
 /// recorded render names: their component never rendered while recording).
 using ViewNames = std::vector<std::pair<std::string, std::vector<int>>>;
 
+// A stretch the JS thread was busy (a long task): a probe queued at t ran ms later.
+struct JsLag {
+  double t = 0, ms = 0;
+};
+
 struct Session {
   std::string tag;
   double start = 0, stop = -1;
@@ -114,6 +119,7 @@ struct Session {
   std::vector<RenderCommit> renders;
   std::vector<Commit> commits;
   std::vector<Restart> restarts;
+  std::vector<JsLag> jsLags;
   bool truncated = false;
   bool reloaded = false;  // recording could not resume after the app's JS runtime was replaced
   std::unordered_map<int, std::string> names;  // view tag -> the app component around it, when recording began (or resumed)
@@ -129,6 +135,13 @@ void setProc(uint32_t proc);
 uint64_t mark(const std::string &what);
 /// The mark a Fast Refresh (a hot update of the app's code) leaves: nothing before it continues into it.
 inline constexpr const char *kFastRefreshMark = "app code refreshed (Fast Refresh)";
+/// A probe the platform queued on the JS thread at sentMs (nowMs's clock) runs: a late one is a long task.
+void jsProbe(double sentMs);
+/// uitq's own work on the JS thread (a walk, an action, the render recorder) from start to end (nowMs's
+/// clock): not the app's, so a probe's lag leaves it out.
+void toolSpan(double start, double end);
+/// A JS-thread probe this late (or later) records a long task.
+inline constexpr double kJsLagMs = 50;
 /// Takes back a mark (its action then failed). A mark already taken by takeBatch is taken back in
 /// the next batch (its chunk then carries the id in `unmarks`).
 void unmark(uint64_t id);
@@ -138,12 +151,13 @@ void addNames(ViewNames &&names);
 
 /// What was recorded since the previous call: the next chunk's marks and renders.
 struct Batch {
+  std::vector<JsLag> jsLags;
   std::vector<Mark> marks;
   std::vector<uint64_t> unmarks;
   std::vector<RenderCommit> renders;
   ViewNames names;
   bool truncated = false;
-  bool empty() const { return marks.empty() && unmarks.empty() && renders.empty() && names.empty() && !truncated; }
+  bool empty() const { return marks.empty() && unmarks.empty() && renders.empty() && names.empty() && jsLags.empty() && !truncated; }
 };
 Batch takeBatch();
 void reset();

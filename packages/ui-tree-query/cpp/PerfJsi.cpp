@@ -441,6 +441,7 @@ class Recorder {
     // Only LogBox worked in this commit (its toast showing up in the app's root): not the app's.
     rc.devOnly = logBoxWorked && rc.renders.empty() && rc.origins.empty();
     rc.walkMs = nowMs() - t0;
+    toolSpan(t0, t0 + rc.walkMs);
     // Kept even when nothing rendered: its JS-thread time sits inside that commit's span to the screen.
     addRenders(std::move(rc));
   }

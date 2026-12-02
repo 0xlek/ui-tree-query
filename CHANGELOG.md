@@ -3,6 +3,14 @@
 User-visible changes of @0xlek/ui-tree-query and @0xlek/ui-tree-query-cli, newest first. IDs refer to
 the canary.21 audit (A = bug, B = feature, C = gestures).
 
+## 0.1.0-canary.50
+
+### perf
+- JS long tasks: while perf records, a probe queues a tiny job on the JS thread every 25 ms and
+  notes how late it runs (uitq's own reads left out). Each interaction reports `jsBlockedMs` and
+  `jsLongTasks`, and a `js-blocked` finding names a blocked JS thread ("the JS thread was blocked for
+  2000 ms in 20 long tasks during tap an-jank"), even when no commit shows it.
+
 ## 0.1.0-canary.49
 
 - Android SVG: a shape inside a transformed group in a scaled SVG (viewBox) is placed where it is

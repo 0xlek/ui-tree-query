@@ -318,6 +318,7 @@ void drainOnce() {
   c.wall = wallNow();
   c.truncated = truncated;
   c.marks = std::move(b.marks);
+  c.jsLags = std::move(b.jsLags);
   c.unmarks = std::move(b.unmarks);
   c.renders = std::move(b.renders);
   c.names = std::move(b.names);
@@ -422,6 +423,11 @@ extern "C" void UiTreeQueryPerfConfigure(const char *dir) {
 
 // JS thread: start / stop / status / resume.
 extern "C" char *UiTreeQueryPerfCommand(void *runtime, const char *params) {
+  // uitq's own JS-thread work (start's names snapshot): not a long task of the app's.
+  struct ToolTime {
+    double t0 = uitq::perf::nowMs();
+    ~ToolTime() { uitq::perf::toolSpan(t0, uitq::perf::nowMs()); }
+  } toolTime;
   Json p;
   try {
     p = Json::parse(params ? params : "{}");

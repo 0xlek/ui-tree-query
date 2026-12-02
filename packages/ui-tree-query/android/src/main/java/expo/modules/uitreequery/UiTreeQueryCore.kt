@@ -29,6 +29,12 @@ object UiTreeQueryCore {
   /** The mark's id, 0 when no recording runs. */
   external fun perfMark(what: String): Long
   external fun perfUnmark(id: Long)
+  /** Whether a perf recording runs (the JS-thread probe runs only then). */
+  external fun perfActive(): Boolean
+  /** The recorder's clock (ms), for perfJsProbe. */
+  external fun perfNowMs(): Double
+  /** On the JS thread: a probe queued at sentMs ran now (late: a long task). */
+  external fun perfJsProbe(sentMs: Double)
   external fun reactWalkMs(walk: Long): Double
   external fun reactWalkFree(walk: Long)
   private external fun buildWalk(cmd: ByteArray, params: ByteArray, native: ByteArray, walk: Long, error: ByteArray): ByteArray?

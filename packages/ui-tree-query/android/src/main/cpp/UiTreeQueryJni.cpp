@@ -94,6 +94,14 @@ extern "C" JNIEXPORT jlong JNICALL Java_expo_modules_uitreequery_UiTreeQueryCore
   return jlong(id);
 }
 
+extern "C" JNIEXPORT jboolean JNICALL Java_expo_modules_uitreequery_UiTreeQueryCore_perfActive(JNIEnv *, jobject) {
+  return UiTreeQueryPerfActive() ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT jdouble JNICALL Java_expo_modules_uitreequery_UiTreeQueryCore_perfNowMs(JNIEnv *, jobject) { return UiTreeQueryPerfNowMs(); }
+
+extern "C" JNIEXPORT void JNICALL Java_expo_modules_uitreequery_UiTreeQueryCore_perfJsProbe(JNIEnv *, jobject, jdouble sent) { UiTreeQueryPerfJsProbe(sent); }
+
 extern "C" JNIEXPORT jdouble JNICALL Java_expo_modules_uitreequery_UiTreeQueryCore_reactWalkMs(JNIEnv *, jobject, jlong walk) {
   return UiTreeQueryReactWalkMs(reinterpret_cast<void *>(walk));
 }

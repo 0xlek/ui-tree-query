@@ -1116,6 +1116,8 @@ async function main() {
         await showButton();
         const tap2 = cli('tap', 'press-direct');
         await sleep(500);
+        const tapBlock = cli('tap', 'block-js');
+        await sleep(700);
         const rStop = cli('perf', 'stop', '--json');
         const rDump = cli('perf', 'dump', session || 'none', '--json');
         await run(platform, 'scroll', { testID: 'main', to: 'start' });
@@ -1137,6 +1139,11 @@ async function main() {
           assert.ok(after.reactCommits >= 1 && (after.mutations.update || 0) >= 1, JSON.stringify(after));
           // React renders are recorded after the restart too (the recorder is installed once React is).
           assert.ok(after.renders >= 1 && after.components.some((c) => c.causes.state), JSON.stringify(after.components));
+          // 300 ms of blocked JS with no commit: the long-task probe saw it.
+          assert.equal(tapBlock.code, 0, tapBlock.out);
+          const blocked = rep.interactions.filter((i) => i.label === 'tap block-js').pop();
+          assert.ok(blocked && blocked.jsBlockedMs >= 200 && blocked.jsBlockedMs <= 450, JSON.stringify(blocked));
+          assert.ok((rep.findings || []).some((f) => f.rule === 'js-blocked'), JSON.stringify((rep.findings || []).map((f) => f.rule)));
           const again = JSON.parse(rDump.out).result;  // the stored session, read again
           assert.equal(again.interactions.length, rep.interactions.length);
         });
