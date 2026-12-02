@@ -403,7 +403,8 @@ static void perfListRowsAreTheAppsMounts() {
     var rowCell = mk(0, Cell, {}, { _debugOwner: vl }); var row = mk(0, named('Row'), {}, { _debugOwner: lists });
     link(rowCell, link(row, host('RCTView', 90, {})));
     var logbox = mk(0, named('LogBoxInspectorContainer'), {}); link(logbox, link(mk(0, named('LogBoxButton'), {}), host('RCTView', 99, {})));
-    link(vl, keptCell, cell, rowCell); vlOld.child = oldCell;
+    var spacer = mk(11, named('View'), {}, { _debugOwner: vl }); spacer.child = host('RCTView', 85, {});  // the list's tail spacer
+    link(vl, keptCell, cell, rowCell, spacer); vlOld.child = oldCell;
     link(lists, vl, logbox); listsOld.child = vlOld;
     var root = mk(3, null, null); var rootOld = mk(3, null, null); root.alternate = rootOld; root.child = lists; rootOld.child = listsOld;
     var fiberRoot = { current: root };
@@ -441,6 +442,30 @@ static void perfMarksAFastRefresh() {
   CHECK(e.num("refreshes") == 2);
   uitq::perf::Batch s = uitq::perf::takeBatch();
   CHECK(s.marks.size() == 1 && s.marks[0].what == uitq::perf::kFastRefreshMark);
+  uitq::perf::end();
+}
+
+static void perfMarksReactNativesLogBoxSurface() {
+  // React Native renders its LogBox inspector as a surface of its own, in an AppContainer with
+  // internal_excludeLogBox; the app's AppContainer has none.
+  Env e;
+  e.eval(R"JS(
+    var hook = { onCommitFiberRoot: function () {} }; globalThis.__REACT_DEVTOOLS_GLOBAL_HOOK__ = hook;
+    function mk(tag, type, props, extra) { var f = fiber(tag, type, props); f.flags = 0; if (extra) for (var k in extra) f[k] = extra[k]; return f; }
+    function named(n) { var f = function () {}; f.displayName = n; return f; }
+    function rootWith(props) {
+      var app = mk(0, named('AppContainer'), props); link(app, host('RCTView', 5, {}));
+      var root = mk(3, null, null); root.alternate = mk(3, null, null); root.child = app; return { current: root };
+    }
+    var logbox = rootWith({ internal_excludeLogBox: true }), appRoot = rootWith({ internal_excludeLogBox: false });
+  )JS");
+  uitq::perf::begin("x");
+  CHECK(uitq::perf::installJsi(*e.rt));
+  uitq::perf::setOn(*e.rt, true);
+  e.eval("hook.onCommitFiberRoot(1, logbox); hook.onCommitFiberRoot(1, appRoot);");
+  uitq::perf::Batch s = uitq::perf::takeBatch();
+  CHECK(s.renders.size() == 2);
+  if (s.renders.size() == 2) CHECK(s.renders[0].dev && !s.renders[1].dev);
   uitq::perf::end();
 }
 
@@ -520,7 +545,7 @@ int main() {
   T tests[] = {{"missing_hook", missingHook}, {"roots_from_commits", rootsFromCommits}, {"preorder_shapes", preorderShapes},
                {"hostile_objects", hostileObjects}, {"broken_hook", brokenHook}, {"caps", caps},
                {"app_getters_and_data", appGettersAndData}, {"press_state_only_when_needed", pressStateOnlyWhenNeeded},
-               {"handlers_past_the_props_cap", handlersPastThePropsCap}, {"tap_uses_the_committed_fiber", tapUsesTheCommittedFiber}, {"tap_refusals", tapRefusals}, {"route_state", routeState}, {"perf_records_why_components_rendered", perfRecordsWhyComponentsRendered}, {"perf_memo_is_one_render", perfMemoIsOneRender}, {"perf_list_rows_are_the_apps_mounts", perfListRowsAreTheAppsMounts}, {"perf_marks_a_fast_refresh", perfMarksAFastRefresh}, {"perf_names_the_views_on_screen", perfNamesTheViewsOnScreen}};
+               {"handlers_past_the_props_cap", handlersPastThePropsCap}, {"tap_uses_the_committed_fiber", tapUsesTheCommittedFiber}, {"tap_refusals", tapRefusals}, {"route_state", routeState}, {"perf_records_why_components_rendered", perfRecordsWhyComponentsRendered}, {"perf_memo_is_one_render", perfMemoIsOneRender}, {"perf_list_rows_are_the_apps_mounts", perfListRowsAreTheAppsMounts}, {"perf_marks_a_fast_refresh", perfMarksAFastRefresh}, {"perf_marks_react_natives_logbox_surface", perfMarksReactNativesLogBoxSurface}, {"perf_names_the_views_on_screen", perfNamesTheViewsOnScreen}};
   for (auto &t : tests) {
     int before = failures;
     try {

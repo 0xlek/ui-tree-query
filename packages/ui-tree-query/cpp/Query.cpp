@@ -2176,9 +2176,17 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
         d.set("drawnOverContent", Json::number(std::round(double(n) / (g * g) * 1000) / 1000));
         // Does a touch in the middle of the screen land on the overlay (or something inside it)?
         bool blocks = false;
+        // Inside it natively, or in React's tree (Fabric's native views need not nest like React's: a
+        // Modal's card is not a native child of its backdrop).
+        auto reactInside = [&](size_t outer, size_t inner) {
+          long ho = hostOfView(outer);
+          if (ho < 0) return false;
+          for (long h = hostOfView(inner); h >= 0; h = hostParent[(size_t)h]) if (h == ho) return true;
+          return false;
+        };
         for (size_t w : layers::stackAt(lm, lm.screen->w / 2, lm.screen->h / 2)) {
           if (!hittable(w)) continue;
-          blocks = w == v || lm.inside(v, w);
+          blocks = w == v || lm.inside(v, w) || reactInside(v, w);
           break;
         }
         d.set("blocksTouches", Json::boolean(blocks));

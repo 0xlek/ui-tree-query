@@ -195,6 +195,7 @@ Json toJson(const Chunk &c) {
     e.set("sf", num(rc.surface));
     e.set("w", num(rc.walkMs));
     if (rc.truncated) e.set("x", Json::boolean(true));
+    if (rc.dev) e.set("dv", Json::boolean(true));
     if (!rc.origins.empty()) {
       Json og = Json::array();
       for (auto &x : rc.origins) og.push(Json::string(x));
@@ -255,6 +256,7 @@ Chunk chunkFromJson(const Json &o) {
     rc.surface = int(getNum(e, "sf", -1));
     rc.walkMs = getNum(e, "w");
     rc.truncated = getBool(e, "x");
+    rc.dev = getBool(e, "dv");
     for (auto &x : getArr(e, "o")) {
       if (x.isStr()) rc.origins.push_back(x.s);
     }

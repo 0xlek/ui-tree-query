@@ -39,7 +39,7 @@ const char *kRoots =
 struct Ids {
   jsi::PropNameID tag, child, sibling, alternate, flags, memoizedProps, memoizedState, next, queue, dependencies, firstContext,
       memoizedValue, type, displayName, name, render, stateNode, canonical, nativeTag, actualDuration, selfBaseDuration, current, debugOwner, containerInfo,
-      containerTag;
+      containerTag, excludeLogBox;
   explicit Ids(jsi::Runtime &rt)
       : tag(jsi::PropNameID::forAscii(rt, "tag")), child(jsi::PropNameID::forAscii(rt, "child")),
         sibling(jsi::PropNameID::forAscii(rt, "sibling")), alternate(jsi::PropNameID::forAscii(rt, "alternate")),
@@ -53,7 +53,8 @@ struct Ids {
         nativeTag(jsi::PropNameID::forAscii(rt, "nativeTag")), actualDuration(jsi::PropNameID::forAscii(rt, "actualDuration")),
         selfBaseDuration(jsi::PropNameID::forAscii(rt, "selfBaseDuration")),
         current(jsi::PropNameID::forAscii(rt, "current")), debugOwner(jsi::PropNameID::forAscii(rt, "_debugOwner")),
-        containerInfo(jsi::PropNameID::forAscii(rt, "containerInfo")), containerTag(jsi::PropNameID::forAscii(rt, "containerTag")) {}
+        containerInfo(jsi::PropNameID::forAscii(rt, "containerInfo")), containerTag(jsi::PropNameID::forAscii(rt, "containerTag")),
+        excludeLogBox(jsi::PropNameID::forAscii(rt, "internal_excludeLogBox")) {}
 };
 
 class Recorder {
@@ -250,6 +251,13 @@ class Recorder {
     return false;
   }
 
+  // A View with nothing inside (a list's spacer, which VirtualizedList itself remounts as it scrolls).
+  bool emptyView(const jsi::Value &f) {
+    if (name(read(f, n_.type)) != "View") return false;
+    jsi::Value h = read(f, n_.child);
+    return !h.isObject() || (num(read(h, n_.tag)) == 5 && !read(h, n_.child).isObject() && !read(h, n_.sibling).isObject());
+  }
+
   void commit(const jsi::Value &fiberRoot) {
     double t0 = nowMs();
     RenderCommit rc;
@@ -294,6 +302,11 @@ class Recorder {
         if (type.empty()) type = "Anonymous";
         // React Native's dev-only LogBox (its inspector opens over the app on an error): not the app's.
         if (type.rfind("LogBox", 0) == 0) continue;
+        // React Native renders its LogBox surface in an AppContainer that leaves LogBox out of itself.
+        if (type == "AppContainer") {
+          jsi::Value ex = read(read(f, n_.memoizedProps), n_.excludeLogBox);
+          if (ex.isBool() && ex.getBool()) rc.dev = true;
+        }
         // React Native's own components are passed through: their renders belong to the app's
         // component around them (which is what rendered them).
         composite = !isBuiltinComponent(type);
@@ -354,7 +367,7 @@ class Recorder {
           covered = true;
         }
         owner = type;
-      } else if (!alt.isObject() && isComposite(kind) && kind != 14 && !covered && !hasOwnComponent(f)) {
+      } else if (!alt.isObject() && isComposite(kind) && kind != 14 && !covered && !hasOwnComponent(f) && !emptyView(f)) {
         // React Native's own components mounting with nothing of the app's inside (a list's new
         // rows: CellRenderer > Pressable > Text from renderItem): noted as a mount of the app
         // component whose render function made them, so a list's windowing is not "0 renders".

@@ -3,6 +3,19 @@
 User-visible changes of @0xlek/ui-tree-query and @0xlek/ui-tree-query-cli, newest first. IDs refer to
 the canary.21 audit (A = bug, B = feature, C = gestures).
 
+## 0.1.0-canary.41
+
+### perf
+- A list's spacer (an empty View VirtualizedList remounts as it scrolls) is no longer counted as
+  one more row mount per commit.
+- React Native's LogBox inspector surface (a root of its own, in dev) is left out: its commits and
+  mutations no longer land in the action that raised the error.
+
+### covered
+- An overlay whose middle holds its own content in React's tree (a transparent Modal's backdrop
+  around its card) takes the touches: no longer "lets touches through" when Fabric does not nest
+  the card's native view inside the backdrop's.
+
 ## 0.1.0-canary.40
 
 ### touches

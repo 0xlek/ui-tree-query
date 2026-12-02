@@ -222,6 +222,16 @@ std::string causeText(const Agg &a) {
 } // namespace
 
 Json analyze(const Session &s) {
+  // React Native's dev-only LogBox surface (its error inspector, a root of its own): left out.
+  std::set<int> devSurfaces;
+  for (auto &rc : s.renders) if (rc.dev && rc.surface >= 0) devSurfaces.insert(rc.surface);
+  if (!devSurfaces.empty()) {
+    Session app = s;
+    app.commits.erase(std::remove_if(app.commits.begin(), app.commits.end(), [&](const Commit &c) { return devSurfaces.count(c.surface) > 0; }), app.commits.end());
+    app.renders.erase(std::remove_if(app.renders.begin(), app.renders.end(), [&](const RenderCommit &rc) { return rc.dev || devSurfaces.count(rc.surface) > 0; }), app.renders.end());
+    for (auto &rc : app.renders) rc.dev = false;
+    return analyze(app);
+  }
   Json out = Json::object();
   out.set("tag", Json::string(s.tag));
   double stop = s.stop >= s.start ? s.stop : s.start;

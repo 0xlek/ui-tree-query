@@ -412,6 +412,23 @@ TEST(query_fit_verdicts) {
   CHECK(!find(*sq.get("nodes"), "wrap") && !find(*sq.get("nodes"), "gone") && find(*sq.get("nodes"), "shrunk"));
 }
 
+TEST(a_modal_backdrop_whose_card_takes_the_middle_takes_the_touches) {
+  // finance-sample's transparent Modal (iOS): md-backdrop (40, 30 % ink) over the screen, md-card (41)
+  // in its middle. Natively the card is not inside the backdrop (Fabric need not nest native views as
+  // React does); in React's tree it is: a touch at the middle stays in the Modal.
+  std::string native = window(nv(10, 0, 0, 400, 800, R"(,"order":2,"backgroundColor":"#FFFFFFFF")") + "," +
+                              nv(40, 0, 0, 400, 800, R"(,"order":8,"backgroundColor":"#0000004D")") + "," +
+                              nv(41, 80, 330, 240, 140, R"(,"order":9,"backgroundColor":"#FFFFFFFF")"));
+  std::string r = react({fiber(-1, 3, nullptr, 0, "null"),
+                         fiber(0, 5, "RCTView", 10, R"({"testID":"content"})", arr4(0, 0, 400, 800)),
+                         fiber(0, 5, "RCTView", 40, R"({"testID":"md-backdrop"})", arr4(0, 0, 400, 800)),
+                         fiber(2, 5, "RCTView", 41, R"({"testID":"md-card"})", arr4(80, 330, 240, 140))});
+  Json c = query("covered", R"({"min":0})", native, r);
+  const Json *ov = nullptr;
+  for (auto &o : c.get("overlays")->a) if (str(o.get("testID")) == "md-backdrop") ov = &o;
+  CHECK(ov && ov->get("blocksTouches")->b);
+}
+
 TEST(layers_coverage_overlays_touch_and_z_conflicts) {
   // Screen 400x800. Content (10, white) holds a toast (30) drawn before the header (20), a button
   // (50), and two overlapping cards (60 with zIndex 2, 61 drawn later because of its native z).
@@ -1719,6 +1736,14 @@ TEST(perf_wire_carries_the_names_of_the_views_on_screen) {
   pf::Chunk back = pf::chunkFromJson(Json::parse(pf::toJson(c).dump()));
   CHECK(back.names == c.names);
   CHECK(back.renders.empty());  // a key of their own: never renders
+  {  // LogBox's surface flag survives the wire
+    pf::Chunk d = c;
+    pf::RenderCommit rc;
+    rc.t = 5; rc.surface = 21; rc.dev = true;
+    d.renders = {rc, pf::RenderCommit{}};
+    pf::Chunk db = pf::chunkFromJson(Json::parse(pf::toJson(d).dump()));
+    CHECK(db.renders.size() == 2 && db.renders[0].dev && !db.renders[1].dev);
+  }
   // After a restart the new process's snapshot wins (tags are reused).
   pf::Chunk r = c;
   r.proc = 1; r.seq = 0; r.wall = 1e12 + 2000;
@@ -2647,6 +2672,36 @@ TEST(perf_a_burst_beside_an_endless_loop_shares_its_frames) {
     CHECK_EQ(num(iv->a[1].get("commits")), 35);  // its own commit and its 34 frames
     CHECK_EQ(num(iv->a[1].get("sharedCommits")), 34);
     CHECK(num(iv->a[0].get("commits")) > 250);
+  }
+}
+
+TEST(perf_leaves_react_natives_logbox_surface_out) {
+  // finance-sample's st-arm throws into an error boundary; in dev React Native opens LogBox's
+  // inspector on a surface of its own (21): its commits and 80 creates are not the tap's.
+  namespace pf = uitq::perf;
+  pf::Session s;
+  s.start = 0;
+  s.stop = 2000;
+  s.marks = {{100, "tap st-arm", 1}};
+  pf::Commit own;
+  own.t0 = 150; own.t1 = 151; own.mountT = 160; own.source = 1; own.surface = 11;
+  own.mutations = {{16, 40, -1, "Paragraph", 1}};
+  s.commits.push_back(own);
+  for (int i = 0; i < 8; i++) {
+    pf::Commit lb;
+    lb.t0 = 300 + i * 40; lb.t1 = lb.t0 + 1; lb.mountT = lb.t0 + 9; lb.source = 1; lb.surface = 21;
+    for (int k = 0; k < 10; k++) lb.mutations.push_back({1, 1000 + i * 10 + k, -1, "View", 0});
+    s.commits.push_back(lb);
+    pf::RenderCommit rc;
+    rc.t = lb.t0 + 1; rc.surface = 21; rc.dev = true;
+    s.renders.push_back(rc);
+  }
+  Json a = pf::analyze(s);
+  const Json *iv = a.get("interactions");
+  CHECK(iv && iv->a.size() == 1);
+  if (iv && iv->a.size() == 1) {
+    CHECK_EQ(num(iv->a[0].get("commits")), 1);
+    CHECK(at(&iv->a[0], {"mutations", "create"}) == nullptr);
   }
 }
 
