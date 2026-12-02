@@ -3,6 +3,13 @@
 User-visible changes of @0xlek/ui-tree-query and @0xlek/ui-tree-query-cli, newest first. IDs refer to
 the canary.21 audit (A = bug, B = feature, C = gestures).
 
+## 0.1.0-canary.42
+
+### perf
+- LogBox, again: its surface is found from its root on every commit (canary.41 looked for it only
+  where a commit changed, and LogBox's changes are deep inside), and a commit where only LogBox's
+  toast rendered in the app's own root is left out with its mutations.
+
 ## 0.1.0-canary.41
 
 ### perf

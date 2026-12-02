@@ -268,6 +268,20 @@ class Recorder {
       int tag = ci.isNumber() ? num(ci) : num(read(ci, n_.containerTag));
       if (tag >= 0) rc.surface = tag;
     }
+    // React Native renders its LogBox surface (a root of its own) in an AppContainer that leaves LogBox
+    // out of itself: found near the root, whatever this commit changed (it changes deep inside).
+    {
+      jsi::Value x = read(read(fiberRoot, n_.current), n_.child);
+      for (int depth = 0; x.isObject() && depth < 12; depth++) {
+        if (isComposite(num(read(x, n_.tag))) && name(read(x, n_.type)) == "AppContainer") {
+          jsi::Value ex = read(read(x, n_.memoizedProps), n_.excludeLogBox);
+          rc.dev = ex.isBool() && ex.getBool();
+          break;
+        }
+        x = read(x, n_.child);
+      }
+    }
+    bool logBoxWorked = false;  // a LogBox component (its toast inside the app's root) rendered
     // covered: an app component around it noted a render or mount in this commit (its views are that one's).
     struct Entry { jsi::Value fiber; std::string owner; int parent; bool memo; bool work; bool covered; };
     std::vector<Entry> stack;
@@ -301,11 +315,9 @@ class Recorder {
         type = name(read(f, n_.type));
         if (type.empty()) type = "Anonymous";
         // React Native's dev-only LogBox (its inspector opens over the app on an error): not the app's.
-        if (type.rfind("LogBox", 0) == 0) continue;
-        // React Native renders its LogBox surface in an AppContainer that leaves LogBox out of itself.
-        if (type == "AppContainer") {
-          jsi::Value ex = read(read(f, n_.memoizedProps), n_.excludeLogBox);
-          if (ex.isBool() && ex.getBool()) rc.dev = true;
+        if (type.rfind("LogBox", 0) == 0) {
+          if (!alt.isObject() || (num(read(f, n_.flags), 0) & 1)) logBoxWorked = true;
+          continue;
         }
         // React Native's own components are passed through: their renders belong to the app's
         // component around them (which is what rendered them).
@@ -404,6 +416,8 @@ class Recorder {
       }
       for (size_t i = kids.size(); i-- > 0;) stack.push_back({std::move(kids[i]), owner, parent, memo, work, covered});
     }
+    // Only LogBox worked in this commit (its toast showing up in the app's root): not the app's.
+    rc.devOnly = logBoxWorked && rc.renders.empty() && rc.origins.empty();
     rc.walkMs = nowMs() - t0;
     // Kept even when nothing rendered: its JS-thread time sits inside that commit's span to the screen.
     addRenders(std::move(rc));

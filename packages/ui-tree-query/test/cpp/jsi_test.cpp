@@ -458,14 +458,24 @@ static void perfMarksReactNativesLogBoxSurface() {
       var root = mk(3, null, null); root.alternate = mk(3, null, null); root.child = app; return { current: root };
     }
     var logbox = rootWith({ internal_excludeLogBox: true }), appRoot = rootWith({ internal_excludeLogBox: false });
+    // The LogBox root again, changed deep inside only: the walk stops at the root (same child).
+    var deep = rootWith({ internal_excludeLogBox: true }); deep.current.alternate.child = deep.current.child;
+    // The app's root where only LogBox's toast mounted.
+    var toastApp = mk(0, named('AppContainer'), {}), toastOld = mk(0, toastApp.type, {}); toastApp.alternate = toastOld;
+    link(toastApp, mk(0, named('LogBoxNotificationContainer'), {}));
+    var toastRoot = mk(3, null, null); toastRoot.alternate = mk(3, null, null); toastRoot.child = toastApp; toastRoot.alternate.child = toastOld;
+    var toast = { current: toastRoot };
   )JS");
   uitq::perf::begin("x");
   CHECK(uitq::perf::installJsi(*e.rt));
   uitq::perf::setOn(*e.rt, true);
-  e.eval("hook.onCommitFiberRoot(1, logbox); hook.onCommitFiberRoot(1, appRoot);");
+  e.eval("hook.onCommitFiberRoot(1, logbox); hook.onCommitFiberRoot(1, appRoot); hook.onCommitFiberRoot(1, deep); hook.onCommitFiberRoot(1, toast);");
   uitq::perf::Batch s = uitq::perf::takeBatch();
-  CHECK(s.renders.size() == 2);
-  if (s.renders.size() == 2) CHECK(s.renders[0].dev && !s.renders[1].dev);
+  CHECK(s.renders.size() == 4);
+  if (s.renders.size() == 4) {
+    CHECK(s.renders[0].dev && !s.renders[1].dev && s.renders[2].dev && !s.renders[3].dev);
+    CHECK(!s.renders[1].devOnly && s.renders[3].devOnly);
+  }
   uitq::perf::end();
 }
 

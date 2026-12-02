@@ -1740,9 +1740,11 @@ TEST(perf_wire_carries_the_names_of_the_views_on_screen) {
     pf::Chunk d = c;
     pf::RenderCommit rc;
     rc.t = 5; rc.surface = 21; rc.dev = true;
-    d.renders = {rc, pf::RenderCommit{}};
+    pf::RenderCommit only;
+    only.devOnly = true;
+    d.renders = {rc, pf::RenderCommit{}, only};
     pf::Chunk db = pf::chunkFromJson(Json::parse(pf::toJson(d).dump()));
-    CHECK(db.renders.size() == 2 && db.renders[0].dev && !db.renders[1].dev);
+    CHECK(db.renders.size() == 3 && db.renders[0].dev && !db.renders[1].dev && db.renders[2].devOnly && !db.renders[0].devOnly);
   }
   // After a restart the new process's snapshot wins (tags are reused).
   pf::Chunk r = c;
@@ -2696,6 +2698,16 @@ TEST(perf_leaves_react_natives_logbox_surface_out) {
     rc.t = lb.t0 + 1; rc.surface = 21; rc.dev = true;
     s.renders.push_back(rc);
   }
+  // LogBox's toast mounting in the app's own root (surface 11): a React commit only LogBox rendered in.
+  pf::Commit toast;
+  toast.t0 = 200; toast.t1 = 201; toast.mountT = 210; toast.source = 1; toast.surface = 11;
+  for (int k = 0; k < 11; k++) toast.mutations.push_back({1, 900 + k, -1, "View", 0});
+  s.commits.push_back(toast);
+  pf::RenderCommit trc;
+  trc.t = 202; trc.surface = 11; trc.devOnly = true;
+  s.renders.push_back(trc);
+  std::sort(s.commits.begin(), s.commits.end(), [](const pf::Commit &a, const pf::Commit &b) { return a.t0 < b.t0; });
+  std::sort(s.renders.begin(), s.renders.end(), [](const pf::RenderCommit &a, const pf::RenderCommit &b) { return a.t < b.t; });
   Json a = pf::analyze(s);
   const Json *iv = a.get("interactions");
   CHECK(iv && iv->a.size() == 1);

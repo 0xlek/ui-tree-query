@@ -223,13 +223,27 @@ std::string causeText(const Agg &a) {
 
 Json analyze(const Session &s) {
   // React Native's dev-only LogBox surface (its error inspector, a root of its own): left out.
+  // A React commit where only LogBox rendered (its toast in the app's root) goes with its record.
   std::set<int> devSurfaces;
-  for (auto &rc : s.renders) if (rc.dev && rc.surface >= 0) devSurfaces.insert(rc.surface);
-  if (!devSurfaces.empty()) {
+  std::set<size_t> devCommits;
+  for (auto &rc : s.renders) {
+    if (rc.dev && rc.surface >= 0) devSurfaces.insert(rc.surface);
+    if (!rc.devOnly) continue;
+    long best = -1;
+    for (size_t i = 0; i < s.commits.size(); i++) {
+      const Commit &c = s.commits[i];
+      if (c.source != 1 || c.t0 > rc.t || rc.t - c.t0 > kRecordAfterCommitMs || (rc.surface >= 0 && c.surface != rc.surface)) continue;
+      if (best < 0 || c.t0 > s.commits[(size_t)best].t0) best = (long)i;
+    }
+    if (best >= 0) devCommits.insert((size_t)best);
+  }
+  if (!devSurfaces.empty() || !devCommits.empty() || std::any_of(s.renders.begin(), s.renders.end(), [](const RenderCommit &rc) { return rc.devOnly; })) {
     Session app = s;
-    app.commits.erase(std::remove_if(app.commits.begin(), app.commits.end(), [&](const Commit &c) { return devSurfaces.count(c.surface) > 0; }), app.commits.end());
-    app.renders.erase(std::remove_if(app.renders.begin(), app.renders.end(), [&](const RenderCommit &rc) { return rc.dev || devSurfaces.count(rc.surface) > 0; }), app.renders.end());
-    for (auto &rc : app.renders) rc.dev = false;
+    app.commits.clear();
+    for (size_t i = 0; i < s.commits.size(); i++) {
+      if (!devSurfaces.count(s.commits[i].surface) && !devCommits.count(i)) app.commits.push_back(s.commits[i]);
+    }
+    app.renders.erase(std::remove_if(app.renders.begin(), app.renders.end(), [&](const RenderCommit &rc) { return rc.dev || rc.devOnly || devSurfaces.count(rc.surface) > 0; }), app.renders.end());
     return analyze(app);
   }
   Json out = Json::object();
