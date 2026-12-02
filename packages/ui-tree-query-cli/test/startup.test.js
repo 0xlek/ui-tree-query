@@ -69,3 +69,30 @@ test('startup: settled ignores commits that created no views', () => {
   assert.equal(startup.settled({ now: 2900, reactCommits: [1000, 1500, 2000, 2900], reactCreated: [5, 40, 0, 0], mounts: [] }, 1000), true);
   assert.equal(startup.settled({ now: 2900, reactCommits: [1000, 1500, 2000, 2900], reactCreated: [5, 40, 0, 3], mounts: [] }, 1000), false);
 });
+
+test('analyzer sources: the CLI\'s own copy, unless the module next to it is the same version', () => {
+  // In an app's node_modules the module may be older than the CLI: a CLI update must bring its analyzer.
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'uitq-src-')));
+  const cli = path.join(root, 'cli'), mod = path.join(root, 'ui-tree-query');
+  fs.mkdirSync(path.join(cli, 'src'), { recursive: true });
+  fs.mkdirSync(path.join(cli, 'native', 'src'), { recursive: true });
+  fs.mkdirSync(path.join(mod, 'cpp'), { recursive: true });
+  fs.copyFileSync(path.join(__dirname, '..', 'src', 'analyzer.js'), path.join(cli, 'src', 'analyzer.js'));
+  for (const f of analyzer.SOURCES) {
+    fs.writeFileSync(path.join(cli, 'native', 'src', f), '');
+    fs.writeFileSync(path.join(mod, 'cpp', f), '');
+  }
+  const load = () => {
+    delete require.cache[path.join(cli, 'src', 'analyzer.js')];
+    return require(path.join(cli, 'src', 'analyzer.js')).sourceDir();
+  };
+  fs.writeFileSync(path.join(cli, 'package.json'), JSON.stringify({ version: '0.1.0-canary.74.f9d6829' }));
+  fs.writeFileSync(path.join(mod, 'package.json'), JSON.stringify({ version: '0.1.0-canary.73.e0cc0cf' }));
+  assert.equal(load(), path.join(cli, 'native', 'src'));
+  fs.writeFileSync(path.join(mod, 'package.json'), JSON.stringify({ version: '0.1.0-canary.74.f9d6829' }));
+  assert.equal(load(), path.join(mod, 'cpp'));
+  fs.rmSync(root, { recursive: true, force: true });
+});

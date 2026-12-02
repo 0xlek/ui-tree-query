@@ -3,6 +3,13 @@
 User-visible changes of @0xlek/ui-tree-query and @0xlek/ui-tree-query-cli, newest first. IDs refer to
 the canary.21 audit (A = bug, B = feature, C = gestures).
 
+## 0.1.0-canary.75
+
+- The analyzer is built from the CLI's own sources unless the module next to it is the same version:
+  in an app, a CLI update alone now brings its analyzer fixes (it used the installed, older module's).
+- `uitq startup --compare`: with four runs or more on each side, "slower" / "faster" also needs a
+  rank test (Mann-Whitney, p < 0.05) on the runs' ready; the output shows p. Host-only.
+
 ## 0.1.0-canary.74
 
 - `uitq startup --compare`: a change counts only beyond twice the runs' spread and at least 5 % of

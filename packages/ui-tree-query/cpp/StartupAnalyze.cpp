@@ -66,6 +66,42 @@ double mad(const std::vector<double> &v) {
   return 1.4826 * quantile(d, 0.5);
 }
 
+/// Two-sided p of a Mann-Whitney U test (ties count a half): exact for small sets, else the normal
+/// approximation. Whether set b differs from set a beyond the luck of a few runs.
+double mannWhitneyP(const std::vector<double> &a, const std::vector<double> &b) {
+  size_t n1 = a.size(), n2 = b.size();
+  if (!n1 || !n2) return 1;
+  double u = 0;
+  for (double x : a) {
+    for (double y : b) u += y > x ? 1 : y == x ? 0.5 : 0;
+  }
+  double mean = double(n1 * n2) / 2;
+  if (n1 <= 20 && n2 <= 20) {
+    // count[i][j][k]: orderings of i values of a and j of b with U = k (b above a).
+    size_t umax = n1 * n2;
+    std::vector<std::vector<std::vector<double>>> c(n1 + 1, std::vector<std::vector<double>>(n2 + 1, std::vector<double>(umax + 1, 0)));
+    for (size_t i = 0; i <= n1; i++) c[i][0][0] = 1;
+    for (size_t j = 0; j <= n2; j++) c[0][j][0] = 1;
+    for (size_t i = 1; i <= n1; i++) {
+      for (size_t j = 1; j <= n2; j++) {
+        for (size_t k = 0; k <= i * j; k++) {
+          // The largest value is from b (above every a: adds i) or from a (adds nothing).
+          c[i][j][k] = (k >= i ? c[i][j - 1][k - i] : 0) + c[i - 1][j][k];
+        }
+      }
+    }
+    double total = 0, tail = 0, d = std::fabs(u - mean);
+    for (size_t k = 0; k <= umax; k++) {
+      total += c[n1][n2][k];
+      if (std::fabs(double(k) - mean) >= d - 1e-9) tail += c[n1][n2][k];
+    }
+    return total > 0 ? tail / total : 1;
+  }
+  double sd = std::sqrt(double(n1 * n2) * double(n1 + n2 + 1) / 12);
+  double z = (std::fabs(u - mean) - 0.5) / sd;
+  return std::erfc(z / std::sqrt(2.0));
+}
+
 Json stats(const std::vector<double> &v) {
   Json s = Json::object();
   s.set("n", Json::number(double(v.size())));
@@ -263,6 +299,11 @@ Json analyze(const std::vector<Json> &input, const Options &o) {
   // Phases: from each milestone to the next, measured within each run.
   Json phases = Json::array();
   double readyMedian = values.count("ready") ? quantile(values["ready"], 0.5) : NAN;
+  if (values.count("ready")) {
+    Json rr = Json::array();
+    for (double v : values["ready"]) rr.push(Json::number(r1(v)));
+    out.set("readyRuns", std::move(rr));  // for compare's rank test
+  }
   long worst = -1;
   double worstMedian = -1;
   for (size_t i = 1; i < order.size(); i++) {
@@ -387,7 +428,23 @@ Json compare(const Json &before, const Json &after) {
   if (ra.count("ready") && rb.count("ready")) {
     double d = rb["ready"].first - ra["ready"].first, noise = std::max({ra["ready"].second, rb["ready"].second, 0.02 * ra["ready"].first});
     double needed = std::max({2 * noise, 0.05 * ra["ready"].first, 5.0});
-    out.set("verdict", Json::string(std::fabs(d) <= needed ? "within noise" : d < 0 ? "faster" : "slower"));
+    // With four runs or more on each side, the runs must also differ beyond luck (a rank test): one
+    // noisy set against a tight one can move a median by 5 % alone.
+    auto readies = [](const Json &rep) {
+      std::vector<double> v;
+      if (const Json *a = rep.get("readyRuns"); a && a->isArr()) {
+        for (auto &x : a->a) {
+          if (auto n = num(&x)) v.push_back(*n);
+        }
+      }
+      return v;
+    };
+    std::vector<double> va = readies(before), vb = readies(after);
+    bool ranked = va.size() >= 4 && vb.size() >= 4;
+    double p = ranked ? mannWhitneyP(va, vb) : 0;
+    if (ranked) out.set("pValue", Json::number(std::round(p * 1000) / 1000));
+    bool changed = std::fabs(d) > needed && (!ranked || p < 0.05);
+    out.set("verdict", Json::string(!changed ? "within noise" : d < 0 ? "faster" : "slower"));
     out.set("readyNeeded", Json::number(r1(needed)));
     out.set("readyChange", Json::number(r1(d)));
   }

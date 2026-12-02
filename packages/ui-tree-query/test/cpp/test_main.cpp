@@ -6274,6 +6274,11 @@ TEST(startup_compare_says_faster_only_beyond_the_runs_spread) {
     }
     return uitq::startup::analyze(v);
   };
+  // lib-test's exact Android pair: +127.9 ms, 0.2 ms over the 5 % floor; a rank test says p = 0.1.
+  Json t0 = set({2563, 2574, 2540, 2554, 2543}, 17), u0 = set({2506, 2650, 2716, 2779, 2682}, 15);
+  Json tu0 = uitq::startup::compare(t0, u0);
+  CHECK_EQ(str(tu0.get("verdict")), "within noise");
+  CHECK(num(tu0.get("pValue")) > 0.05);
   Json t1 = set({2540, 2550, 2560, 2565, 2575}, 20.6), u1 = set({2506, 2650, 2690, 2760, 2779}, 9);
   Json tu = uitq::startup::compare(t1, u1);
   CHECK_EQ(str(tu.get("verdict")), "within noise");

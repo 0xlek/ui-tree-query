@@ -12,11 +12,26 @@ const { execFile, spawn } = require('child_process');
 
 const SOURCES = ['Json.hpp', 'Json.cpp', 'Perf.hpp', 'PerfAnalyze.cpp', 'PerfWire.hpp', 'PerfWire.cpp', 'StartupAnalyze.hpp', 'StartupAnalyze.cpp'];
 
-/** Where the C++ sources are: the module's own (in this repository), else the copy shipped with the CLI. */
+/**
+ * Where the C++ sources are: the copy shipped with this CLI, so a CLI update alone brings its analyzer
+ * fixes. The module next to it (this repository's, while developing) only when it is the same version:
+ * in an app's node_modules that is the installed module, which may be older than the CLI.
+ */
 function sourceDir() {
-  const repo = path.join(__dirname, '..', '..', 'ui-tree-query', 'cpp');
-  if (SOURCES.every((f) => fs.existsSync(path.join(repo, f)))) return repo;
-  return path.join(__dirname, '..', 'native', 'src');
+  const own = path.join(__dirname, '..', 'native', 'src');
+  const sibling = path.join(__dirname, '..', '..', 'ui-tree-query');
+  const version = (dir) => {
+    try {
+      return JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8')).version;
+    } catch {
+      return null;
+    }
+  };
+  const repo = path.join(sibling, 'cpp');
+  const ownComplete = SOURCES.every((f) => fs.existsSync(path.join(own, f)));
+  const sameVersion = version(sibling) && version(sibling) === version(path.join(__dirname, '..'));
+  if (SOURCES.every((f) => fs.existsSync(path.join(repo, f))) && (sameVersion || !ownComplete)) return repo;
+  return own;
 }
 
 function home() {
