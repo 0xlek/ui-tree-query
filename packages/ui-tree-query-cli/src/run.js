@@ -17,7 +17,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { spawn, execFileSync } = require('child_process');
+const { spawn, execFile, execFileSync } = require('child_process');
 
 const OWN = new Set(['node_modules', 'ios', 'android', '.expo', '.git', 'package.json', 'app.json', 'app.config.js', 'app.config.ts',
   'app.config.json', 'app.config.cjs', 'app.config.mjs', 'babel.config.js', 'babel.config.cjs', '.babelrc', '.babelrc.js',
@@ -338,7 +338,12 @@ async function launch(shadow, platform, { project, target, metroPort, serverPort
     const activity = adb('shell', 'cmd', 'package', 'resolve-activity', '--brief', '-c', 'android.intent.category.LAUNCHER', pkg).trim().split('\n').pop();
     adb('shell', 'am', 'start', '-n', activity);
     console.error(`uitq run: launched ${pkg} on ${serial}; Metro on port ${port} (Ctrl+C stops it)`);
-    return done;
+    // adb drops its reverse rules when a USB device reconnects: set again while Metro runs, so the app
+    // keeps reaching Metro and the server.
+    const keep = setInterval(() => {
+      for (const p of [port, serverPort]) execFile('adb', ['-s', serial, 'reverse', `tcp:${p}`, `tcp:${p}`], () => {});
+    }, 5000);
+    return done.finally(() => clearInterval(keep));
   }
   const pre = await ensurePrebuild(expo, shadow, project, 'ios');
   if (pre !== 0) return pre;

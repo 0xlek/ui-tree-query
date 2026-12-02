@@ -3,6 +3,11 @@
 User-visible changes of @0xlek/ui-tree-query and @0xlek/ui-tree-query-cli, newest first. IDs refer to
 the canary.21 audit (A = bug, B = feature, C = gestures).
 
+## 0.1.0-canary.80
+
+- `uitq run android` sets adb reverse for Metro and the server again every 5 s while it runs: adb drops
+  them when a USB device reconnects, and the app then lost Metro and the server. Host-only.
+
 ## 0.1.0-canary.79
 
 - `uitq run`: Metro is rooted in the real project (the shadow is a watch folder for the module's copy,
