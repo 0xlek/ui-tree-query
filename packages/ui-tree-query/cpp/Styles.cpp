@@ -480,15 +480,29 @@ Json styleDiffs(const Json &react, const Json &native, bool isText, const std::s
     }
   }
   // Declared, and never drawn on this platform: Android draws no shadow* props (an elevation or a
-  // boxShadow beside them is the cross-platform way, and is not flagged); iOS draws only brightness and opacity filters (not blur, contrast, ...).
+  // boxShadow beside them is the cross-platform way, and is not flagged); iOS draws only brightness
+  // and opacity filters (not blur, contrast, ...).
   if (platform == "android" && react.get("shadow") && !native.get("shadow") && !react.get("elevation") && !react.get("boxShadow")) {
     Json none = Json::string("not drawn on Android (use elevation or boxShadow)");
     add("shadow", react.get("shadow"), &none);
   }
-  if (auto f = react.get("filter"); platform == "ios" && f && f->isArr()) {
+  if (auto f = react.get("filter"); platform == "ios" && f && (f->isArr() || f->isStr())) {
+    // An array of {name: value}, or a CSS string ("blur(6px) brightness(1.2)").
+    std::vector<std::string> names;
+    if (f->isArr()) {
+      for (auto &fn : f->a) names.push_back(fn.isObj() && !fn.o.empty() ? fn.o.begin()->first : fn.isStr() ? fn.s.substr(0, fn.s.find('(')) : "");
+    } else {
+      for (size_t at = 0; at < f->s.size();) {
+        size_t open = f->s.find('(', at);
+        if (open == std::string::npos) break;
+        size_t start = f->s.find_first_not_of(" \t,", at);
+        names.push_back(start < open ? f->s.substr(start, open - start) : "");
+        size_t close = f->s.find(')', open);
+        at = close == std::string::npos ? f->s.size() : close + 1;
+      }
+    }
     Json missing = Json::array();
-    for (auto &fn : f->a) {
-      std::string name = fn.isObj() && !fn.o.empty() ? fn.o.begin()->first : fn.isStr() ? fn.s.substr(0, fn.s.find('(')) : "";
+    for (auto &name : names) {
       if (!name.empty() && name != "brightness" && name != "opacity") missing.push(Json::string(name));
     }
     if (!missing.a.empty()) {

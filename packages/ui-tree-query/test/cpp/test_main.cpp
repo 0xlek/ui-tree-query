@@ -441,6 +441,12 @@ TEST(a_rounded_clip_cuts_what_shows_of_a_child) {
   CHECK_EQ(str(at(corner, {"status"})), "clipped");
   CHECK(num(at(corner, {"drawnShare"})) > 0.1 && num(at(corner, {"drawnShare"})) < 0.18);
   CHECK_EQ(str(at(find(*m.get("joined"), "vs-round"), {"status"})), "visible");
+  // A child that fills its round container (an avatar's image) takes the circle as its shape: not clipped.
+  std::string avatar = window(nv(20, 10, 10, 40, 40, R"(,"order":2,"clips":true,"style":{"radii":{"topLeft":20,"topRight":20,"bottomRight":20,"bottomLeft":20}})",
+                                 nv(21, 10, 10, 40, 40, R"(,"order":3,"contents":true)")));
+  std::string ar = react({fiber(-1, 3, nullptr, 0, "null"), fiber(0, 5, "RCTView", 20, R"({"testID":"avatar"})", arr4(10, 10, 40, 40)),
+                          fiber(1, 5, "RCTImageView", 21, R"({"testID":"avatar-img"})", arr4(10, 10, 40, 40))});
+  CHECK_EQ(str(at(find(*query("measure", R"({"visibleOnly":false})", avatar, ar).get("joined"), "avatar-img"), {"status"})), "visible");
   // At its centre only the round container is drawn.
   Json l = query("layers", R"({"at":{"x":110,"y":210}})", native, r);
   for (auto &v : l.get("stack")->a) CHECK(str(v.get("testID")) != "vs-corner");
@@ -464,6 +470,16 @@ TEST(styles_flag_declared_effects_the_platform_never_draws) {
     return props;
   };
   CHECK(diffsOf("ios", "vs-blur").find("filter") != std::string::npos);
+  {  // the CSS string form, with an iOS filter beside it
+    std::string rs = react({fiber(-1, 3, nullptr, 0, "null"),
+                            fiber(0, 5, "RCTView", 10, R"J({"testID":"css","style":{"filter":"brightness(1.2) blur(6px)"}})J", arr4(0, 0, 80, 40)),
+                            fiber(0, 5, "RCTView", 11, R"J({"testID":"bright","style":{"filter":"brightness(1.2)"}})J", arr4(0, 50, 80, 40))});
+    std::string native = window(nv(10, 0, 0, 80, 40) + "," + nv(11, 0, 50, 80, 40));
+    native.insert(1, "\"platform\":\"ios\",");
+    Json st = query("styles", R"({"visibleOnly":false})", native, rs);
+    CHECK(at(find(*st.get("nodes"), "css"), {"diffs"})->a.size() == 1);
+    CHECK(at(find(*st.get("nodes"), "bright"), {"diffs"})->a.empty());
+  }
   CHECK(diffsOf("android", "vs-blur").find("filter") == std::string::npos);
   CHECK(diffsOf("android", "vs-shadow").find("shadow") != std::string::npos);
   CHECK(diffsOf("ios", "vs-shadow").find("shadow") == std::string::npos);

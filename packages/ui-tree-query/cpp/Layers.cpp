@@ -214,10 +214,20 @@ Coverage coverage(const Model &m, size_t i, int grid, const std::function<bool(s
 double shownShare(const Model &m, size_t i) {
   const Painted &t = m.nodes[i];
   if (!t.vis || t.roundClips.empty()) return 1;
+  // A clip the view fills (an image in a round avatar, a card's background) is its shape, not a cut.
+  auto fills = [&](const RoundClip &c) {
+    return std::fabs(c.box.x - t.vis->x) <= 1 && std::fabs(c.box.y - t.vis->y) <= 1 && std::fabs(c.box.w - t.vis->w) <= 2 && std::fabs(c.box.h - t.vis->h) <= 2;
+  };
   const int g = 24;
   int in = 0;
-  for (int gy = 0; gy < g; gy++)
-    for (int gx = 0; gx < g; gx++) in += t.shows(t.vis->x + (gx + 0.5) / g * t.vis->w, t.vis->y + (gy + 0.5) / g * t.vis->h);
+  for (int gy = 0; gy < g; gy++) {
+    for (int gx = 0; gx < g; gx++) {
+      double px = t.vis->x + (gx + 0.5) / g * t.vis->w, py = t.vis->y + (gy + 0.5) / g * t.vis->h;
+      bool shows = true;
+      for (auto &c : t.roundClips) shows = shows && (fills(c) || c.contains(px, py));
+      in += shows;
+    }
+  }
   return double(in) / (g * g);
 }
 

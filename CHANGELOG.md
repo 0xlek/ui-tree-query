@@ -3,6 +3,13 @@
 User-visible changes of @0xlek/ui-tree-query and @0xlek/ui-tree-query-cli, newest first. IDs refer to
 the canary.21 audit (A = bug, B = feature, C = gestures).
 
+## 0.1.0-canary.47
+
+Review fixes for canary.46.
+- `styles` also checks a `filter` written as a CSS string ("blur(6px) brightness(1.2)").
+- A child that fills its rounded container (an image in a round avatar) takes the rounded shape as
+  its own: it is not reported "clipped".
+
 ## 0.1.0-canary.46
 
 Fixes from the hunt5 round 3 (visuals).
