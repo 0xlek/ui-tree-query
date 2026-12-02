@@ -229,6 +229,27 @@ class Recorder {
     return out;
   }
 
+  // Whether a subtree holds a component that is not React Native's own (it notes its own render).
+  bool hasOwnComponent(const jsi::Value &f) {
+    std::vector<jsi::Value> stack;
+    jsi::Value c = read(f, n_.child);
+    if (c.isObject()) stack.push_back(std::move(c));
+    for (size_t visited = 0; !stack.empty() && visited < 300; visited++) {
+      jsi::Value x = std::move(stack.back());
+      stack.pop_back();
+      jsi::Value sib = read(x, n_.sibling);
+      if (sib.isObject()) stack.push_back(std::move(sib));
+      int kind = num(read(x, n_.tag));
+      if (isComposite(kind) && kind != 14) {
+        std::string t = name(read(x, n_.type));
+        if (!t.empty() && !isBuiltinComponent(t) && t.rfind("LogBox", 0) != 0) return true;
+      }
+      jsi::Value ch = read(x, n_.child);
+      if (ch.isObject()) stack.push_back(std::move(ch));
+    }
+    return false;
+  }
+
   void commit(const jsi::Value &fiberRoot) {
     double t0 = nowMs();
     RenderCommit rc;
@@ -239,10 +260,11 @@ class Recorder {
       int tag = ci.isNumber() ? num(ci) : num(read(ci, n_.containerTag));
       if (tag >= 0) rc.surface = tag;
     }
-    struct Entry { jsi::Value fiber; std::string owner; int parent; bool memo; bool work; };
+    // covered: an app component around it noted a render or mount in this commit (its views are that one's).
+    struct Entry { jsi::Value fiber; std::string owner; int parent; bool memo; bool work; bool covered; };
     std::vector<Entry> stack;
     jsi::Value top = read(fiberRoot, n_.current);
-    if (top.isObject()) stack.push_back({std::move(top), "", -1, false, false});
+    if (top.isObject()) stack.push_back({std::move(top), "", -1, false, false, false});
     size_t visited = 0;
     while (!stack.empty()) {
       if (visited++ >= kMaxFibers) {
@@ -259,6 +281,7 @@ class Recorder {
       bool memo = false;  // what this fiber passes to its child
       bool composite = isComposite(kind);
       bool work = e.work;  // a component around it rendered in this commit
+      bool covered = e.covered;
       // React.memo with a compare function or around forwardRef is its own fiber (14) that renders
       // the inner component: the inner fiber is the render; it is marked as inside memo.
       if (kind == 14) {
@@ -269,6 +292,8 @@ class Recorder {
       if (composite) {
         type = name(read(f, n_.type));
         if (type.empty()) type = "Anonymous";
+        // React Native's dev-only LogBox (its inspector opens over the app on an error): not the app's.
+        if (type.rfind("LogBox", 0) == 0) continue;
         // React Native's own components are passed through: their renders belong to the app's
         // component around them (which is what rendered them).
         composite = !isBuiltinComponent(type);
@@ -300,6 +325,7 @@ class Recorder {
           rc.renders.push_back(std::move(r));
           continue;
         }
+        covered = false;
         if (num(read(f, n_.flags), 0) & 1) {  // PerformedWork: it rendered in this commit
           Render r;
           r.type = type;
@@ -325,8 +351,27 @@ class Recorder {
           if (!by.empty()) r.owner = by;
           rc.renders.push_back(std::move(r));
           parent = int(rc.renders.size()) - 1;
+          covered = true;
         }
         owner = type;
+      } else if (!alt.isObject() && isComposite(kind) && kind != 14 && !covered && !hasOwnComponent(f)) {
+        // React Native's own components mounting with nothing of the app's inside (a list's new
+        // rows: CellRenderer > Pressable > Text from renderItem): noted as a mount of the app
+        // component whose render function made them, so a list's windowing is not "0 renders".
+        std::string by = author(f);
+        if (by.empty()) by = owner;
+        if (by.empty()) continue;
+        Render r;
+        r.type = by;
+        r.owner = owner.empty() ? by : owner;
+        r.kind = kind;
+        r.cause = CMount;
+        r.hosts = hosts(f);
+        r.own = ownHosts(f, r.hosts);
+        r.parent = e.parent;
+        r.memo = e.memo;
+        rc.renders.push_back(std::move(r));
+        continue;
       } else if (!alt.isObject() && kind == 5) {
         continue;  // a new host subtree under a component already noted as mounted
       }
@@ -344,7 +389,7 @@ class Recorder {
         kids.push_back(std::move(child));
         child = std::move(sib);
       }
-      for (size_t i = kids.size(); i-- > 0;) stack.push_back({std::move(kids[i]), owner, parent, memo, work});
+      for (size_t i = kids.size(); i-- > 0;) stack.push_back({std::move(kids[i]), owner, parent, memo, work, covered});
     }
     rc.walkMs = nowMs() - t0;
     // Kept even when nothing rendered: its JS-thread time sits inside that commit's span to the screen.
@@ -411,8 +456,13 @@ class Recorder {
 
 // The wrapper of React's commit callback, installed once per runtime: it calls the recorder only
 // while a recording runs, and never lets it throw into React.
+// Fast Refresh: React Native keeps react-refresh's runtime in a global that Metro calls after each
+// hot update (performReactRefresh); the refresh's commits follow it and are marked as its own.
 const char *kPatch =
-    "(function(p){var h=globalThis.__REACT_DEVTOOLS_GLOBAL_HOOK__;if(!h||h.__uitqPerfPatched)return !!h;"
+    "(function(p){try{var R=globalThis[(globalThis.__METRO_GLOBAL_PREFIX__||'')+'__ReactRefresh'];"
+    "if(R&&typeof R.performReactRefresh==='function'&&!R.__uitqPerfPatched){var pr=R.performReactRefresh;"
+    "R.performReactRefresh=function(){if(p.on){try{p.refreshed();}catch(e){}}return pr.apply(this,arguments);};R.__uitqPerfPatched=true;}}catch(e){}"
+    "var h=globalThis.__REACT_DEVTOOLS_GLOBAL_HOOK__;if(!h||h.__uitqPerfPatched)return !!h;"
     "var o=h.onCommitFiberRoot;try{h.onCommitFiberRoot=function(id,root){"
     "if(p.on){try{p.commit(root);}catch(e){}}"
     "return typeof o==='function'?o.apply(this,arguments):undefined;};h.__uitqPerfPatched=true;}catch(e){return false;}return true;})";
@@ -435,6 +485,11 @@ bool installJsi(jsi::Runtime &rt) {
                                                                            }
                                                                            return jsi::Value::undefined();
                                                                          }));
+    perf.setProperty(rt, "refreshed", jsi::Function::createFromHostFunction(rt, jsi::PropNameID::forAscii(rt, "refreshed"), 0,
+                                                                            [](jsi::Runtime &, const jsi::Value &, const jsi::Value *, size_t) {
+                                                                              if (active()) mark(kFastRefreshMark);
+                                                                              return jsi::Value::undefined();
+                                                                            }));
     rt.global().setProperty(rt, "__uitqPerf", perf);
   }
   jsi::Value patch = rt.evaluateJavaScript(std::make_shared<jsi::StringBuffer>(kPatch), "uitq-perf");

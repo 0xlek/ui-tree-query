@@ -384,6 +384,66 @@ static void perfRecordsWhyComponentsRendered() {
   uitq::perf::end();
 }
 
+static void perfListRowsAreTheAppsMounts() {
+  // finance-sample's Lists: a FlatList scrolled; VirtualizedList (React Native's) renders from its own
+  // state and mounts new cells. A cell of React Native's components only (CellRenderer > Pressable >
+  // view 80, from Lists' renderItem) is a mount of Lists; a cell with an app component (Row) is Row's
+  // own mount; React Native's dev-only LogBox inspector is left out.
+  Env e;
+  e.eval(R"JS(
+    var hook = { onCommitFiberRoot: function () {} }; globalThis.__REACT_DEVTOOLS_GLOBAL_HOOK__ = hook;
+    function mk(tag, type, props, extra) { var f = fiber(tag, type, props); f.flags = 0; if (extra) for (var k in extra) f[k] = extra[k]; return f; }
+    function named(n) { var f = function () {}; f.displayName = n; return f; }
+    var Lists = named('Lists'), VL = named('VirtualizedList'), Cell = named('CellRenderer'), Press = named('Pressable');
+    var listsOld = mk(0, Lists, {}), lists = mk(0, Lists, {}, { alternate: listsOld });
+    var vlOld = mk(0, VL, {}), vl = mk(0, VL, { a: 1 }, { alternate: vlOld, flags: 1, _debugOwner: lists });
+    var oldCell = mk(0, Cell, {}), keptCell = mk(0, Cell, {}, { alternate: oldCell }); keptCell.child = oldCell.child = host('RCTView', 60, {});
+    var cell = mk(0, Cell, {}, { _debugOwner: vl }); var press = mk(11, Press, {}, { _debugOwner: vl });
+    link(cell, link(press, host('RCTView', 80, {})));
+    var rowCell = mk(0, Cell, {}, { _debugOwner: vl }); var row = mk(0, named('Row'), {}, { _debugOwner: lists });
+    link(rowCell, link(row, host('RCTView', 90, {})));
+    var logbox = mk(0, named('LogBoxInspectorContainer'), {}); link(logbox, link(mk(0, named('LogBoxButton'), {}), host('RCTView', 99, {})));
+    link(vl, keptCell, cell, rowCell); vlOld.child = oldCell;
+    link(lists, vl, logbox); listsOld.child = vlOld;
+    var root = mk(3, null, null); var rootOld = mk(3, null, null); root.alternate = rootOld; root.child = lists; rootOld.child = listsOld;
+    var fiberRoot = { current: root };
+  )JS");
+  uitq::perf::begin("l");
+  CHECK(uitq::perf::installJsi(*e.rt));
+  uitq::perf::setOn(*e.rt, true);
+  e.eval("hook.onCommitFiberRoot(1, fiberRoot);");
+  uitq::perf::Batch s = uitq::perf::takeBatch();
+  CHECK(s.renders.size() == 1);
+  if (s.renders.size() != 1) return;
+  int lists = 0, rows = 0, other = 0;
+  for (auto &r : s.renders[0].renders) {
+    if (r.type == "Lists" && r.cause == uitq::perf::CMount && r.hosts == std::vector<int>({80})) lists++;
+    else if (r.type == "Row" && r.cause == uitq::perf::CMount) rows++;
+    else other++;
+  }
+  CHECK(lists == 1 && rows == 1 && other == 0);
+  uitq::perf::end();
+}
+
+static void perfMarksAFastRefresh() {
+  // Metro calls react-refresh's performReactRefresh (kept in a global by React Native) after a hot update.
+  Env e;
+  e.eval(R"JS(
+    var hook = { onCommitFiberRoot: function () {} }; globalThis.__REACT_DEVTOOLS_GLOBAL_HOOK__ = hook;
+    var refreshes = 0; globalThis.__ReactRefresh = { performReactRefresh: function () { refreshes++; return 'r'; } };
+  )JS");
+  uitq::perf::begin("f");
+  CHECK(uitq::perf::installJsi(*e.rt));
+  CHECK(uitq::perf::installJsi(*e.rt));  // installed twice: wrapped once
+  e.eval("var off = __ReactRefresh.performReactRefresh();");
+  uitq::perf::setOn(*e.rt, true);
+  e.eval("var res = __ReactRefresh.performReactRefresh();");
+  CHECK(e.num("refreshes") == 2);
+  uitq::perf::Batch s = uitq::perf::takeBatch();
+  CHECK(s.marks.size() == 1 && s.marks[0].what == uitq::perf::kFastRefreshMark);
+  uitq::perf::end();
+}
+
 static void perfMemoIsOneRender() {
   Env e;
   e.eval(R"JS(
@@ -460,7 +520,7 @@ int main() {
   T tests[] = {{"missing_hook", missingHook}, {"roots_from_commits", rootsFromCommits}, {"preorder_shapes", preorderShapes},
                {"hostile_objects", hostileObjects}, {"broken_hook", brokenHook}, {"caps", caps},
                {"app_getters_and_data", appGettersAndData}, {"press_state_only_when_needed", pressStateOnlyWhenNeeded},
-               {"handlers_past_the_props_cap", handlersPastThePropsCap}, {"tap_uses_the_committed_fiber", tapUsesTheCommittedFiber}, {"tap_refusals", tapRefusals}, {"route_state", routeState}, {"perf_records_why_components_rendered", perfRecordsWhyComponentsRendered}, {"perf_memo_is_one_render", perfMemoIsOneRender}, {"perf_names_the_views_on_screen", perfNamesTheViewsOnScreen}};
+               {"handlers_past_the_props_cap", handlersPastThePropsCap}, {"tap_uses_the_committed_fiber", tapUsesTheCommittedFiber}, {"tap_refusals", tapRefusals}, {"route_state", routeState}, {"perf_records_why_components_rendered", perfRecordsWhyComponentsRendered}, {"perf_memo_is_one_render", perfMemoIsOneRender}, {"perf_list_rows_are_the_apps_mounts", perfListRowsAreTheAppsMounts}, {"perf_marks_a_fast_refresh", perfMarksAFastRefresh}, {"perf_names_the_views_on_screen", perfNamesTheViewsOnScreen}};
   for (auto &t : tests) {
     int before = failures;
     try {

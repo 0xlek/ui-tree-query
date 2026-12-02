@@ -3,6 +3,30 @@
 User-visible changes of @0xlek/ui-tree-query and @0xlek/ui-tree-query-cli, newest first. IDs refer to
 the canary.21 audit (A = bug, B = feature, C = gestures).
 
+## 0.1.0-canary.39
+
+More fixes from the hunt5 corner-case drive.
+
+### perf
+- A new animation started beside an endless loop (40 bars growing while an icon spins) shares the
+  loop's frames: its first values, unmeasured beside the spinning view, no longer ride into the
+  loop, which used to keep all of them (iOS). A frame the loop draws late, held up by the new
+  action's touch and going on its way, stays the loop's: the loop no longer ends at the new
+  action's mark (Android).
+- A Fast Refresh (a hot update of the app's code) is its own window, "app code refreshed (Fast
+  Refresh)": its commits are no longer counted in the last action, and its findings read "after a
+  Fast Refresh".
+- A list's new rows (FlatList windowing: React Native's cells holding only React Native's
+  components from renderItem) count as mounts of the app component whose renderItem made them,
+  instead of "0 component renders".
+- React Native's dev-only LogBox (its inspector opening over the app on an error) is not counted as
+  the app's renders.
+
+### trace
+- Values that do not change on screen (float noise such as scaleX 1.0000001 on Android) are no
+  longer listed as animations, and a rotating view's frame (its bounding box, growing and shrinking
+  with the angle) is reported as `follows-rotation`, not as a spring.
+
 ## 0.1.0-canary.38
 
 Fixes from the hunt5 corner-case drive.

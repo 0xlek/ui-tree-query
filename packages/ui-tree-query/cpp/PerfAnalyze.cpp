@@ -250,7 +250,8 @@ Json analyze(const Session &s) {
   } else {
     if (marks.front().t > s.start) windows.push_back({"before the first action", s.start, marks.front().t});
     for (size_t i = 0; i < marks.size(); i++) {
-      windows.push_back({marks[i].what, marks[i].t, i + 1 < marks.size() ? marks[i + 1].t : stop, marks[i].id == 0 && marks[i].what.rfind("app re", 0) == 0});
+      bool hard = (marks[i].id == 0 && marks[i].what.rfind("app re", 0) == 0) || marks[i].what == kFastRefreshMark;
+      windows.push_back({marks[i].what, marks[i].t, i + 1 < marks.size() ? marks[i + 1].t : stop, hard});
     }
   }
 
@@ -259,6 +260,7 @@ Json analyze(const Session &s) {
   auto during = [](const std::string &label) {
     const std::string resumed = ", recording resumed";
     if (label == "before the first action") return label;
+    if (label == kFastRefreshMark) return std::string("after a Fast Refresh");
     if (label.rfind("app re", 0) == 0 && label.size() > resumed.size() && label.compare(label.size() - resumed.size(), resumed.size(), resumed) == 0)
       return "after the " + label.substr(0, label.size() - resumed.size());
     return "during " + label;
@@ -561,9 +563,18 @@ Json analyze(const Session &s) {
         // its first values).
         const Commit &c = s.commits[e.index];
         bool mover = false, other = false;
-        for (auto &m : c.mutations) mover = mover || (m.move > 0 && liveBefore(m));
+        size_t movers = 0, riders = 0;
+        auto rideable = [&](const Mutation &m) { return m.move <= 0 && !liveBefore(m) && !curA.views.count(m.tag) && !changedBy(cur, m.tag); };
         for (auto &m : c.mutations) {
-          bool rides = mover && m.move <= 0 && !curA.views.count(m.tag) && !changedBy(cur, m.tag);
+          if (m.move > 0 && liveBefore(m)) movers++;
+          if (rideable(m)) riders++;
+        }
+        mover = movers > 0;
+        // A few, beside its moves; many views it never moved, changing at once, are a new animation
+        // starting (40 bars beside one spinning icon).
+        bool ride = mover && riders <= std::max<size_t>(2, movers);
+        for (auto &m : c.mutations) {
+          bool rides = ride && rideable(m);
           other = other || (!liveBefore(m) && !rides);
         }
         if (other) shared = true;
@@ -581,6 +592,18 @@ Json analyze(const Session &s) {
           // right up to the mark, frame after frame (the new action's touch delays the next frame).
           bool atMark = curA.lastT >= windows[w].t0 - 50 && e.t - curA.lastT < 100 && curA.lastT - curA.prevT < 50;
           bool running = (e.t - curA.lastT < 50 || atMark) && (curA.lastT - curA.prevT < 50 || (!curA.views.empty() && touches(curA, c)));
+          // Drawing past the mark, frame after frame, then a stall (the new action's touch holds the
+          // threads up): a frame of only its views, each going on its way (a catch-up step), is the
+          // same animation going on.
+          if (!running && same && !curA.views.empty() && curA.lastT > windows[w].t0 && curA.lastT - curA.prevT < 50 && e.t - curA.lastT < 250) {
+            bool goesOn = false;
+            for (auto &m : c.mutations) {
+              auto it = curA.views.find(m.tag);
+              if (it == curA.views.end() || (m.move > 0 && !along(it->second, m, 0.7))) { goesOn = false; break; }
+              goesOn = goesOn || m.move > 0;
+            }
+            running = goesOn;
+          }
           // Views it was not animating too: the new action's animation started in the same frame
           // (Reanimated updates every running animation in one commit).
           bool fresh = false, mover = false;

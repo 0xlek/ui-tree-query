@@ -124,6 +124,8 @@ void end();
 void setProc(uint32_t proc);
 /// Marks an interaction; returns its id (0 when not recording).
 uint64_t mark(const std::string &what);
+/// The mark a Fast Refresh (a hot update of the app's code) leaves: nothing before it continues into it.
+inline constexpr const char *kFastRefreshMark = "app code refreshed (Fast Refresh)";
 /// Takes back a mark (its action then failed). A mark already taken by takeBatch is taken back in
 /// the next batch (its chunk then carries the id in `unmarks`).
 void unmark(uint64_t id);

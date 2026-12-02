@@ -168,6 +168,14 @@ double tolerance(const std::string &prop) {
   return 0.5;  // points
 }
 
+// Below this a change is float noise, never seen on screen (Android's matrix gives scaleX 1.0000001,
+// a width 29.99999): half a pixel for points, a thousandth for scale and opacity.
+double noiseFloor(const std::string &prop, double pixel) {
+  double tol = tolerance(prop);
+  if (tol == 0.5 && prop != "rotate") return std::max(pixel, 1e-3) / 2;
+  return tol / 10;
+}
+
 double median(std::vector<double> v) {
   if (v.empty()) return 0;
   std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end());
@@ -505,7 +513,7 @@ CurveFit curveOf(const std::vector<Pt> &p, const Seg &s, double overshoot, int r
 }
 
 Json segJson(const Series &ser, const Seg &s, const std::vector<double> &vs, double interval, double refreshHz, double durationMs,
-             std::vector<Finding> &findings, double pixel = 1.0 / 3) {
+             std::vector<Finding> &findings, double pixel = 1.0 / 3, bool followsRotation = false) {
   const auto &p = ser.pts;
   double from = p[s.i0].v, to = p[s.i1].v, lo = from, hi = from, peakV = 0;
   int reversals = 0;
@@ -523,7 +531,7 @@ Json segJson(const Series &ser, const Seg &s, const std::vector<double> &vs, dou
   }
   double amp = std::fabs(to - from);
   double overshoot = 0, anticipation = 0;
-  if (amp > 0) {
+  if (amp > 0 && !followsRotation) {
     overshoot = std::max(0.0, to > from ? hi - to : to - lo) / amp;
     anticipation = std::max(0.0, to > from ? from - lo : hi - from) / amp;
   }
@@ -543,8 +551,11 @@ Json segJson(const Series &ser, const Seg &s, const std::vector<double> &vs, dou
   // Still changing when the recording ended: "to", overshoot and curve describe an unfinished motion.
   bool settled = durationMs - s.t1 > std::max(100.0, 6 * interval);
   CurveFit cf = curveOf(p, s, overshoot, reversals);
+  // A rotating view's frame (its bounding box on screen) grows and shrinks with the angle: that is
+  // the rotation, not a curve of its own.
+  if (followsRotation) cf = {"follows-rotation", "follows-rotation", 0};
   j.set("curve", Json::string(cf.family));
-  if (cf.family != "step" && cf.fit != "spring") {
+  if (cf.family != "step" && cf.fit != "spring" && !followsRotation) {
     j.set("curveFit", Json::string(cf.fit));
     j.set("curveError", Json::number(r3(cf.error)));
   }
@@ -724,7 +735,33 @@ Json analyze(const Decoded &d) {
   for (auto &s : series) {
     std::stable_sort(s.pts.begin(), s.pts.end(), [](const Pt &a, const Pt &b) { return a.t < b.t; });
     auto segs = segments(s.pts, interval, s.source == "view" ? mounts[s.target] : std::vector<double>{}, &d.vsyncMs);
+    double floor = noiseFloor(s.prop, d.pixel);
+    segs.erase(std::remove_if(segs.begin(), segs.end(), [&](const Seg &sg) {
+                 double lo = s.pts[sg.i0].v, hi = lo;
+                 for (size_t k = sg.i0; k <= sg.i1 && k < s.pts.size(); k++) { lo = std::min(lo, s.pts[k].v); hi = std::max(hi, s.pts[k].v); }
+                 return hi - lo < floor;
+               }), segs.end());
     segsByName[s.name] = segs;
+    // The view's own rotation, for its frame: x, y, width and height follow the angle while it turns.
+    std::vector<Seg> turns;
+    if (s.source == "view" && (s.prop == "x" || s.prop == "y" || s.prop == "width" || s.prop == "height")) {
+      if (auto ri = index.find("view:" + s.target + ".rotate"); ri != index.end()) {
+        const Series &rot = series[ri->second];
+        for (auto &r : segments(rot.pts, interval, mounts[s.target], &d.vsyncMs)) {
+          double lo = rot.pts[r.i0].v, hi = lo;
+          for (size_t k = r.i0; k <= r.i1 && k < rot.pts.size(); k++) { lo = std::min(lo, rot.pts[k].v); hi = std::max(hi, rot.pts[k].v); }
+          if (hi - lo >= noiseFloor("rotate", d.pixel)) turns.push_back(r);
+        }
+      }
+    }
+    auto followsRotation = [&](const Seg &sg) {
+      double covered = 0;
+      for (auto &r : turns) {
+        double a = std::max(r.t0, sg.t0), b = std::min(r.t1, sg.t1);
+        if (b > a) covered += b - a;
+      }
+      return sg.t1 > sg.t0 && covered >= 0.8 * (sg.t1 - sg.t0);
+    };
     Json j = Json::object();
     j.set("name", Json::string(s.name));
     j.set("source", Json::string(s.source));
@@ -738,7 +775,7 @@ Json analyze(const Decoded &d) {
     j.set("last", Json::number(r3(s.pts.back().v)));
     Json sj = Json::array();
     for (auto &sg : segs) {
-      Json seg = segJson(s, sg, d.vsyncMs, interval, d.refreshHz, d.durationMs, findings, d.pixel);
+      Json seg = segJson(s, sg, d.vsyncMs, interval, d.refreshHz, d.durationMs, findings, d.pixel, followsRotation(sg));
       // Worklets and logs only report values while they change, so a recording often begins with the
       // motion already underway. The rendered view, sampled from the start, knows where it began.
       bool underway = sg.i0 == 0 && s.pts.size() > 1 && s.pts[1].t - s.pts[0].t <= 2 * interval && s.source != "view";

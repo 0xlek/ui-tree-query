@@ -2550,6 +2550,106 @@ TEST(perf_attribution_a_staggered_start_inside_a_shared_frame_stays_with_its_act
   }
 }
 
+TEST(perf_a_fast_refresh_is_its_own_window_not_the_last_tap) {
+  // finance-sample: tap st-sync, then Storm.tsx is edited 1 s later; the refresh remounts the screen
+  // (create 21 / delete 21, 1176 ms after the tap). It is not the tap's, and its findings read
+  // "after a Fast Refresh".
+  namespace pf = uitq::perf;
+  pf::Session s;
+  s.start = 0;
+  s.stop = 3000;
+  s.marks = {{100, "tap st-sync", 1}, {1270, pf::kFastRefreshMark, 2}};
+  pf::Commit own;
+  own.t0 = 218; own.t1 = 219; own.mountT = 225; own.source = 1;
+  own.mutations = {{18, 40, -1, "View", 1}};
+  s.commits.push_back(own);
+  pf::Commit refresh;
+  refresh.t0 = 1276; refresh.t1 = 1277; refresh.mountT = 2900; refresh.source = 1;
+  for (int i = 0; i < 21; i++) refresh.mutations.push_back({16, 100 + i, -1, "View", 1});
+  s.commits.push_back(refresh);
+  Json a = pf::analyze(s);
+  const Json *iv = a.get("interactions");
+  CHECK(iv && iv->a.size() == 2);
+  if (iv && iv->a.size() == 2) {
+    CHECK_EQ(num(iv->a[0].get("commits")), 1);
+    CHECK_EQ(num(iv->a[1].get("commits")), 1);
+  }
+  bool after = false;
+  for (auto &f : a.get("findings")->a) after = after || str(f.get("message")).find("after a Fast Refresh") != std::string::npos;
+  CHECK(after);
+}
+
+namespace {
+// finance-sample's anim stress screen: tap an-loop-toggle spins an-spin (view 42, its frame swinging
+// as it turns) forever; 3 s later tap an-burst starts 40 bars (100..139) growing for 500 ms.
+uitq::perf::Session loopAndBurst(double stallMs) {
+  namespace pf = uitq::perf;
+  pf::Session s;
+  s.start = 0;
+  s.stop = 5000;
+  s.marks = {{100, "tap an-loop-toggle", 1}, {3500, "tap an-burst", 2}};
+  auto frame = [&](double t, std::vector<pf::Mutation> ms) {
+    pf::Commit c;
+    c.t0 = t; c.t1 = t + 1; c.mountT = t + 4; c.source = 0;
+    c.mutations = std::move(ms);
+    s.commits.push_back(c);
+  };
+  auto spin = [&](double t) {
+    pf::Mutation m{16, 42, -1, "View", 1, 6};
+    m.dw = m.dh = float(5 * std::sin(t / 160));
+    if (std::fabs(m.dw) < 0.3f) m.dw = m.dh = 0.3f;
+    return m;
+  };
+  pf::Commit own;
+  own.t0 = 210; own.t1 = 211; own.mountT = 214; own.source = 1;
+  own.mutations = {{16, 42, -1, "View", 1}};
+  s.commits.push_back(own);
+  double iv = 1000.0 / 60, t = 230;
+  for (; t < 3560; t += iv) frame(t, {spin(t)});
+  t += stallMs;  // the burst's touch holds the UI thread up
+  pf::Mutation catchUp = spin(t - stallMs - iv);
+  catchUp.move = 20; catchUp.dw *= 3; catchUp.dh *= 3;
+  frame(t, {catchUp});
+  if (stallMs > 0) {  // the next frame follows at once (as on the device)
+    t += 9;
+    frame(t, {spin(t)});
+  }
+  pf::Commit burst;
+  burst.t0 = t + 10; burst.t1 = t + 11; burst.mountT = t + 14; burst.source = 1;
+  burst.mutations = {{16, 7, -1, "Paragraph", 1}, {16, 42, -1, "View", 1}};
+  s.commits.push_back(burst);
+  for (int f = 0; f < 34; f++) {
+    double ft = t + 40 + f * iv;
+    std::vector<pf::Mutation> ms = {spin(ft)};
+    for (int b = 0; b < 40; b++) {
+      pf::Mutation m{16, 100 + b, -1, "View", 1, f == 0 ? -1.0f : 0.33f};
+      if (f > 0) m.dw = 0.33f;
+      ms.push_back(m);
+    }
+    frame(ft, ms);
+  }
+  for (double ft = t + 40 + 34 * iv; ft < 4900; ft += iv) frame(ft, {spin(ft)});
+  return s;
+}
+}  // namespace
+
+TEST(perf_a_burst_beside_an_endless_loop_shares_its_frames) {
+  // iOS: the burst's 34 frames carry the loop's view too: both animations' (shared); the loop keeps
+  // every frame of its own. The bars' first values come unmeasured beside the spinning view: 40
+  // views it never moved are not the loop's.
+  // Android: the touch stalls the UI thread 120 ms; the loop's next frame catches up the way it was
+  // going: still the loop's, not the burst's start.
+  for (double stall : {0.0, 120.0}) {
+    Json a = uitq::perf::analyze(loopAndBurst(stall));
+    const Json *iv = a.get("interactions");
+    CHECK(iv && iv->a.size() == 2);
+    if (!iv || iv->a.size() != 2) continue;
+    CHECK_EQ(num(iv->a[1].get("commits")), 35);  // its own commit and its 34 frames
+    CHECK_EQ(num(iv->a[1].get("sharedCommits")), 34);
+    CHECK(num(iv->a[0].get("commits")) > 250);
+  }
+}
+
 TEST(perf_findings_after_a_restart_read_after_the_restart) {
   namespace pf = uitq::perf;
   pf::Session s;
@@ -4202,6 +4302,36 @@ TEST(trace_analysis_spring_stall_and_drops) {
   CHECK(stalls && stalls->get("causes")->get("ui-update-skipped") && stalls->get("causes")->get("frame-dropped"));
   CHECK(hasFinding(a, "dropped-frames"));
   CHECK(hasFinding(a, "stall"));
+}
+
+TEST(trace_float_noise_and_a_rotating_frame_are_not_animations) {
+  // finance-sample's an-spin (Android): a linear withRepeat rotation, its width fixed at 50 but read
+  // back from the matrix as 50.0000001 now and then, scaleX 1 as 1.0000001; its frame (the bounding
+  // box of the turning square) grows and shrinks with the angle.
+  tr::Decoded d;
+  d.refreshHz = 60;
+  d.durationMs = 2000;
+  d.pixel = 1.0 / 3;
+  double iv = 1000.0 / 60;
+  d.vsyncMs = vsyncs(0, 2000, iv);
+  for (int i = 0; i * iv <= 2000; i++) {
+    double t = i * iv, deg = std::fmod(t * 0.36, 360), rad = deg * 3.14159265358979 / 180;
+    double box = 50 * (std::fabs(std::cos(rad)) + std::fabs(std::sin(rad)));
+    double noise = i % 7 == 3 ? 1e-7 : 0;
+    d.events.push_back(ev(t, tr::KSample, "an-spin", {{"rotate", deg}, {"scaleX", 1 + noise}, {"x", 100 - (box - 50) / 2}, {"width", box}}));
+  }
+  Json a = tr::analyze(d);
+  auto series = [&](const char *name) -> const Json * {
+    for (auto &x : a.get("series")->a) if (str(x.get("name")) == name) return &x;
+    return nullptr;
+  };
+  CHECK(series("view:an-spin.scaleX") == nullptr || series("view:an-spin.scaleX")->get("segments")->a.empty());
+  const Json *w = series("view:an-spin.width");
+  CHECK(w && !w->get("segments")->a.empty());
+  if (w) for (auto &sg : w->get("segments")->a) {
+    CHECK_EQ(str(sg.get("curve")), "follows-rotation");
+    CHECK_EQ(num(sg.get("overshoot")), 0);
+  }
 }
 
 TEST(trace_analysis_declared_vs_rendered) {
