@@ -168,7 +168,7 @@ object TraceSampler {
     if (e.props and P_FRAME != 0) {
       // The view's transformed bounds in its parent, offset by the parent's position on screen.
       rect.set(0f, 0f, v.width.toFloat(), v.height.toFloat())
-      v.matrix.mapRect(rect)
+      NativeTree.drawMatrix(v).mapRect(rect)
       val parent = v.parent as? View
       if (parent != null) parent.getLocationOnScreen(loc) else { loc[0] = 0; loc[1] = 0 }
       val ox = loc[0] + v.left - (parent?.scrollX ?: 0)

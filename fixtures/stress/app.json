@@ -1,0 +1,14 @@
+{
+  "expo": {
+    "name": "uitq stress",
+    "slug": "uitq-stress",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "icon": "./assets/icon.png",
+    "userInterfaceStyle": "light",
+    "scheme": "uitqstress",
+    "ios": { "bundleIdentifier": "dev.uitq.stress" },
+    "android": { "package": "dev.uitq.stress", "predictiveBackGestureEnabled": false },
+    "plugins": ["expo-router", "expo-status-bar"]
+  }
+}

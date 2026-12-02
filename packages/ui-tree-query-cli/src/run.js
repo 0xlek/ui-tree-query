@@ -67,14 +67,29 @@ function link(to, at) {
 function copyPackage(from, to) {
   const version = JSON.parse(fs.readFileSync(path.join(from, 'package.json'), 'utf8')).version;
   const stamp = path.join(to, '.uitq-copied');
-  const want = `${version} ${from}`;
+  // The version, plus every file's size and time: in this repository the version stays the same while
+  // the sources change.
+  const skip = new Set(['node_modules', 'build', '.cxx', '.gradle', 'Pods']);
+  const h = crypto.createHash('sha1');
+  const walk = (d) => {
+    for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+      if (skip.has(e.name)) continue;
+      const p = path.join(d, e.name);
+      if (e.isDirectory()) walk(p);
+      else {
+        const st = fs.statSync(p);
+        h.update(`${p} ${st.size} ${st.mtimeMs}\n`);
+      }
+    }
+  };
+  walk(from);
+  const want = `${version} ${from} ${h.digest('hex')}`;
   try {
     if (fs.readFileSync(stamp, 'utf8') === want && !process.env.UITQ_RUN_RECOPY) return;
   } catch {
     // not copied yet
   }
   fs.rmSync(to, { recursive: true, force: true });
-  const skip = new Set(['node_modules', 'build', '.cxx', '.gradle', 'Pods']);
   fs.cpSync(from, to, { recursive: true, filter: (src) => !skip.has(path.basename(src)) });
   fs.writeFileSync(stamp, want);
 }
@@ -293,7 +308,18 @@ async function ensurePrebuild(expo, shadow, project, platform) {
   return code;
 }
 
+/** Whether something already listens on the port (another project's Metro, perhaps). */
+function portInUse(port) {
+  return new Promise((resolve) => {
+    const s = require('net').connect({ port, host: '127.0.0.1' });
+    s.once('connect', () => { s.destroy(); resolve(true); });
+    s.once('error', () => resolve(false));
+  });
+}
+
 async function startMetro(expo, shadow, port) {
+  // Taken already: our Metro would not start, and the app would load whatever answers there.
+  if (await portInUse(port)) throw new Error(`port ${port} is already in use (another Metro?): pick a free one with --metro-port`);
   const metro = spawn(expo, ['start', '--port', String(port)], { cwd: shadow, stdio: 'inherit' });
   const done = new Promise((resolve) => metro.on('exit', (code) => resolve(code ?? 0)));
   if (!(await waitForMetro(port))) {
@@ -306,6 +332,7 @@ async function startMetro(expo, shadow, port) {
 async function launch(shadow, platform, { project, target, metroPort, serverPort = 8347, extra = [] } = {}) {
   const expo = path.join(shadow, 'node_modules', '.bin', 'expo');
   const port = metroPort || 8081;
+  if (await portInUse(port)) throw new Error(`port ${port} is already in use (another Metro?): pick a free one with --metro-port`);
   if (platform === 'android') {
     // Android: the emulator or a USB device reaches Metro and the uitq server through adb reverse on
     // its own localhost (no local-network permission, unlike 10.0.2.2), and React Native is told the

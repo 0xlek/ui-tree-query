@@ -7,7 +7,10 @@ final class UiTreeQueryClient: NSObject {
   weak var appContext: AppContext?
   private var task: URLSessionWebSocketTask?
   private var started = false
-  private let session = URLSession(configuration: .default)
+  // The delegate says when a socket opened (a connect to an unreachable server can hang until
+  // URLSession's 60 s timeout; see connect()).
+  private lazy var session = URLSession(configuration: .default, delegate: self, delegateQueue: nil)
+  private var openedTask: URLSessionWebSocketTask?
   private let jsTimeout: TimeInterval = 3
 
   private let sessionId = UUID().uuidString
@@ -69,6 +72,12 @@ final class UiTreeQueryClient: NSObject {
     let t = session.webSocketTask(with: url)
     task = t
     t.resume()
+    // Not open within 5 s (the server is restarting, or the network drops the attempt): start over
+    // rather than wait for URLSession's 60 s timeout. Cancelling fails the receive below, which reconnects.
+    DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+      guard let self, self.task === t, self.openedTask !== t else { return }
+      t.cancel()
+    }
     send(t, object: helloMessage())
     UiTreeQueryPerfResend()
     senderLock.lock()
@@ -515,5 +524,11 @@ final class ActionState {
     if outcome != nil { return false }
     outcome = o
     return true
+  }
+}
+
+extension UiTreeQueryClient: URLSessionWebSocketDelegate {
+  func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didOpenWithProtocol protocol: String?) {
+    DispatchQueue.main.async { self.openedTask = webSocketTask }
   }
 }

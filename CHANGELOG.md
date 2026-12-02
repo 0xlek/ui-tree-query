@@ -3,6 +3,22 @@
 User-visible changes of @0xlek/ui-tree-query and @0xlek/ui-tree-query-cli, newest first. IDs refer to
 the canary.21 audit (A = bug, B = feature, C = gestures).
 
+## 0.1.0-canary.82
+
+- Android: a view skewed by React Native (skewX / skewY, applied through View.setAnimationMatrix) is
+  measured where it is drawn: geo-skew 103.1 wide, not its unskewed 80. Frames, "transformed" and the
+  trace sampler use the same matrix as React Native's own touch targeting.
+- iOS: the app reconnects within seconds after the server restarts; a connect attempt that does not
+  open in 5 s starts over (it could wait for URLSession's 60 s timeout on a device).
+- `uitq run` refuses a Metro port that is already in use (it launched the app against another
+  project's Metro); a module copy is refreshed when its files change, not only its version.
+- `tap` LogBox refusal wording: "is under X, which takes touches there …" (no repeated name).
+- Regression fixture in the repository: fixtures/stress (20 stress modes, expected values in
+  EXPECTED.md), built with `uitq run`, checked by scripts/test-fixtures.js (first batch: geo, text,
+  list, overlay, z, tf, ty, lay on both platforms).
+- Docs: README (zero-trace quick start, commands, output contract, limitations), docs/ARCHITECTURE.md,
+  docs/TESTING.md (suites, fixture, QA guide).
+
 ## 0.1.0-canary.81
 
 - `tap` under the LogBox toast says why per case: the toast itself takes the finger ("a finger at its

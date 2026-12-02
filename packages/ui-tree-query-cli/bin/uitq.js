@@ -151,18 +151,22 @@ Commands
               {"t":300,"x":200,"y":200,"ease":"ease-out"}]}]}' | --file path. Up to 10 fingers; overlapping
               strokes are fingers down together; a stroke that ends with "cancel": true is cancelled.
   startup     Cold-launches the app --runs times (default 5, plus one warm-up run not counted) and times
-              each launch from the process start: native launch, React Native start, JS runtime, bundle,
-              first mount, and ready (the last mount before --quiet ms without one, default 1000). The
+              each launch from the process start: native launch, React Native start, JS bundle start, first
+              React render, first mount, main content, and ready (React's last render that created views
+              before --quiet ms without one, default 1000; animation frames do not count). A run that ends on
+              a fatal error screen fails and is not counted. The
               app records raw timestamps; the analyzer gives median / p90 per milestone and phase, the
               slowest phase, and outlier runs (host load is recorded per run). Saved with --out file.json
               (default under ~/.uitq/startup). iOS: simulators; Android: emulators and USB devices
               (--serial picks an adb device). uitq startup --compare before.json after.json: what moved beyond the runs' spread.
   run         Builds and launches a debug build of an Expo project with uitq inside, without touching the
               project: uitq run ios|android [--target <simulator or device>] [--project <dir>]
-              [--metro-port <n>] [--server-url ws://host:8347] [--label <name>]. It builds in a shadow
-              project under ~/.uitq/run/ (links to the project's files, generated configs with the
-              module, its config plugin and babel plugin); Metro serves from there and watches the
-              project, so edits reach the app. A normal expo run or release build has no uitq.
+              [--metro-port <n>] [--port <server>] [--server-url ws://host:8347] [--label <name>]. It builds
+              in a shadow project under ~/.uitq/run/ (links to the project's files; generated package.json,
+              app config with the module's config plugin, and Metro config; the module copied in). Metro
+              runs on the real project (Fast Refresh follows edits), adding the module's babel plugin. A
+              normal expo run or release build has no uitq. iOS simulators and Android emulators / USB
+              devices (adb reverse); other devices through expo run.
   check       The intent-free checks in one call, problems only, exit 1 on any: text that does not fit
               (truncated, squeezed, behind the keyboard, invisible), elements hidden under others, a
               transparent overlay taking touches, touchables a tap misses, touchables without an a11y role
@@ -1436,8 +1440,8 @@ async function main() {
           const overlay = stack.slice(0, own < 0 ? stack.length : own).find((v) => v.devOverlay && (v.takesTouch || android));
           if (overlay && !o.force) {
             // The toast itself takes the finger, or (Android) its wider, box-none container's band does.
-            const why = overlay.takesTouch ? `a finger at its middle would press ${overlay.devOverlay} instead` : `${overlay.devOverlay} takes touches there (its container is wider than the toast): a finger would not reach the app`;
-            throw refusal(`${testID} is under ${overlay.devOverlay}: ${why}, so tap refuses to call its onPress. Dismiss the toast, or add --force.`, { status: 'covered', by: overlay });
+            const why = overlay.takesTouch ? ': a finger at its middle would press it instead' : ', which takes touches there (its container is wider than the toast): a finger would not reach the app';
+            throw refusal(`${testID} is under ${overlay.devOverlay}${why}, so tap refuses to call its onPress. Dismiss the toast, or add --force.`, { status: 'covered', by: overlay });
           }
           // Drawn over by something else (a sheet's backdrop, a scrim, a toast): a finger would press
           // that instead, so calling this onPress is something a user cannot do.

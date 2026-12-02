@@ -1,0 +1,28 @@
+{
+  "name": "uitq-stress-fixture",
+  "private": true,
+  "version": "1.0.0",
+  "main": "expo-router/entry",
+  "description": "uitq's regression fixture: the stress screens and expected values handed over from finance-sample (see README.md). Run it with `uitq run ios|android` from this folder: nothing of uitq is installed here.",
+  "dependencies": {
+    "@swmansion/react-native-bottom-sheet": "1.1.0",
+    "expo": "58.1.0",
+    "expo-constants": "~58.0.16",
+    "expo-haptics": "~58.0.8",
+    "expo-linking": "~58.0.17",
+    "expo-router": "~58.0.33",
+    "expo-status-bar": "~58.0.5",
+    "react": "19.3.0",
+    "react-native": "0.88.1",
+    "react-native-gesture-handler": "~3.3.0",
+    "react-native-reanimated": "4.7.1",
+    "react-native-safe-area-context": "~5.11.1",
+    "react-native-screens": "~4.30.1",
+    "react-native-svg": "15.16.0",
+    "react-native-worklets": "0.13.0"
+  },
+  "devDependencies": {
+    "@types/react": "~19.3.0",
+    "typescript": "~6.0.3"
+  }
+}

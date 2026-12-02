@@ -208,11 +208,20 @@ object NativeTree {
   private fun size(w: Float, h: Float, d: Float) = JSONObject()
     .put("w", r1(ceil(w / d * 10) / 10f)).put("h", r1(ceil(h / d * 10) / 10f))
 
+  /**
+   * The transform a view is drawn with. React Native applies a transform with skewX / skewY as a whole
+   * through View.setAnimationMatrix (kept in a tag, as its own touch targeting reads it), which
+   * View.getMatrix does not include.
+   */
+  fun drawMatrix(v: View): android.graphics.Matrix =
+    (v.getTag(com.facebook.react.R.id.skew_animation_matrix) as? android.graphics.Matrix) ?: v.matrix
+
   private fun boundsInWindow(v: View): RectF {
     val r = RectF(0f, 0f, v.width.toFloat(), v.height.toFloat())
     var cur = v
     while (true) {
-      if (!cur.matrix.isIdentity) cur.matrix.mapRect(r)
+      val m = drawMatrix(cur)
+      if (!m.isIdentity) m.mapRect(r)
       val parent = cur.parent as? View
       if (parent == null) {
         val loc = IntArray(2).also { cur.getLocationInWindow(it) }
@@ -380,7 +389,7 @@ object NativeTree {
     v.contentDescription?.takeIf { it.isNotEmpty() }?.let { node.put("label", it.toString()) }
     // #RRGGBBAA, the same order iOS reports (Android ints are AARRGGBB).
     (v.background as? ColorDrawable)?.let { node.put("backgroundColor", String.format("#%08X", (it.color shl 8) or (it.color ushr 24))) }
-    if (!v.matrix.isIdentity) node.put("transformed", true)
+    if (!drawMatrix(v).isIdentity) node.put("transformed", true)
     node.put("order", myOrder)
     node.put("effectiveAlpha", Math.round(effectiveOpacity * 1000) / 1000.0)
     if (v.z != 0f) node.put("z", r1(v.z / d))

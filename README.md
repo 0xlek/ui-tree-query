@@ -1,17 +1,40 @@
-# ui-tree-query
+# ui-tree-query (uitq)
 
-UI tree query native module
+uitq lets a person or an AI agent check a running React Native app without screenshots or reading the code. It answers questions such as:
 
-## Install (GitHub Packages)
+- Does this text fit?
+- Is this button reachable by a finger, or covered?
+- Do these elements line up?
+- What did this tap re-render?
+- How fast is startup, and what holds it back?
 
-The packages are published to the private GitHub npm registry. Point the `@0xlek` scope at it and authenticate with a token that has `read:packages`:
+It is an Expo native module for debug builds plus a CLI, a local server and a web UI. It reads the app's React fiber tree, the Fabric shadow tree and the native view tree inside the app, and drives the app with real native touches.
+
+- Supported: Expo SDK 58 / React Native 0.88, New Architecture (Fabric) only, iOS simulators and devices, Android emulators and devices. Debug builds only: release builds contain a no-op.
+- Packages: `@0xlek/ui-tree-query` (the module), `@0xlek/ui-tree-query-cli` (the `uitq` CLI and server) and `@0xlek/uitq-noop` (the release stand-in). They are always published together at one version.
+- Docs: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) explains how it works; [docs/TESTING.md](docs/TESTING.md) covers the test suites, the regression fixture and the QA guide.
+
+## Quick start: zero-trace (`uitq run`)
+
+`uitq run` builds and launches a debug build of an Expo project with uitq inside, without writing anything to the project. `git status` is unchanged, and a normal `expo run` or release build has no uitq.
 
 ```sh
-echo "@0xlek:registry=https://npm.pkg.github.com" >> .npmrc
-npm config set //npm.pkg.github.com/:_authToken "$(gh auth token)"
+echo "@0xlek:registry=https://npm.pkg.github.com" >> ~/.npmrc
+npm config set //npm.pkg.github.com/:_authToken "$(gh auth token)"    # a token with read:packages
+npm install -g @0xlek/ui-tree-query-cli@canary
+
+uitq serve &                                   # server, web UI at http://127.0.0.1:8347
+cd my-expo-app
+uitq run ios      [--target <simulator UDID or name>] [--metro-port 8090]
+uitq run android  [--target <AVD name or adb serial>] [--metro-port 8091]
+uitq tree                                      # the app is connected: query it
 ```
 
-App (dev builds only):
+- It builds in a shadow project under `~/.uitq/run/<hash>/`. That folder links to the project's files and holds generated `package.json`, app config and Metro config, plus a copy of the module. Metro runs on the real project, so Fast Refresh follows your edits.
+- iOS simulators build, install and launch with `simctl`. Android goes through Gradle; `adb reverse` carries Metro and the server, and is kept up across USB reconnects. Other devices go through `expo run`.
+- `--metro-port` must be free: `uitq run` refuses a port another Metro already uses.
+
+## Manual install (in the project)
 
 ```sh
 npx expo install @0xlek/ui-tree-query          # or @0xlek/ui-tree-query@canary
@@ -21,91 +44,88 @@ npx expo install @0xlek/ui-tree-query          # or @0xlek/ui-tree-query@canary
 { "expo": { "plugins": [["@0xlek/ui-tree-query", { "url": "ws://192.168.1.10:8347", "label": "my-app" }]] } }
 ```
 
-Production builds carry almost nothing of it, with no change to app code:
+```js
+// babel.config.js: records Reanimated interpolations in dev; points imports at uitq-noop in production
+plugins: ['@0xlek/ui-tree-query/babel']
+```
 
-- iOS: the pod is linked into the Debug configuration only.
-- Android: release builds (and app build types that fall back to release) get an empty module class instead: no native library, no client.
-- JS: add the Babel plugin. In production bundles it points every import of `@0xlek/ui-tree-query` at `@0xlek/uitq-noop` (installed with it), which has the same API and does nothing, so `trace.*` calls can stay in the code.
+- Defaults: iOS simulators reach `ws://localhost:8347` and Android emulators `ws://10.0.2.2:8347`.
+- Android over USB: run `adb reverse tcp:8347 tcp:8347` and set `androidUrl: ws://localhost:8347`.
+- Other devices: `uitq serve --host 0.0.0.0` and the Mac's LAN address in `url`.
+- Production builds carry no uitq: iOS links the pod only into Debug, Android release gets an empty module class, and the babel plugin points JS imports at `@0xlek/uitq-noop`.
 
-  ```js
-  // babel.config.js
-  plugins: ['@0xlek/ui-tree-query/babel']
-  ```
+## What it does
 
-  Production means Metro bundles with dev off (release builds, `expo export`); `['@0xlek/ui-tree-query/babel', { enabled: true }]` forces the real module.
+| Area | Commands |
+| --- | --- |
+| Layout and fit | `tree`, `measure`, `fits`, `squeezed`, `check`, `align`, `compare` (frames or `--styles` against a design), `styles`, `pixel`, `testids` |
+| Overlap and touch | `covered`, `layers`, `touches [--verify]` |
+| Acting like a user | `tap`, `press`, `swipe`, `pinch`, `gesture`, `scroll`, `type` / `focus` / `blur`, `nav`, `back`, `route` |
+| Performance | `perf start/stop/dump/nodes` (renders, commits, causes, findings), `trace` (animation curves and stalls), `fps`, `startup` (cold launch phases, `--compare`) |
+| Build | `run ios\|android` (zero-trace debug build) |
 
-CLI and server:
+Run `uitq --help` for every flag. Some example commands:
 
 ```sh
-npm install -g @0xlek/ui-tree-query-cli
-uitq serve
+uitq check                                    # every intent-free problem on screen, exit 1 on any
+uitq measure --testID 'card-*'                # React vs native rects, status, fit verdict
+uitq tap add-money-confirm                    # a real finger; refuses when a user could not reach it
+uitq press row-3 --hold 800                   # who takes the touch, pressed styles, what changed
+uitq perf start && uitq tap refresh && uitq perf stop
+uitq startup --runs 5 --out a.json && uitq startup --compare a.json b.json
 ```
 
-## Tracing animations and values
+### Output contract
 
-`trace` records values over time into a preallocated native buffer, read back with `uitq trace`. Every function is a JSI host function, so it works on the JS thread and inside worklets on the UI thread. A call only reads a clock and copies values; with no matching recording running it returns immediately. All analysis happens when the recording is dumped. In release builds every function is a no-op.
+- Every query command takes `--json`.
+- Exit codes:
+  - `0` OK;
+  - `1` problems found, a check failed, or the action was refused (a user could not do it, so uitq does not fake it; `--force` overrides);
+  - `2` incomplete (the app could not answer in full, nothing matched, or part of a recording is still on the device).
+- Text output is meant for people and agents alike: one problem per line, with the element and the reason.
 
-```tsx
-import { trace } from '@0xlek/ui-tree-query';
+## Repository layout
 
-trace.start('open-sheet', { watch: { ids: ['sheet', 'backdrop'] } }); // or: uitq trace start open-sheet --watch sheet,backdrop
-trace.mark('open-sheet', 'press');
-trace.log('open-sheet', 'progress', p);           // numbers, strings, booleans or objects
-
-const style = useAnimatedStyle(() =>
-  trace.style('open-sheet', 'sheet', {             // records what the worklet returns, returns it unchanged
-    transform: [{ translateY: interpolate(y.value, [0, 1], [600, 0]) }],
-  })
-);
+```
+packages/ui-tree-query        Expo module: cpp/ (shared C++ core), ios/ (Swift), android/ (Kotlin + JNI), js/
+packages/ui-tree-query-cli    uitq CLI (bin/uitq.js), server and web UI (src/, web/), analyzer entry (native/)
+packages/uitq-noop            release-build stand-in with the same JS API
+example/                      e2e app (layout, text, touch and gesture fixtures), scripts/test-e2e.js
+fixtures/stress/              regression fixture: 20 stress modes, expected values in EXPECTED.md,
+                              run with uitq run (zero-trace), checked by scripts/test-fixtures.js
+scripts/                      test, e2e, fixture, release and publish scripts
 ```
 
-- `watch` samples the listed views on every frame from what is on screen (iOS presentation layer, Android view transform): frame, opacity, transform, and on request `backgroundColor` and `radius`. It sees every kind of animation: Reanimated, the Animated native driver, LayoutAnimation and Core Animation (whose animations are reported with key path, timing and spring parameters). It stores a sample only when a value changes.
-- The Babel plugin (see Install) also records every Reanimated `interpolate` / `interpolateColor` call with its call site in development.
+## Development
 
 ```sh
-uitq trace dump open-sheet       # animations: curve, overshoot, velocity, fps and dropped frames;
-                                 # declared vs rendered lag; interpolations; findings
-uitq trace check open-sheet 'sheet.translateY: 600 -> 0 in 200..400ms' 'no-overshoot backdrop.opacity' \
-  'fps sheet.translateY >= 55' 'lag sheet.translateY <= 2 frames' 'no-drops'
+npm ci
+npm test                                       # C++ core (ASan/UBSan) + CLI + config plugin
+scripts/test-ios.sh <simulator UDID>           # Swift unit tests in the example app
+ANDROID_SERIAL=<serial> scripts/test-android.sh   # Kotlin instrumented tests
+PORT=8347 node scripts/test-e2e.js [ios|android]  # e2e against the running example app
+PORT=8347 node scripts/test-fixtures.js ios|android   # regression fixture (see docs/TESTING.md)
 ```
 
-## Layers and touches
+## Known limitations
 
-```sh
-uitq covered                       # what is drawn over what: hidden shares, overlays, zIndex that loses (e.g. to elevation)
-uitq layers <testID> | --at x,y    # everything under a point, top first, and who a touch there reaches
-uitq press <testID> [--hold ms] [--drag x,y] [--cancel]   # a real native touch; pressed styles while held, changes after
-uitq touches [--verify]            # every pressable: does a touch at its middle reach it, or does a parent take it?
-```
-
-- Paint order comes from the native view tree: window level, subview order and `zPosition` on iOS; Z (elevation, translationZ) and drawing order (`zIndex`) on Android. An element hidden entirely by opaque views drawn over it has the status `covered`.
-- `press` sends real touches: `MotionEvent`s on Android, and on iOS a `UITouch` / `UIEvent` through `UIApplication.sendEvent` (private UIKit API; the module is debug-only). React Native's responder system, Gesture Handler and native scrolling see them like a finger.
-- Conflicts are proven with Pressability's own state while the touch is held, for example a card with a capture handler that takes its button's press.
-
-## Gestures
-
-Fingers as a person moves them, played natively at display rate with multi-touch events (UITouch + HID hand events on iOS, multi-pointer MotionEvents on Android). Fingers land and lift at their exact planned times and keep reporting while held still, so double taps, flings and stops behave as on a device. The finger is sampled like a touchscreen: at twice the display's refresh rate (120 Hz at 60 Hz, 240 Hz on 120 Hz screens), read on the device, each sample at its own time and place even when a frame is late. On iPhones with ProMotion, add `CADisableMinimumFrameDurationOnPhone` (true) to the app's Info.plist so frames above 60 Hz are allowed too.
-
-```sh
-uitq press row-1 --taps 2                                # double tap
-uitq swipe --from 200,700 --to 200,300 --duration 150    # released while moving: a scroll view flings
-uitq swipe --path "60,400 200,300 340,400" --ease ease-in-out --release hold
-uitq swipe feed --moves "up 50%, down 50%" --repeat 3    # one finger, up and down three times, then released
-uitq pinch photo --scale 2 --rotate 15                   # two fingers spreading and turning
-uitq gesture --file gesture.json                         # any fingers: {"strokes":[{"points":[{"t","x","y","ease"}]}]}
-```
-
-Each prints how the scroll views under the finger moved (and how far they kept going after release), or the element's frame before and after.
+- Debug builds only. `startup` numbers are relative (Metro bundle, unoptimised JS); compare runs on the same host. Timings move with host load; counts and causes do not.
+- `startup`:
+  - iOS needs a simulator of this Mac; Android works on emulators and USB devices;
+  - when a screen waits on a fetch longer than `--quiet`, raise `--quiet`.
+- Third-party native widgets: geometry, cover and fit are verified for the SWM bottom sheet. Android touch predictions for library scrims can be wrong, but observed touches (`press`, `touches --verify`) are authoritative.
+- `swipe` doesn't name a library's own native pan gesture.
+- iOS private APIs are used for touch injection (UITouch/IOHID) and `--software-keyboard` (UIKeyboardImpl). The module is debug-only, but a new iOS version can break them.
+- `uitq run`:
+  - a bare project's committed `ios/` / `android/` is copied into the shadow once and not refreshed;
+  - physical iOS devices go through `expo run` (not verified on every setup).
+- `compare` has no RTL mirroring of an LTR reference.
 
 ## Release
 
 Publishing runs in GitHub Actions (`.github/workflows/ci.yml`) after the tests pass.
 
-- Canary (test releases): every push to `main`, or a manual run on any branch, publishes `<next>-canary.<run>.<sha>` under the `canary` dist-tag. Install with `@0xlek/ui-tree-query@canary` and `@0xlek/ui-tree-query-cli@canary`.
-- Prod: pushing a `v*` tag publishes the package.json version under `latest`.
+- Canary: every push to `main` (or `gh workflow run CI --ref <branch>`) publishes `<next>-canary.<run>.<sha>` under the `canary` tag.
+- Prod: a `v*` tag publishes the package.json version under `latest` (`npm run release -- patch`).
 
-```sh
-npm run release -- patch     # prod: bump the packages, commit, tag, push
-npm run release -- --current # prod: tag and push the current version
-gh workflow run CI --ref <branch>  # canary from any branch
-```
+See [CHANGELOG.md](CHANGELOG.md).

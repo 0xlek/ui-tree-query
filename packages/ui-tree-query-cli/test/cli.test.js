@@ -821,7 +821,7 @@ test('tap refuses an element under the LogBox toast container, which takes the t
   await new Promise((r) => setTimeout(r, 100));
   const r = await uitq(['tap', 'ls-row-2999', '--port', String(port)]);
   assert.equal(r.code, 1, r.stdout + r.stderr);
-  assert.match(r.stderr, /under React Native LogBox toast \(dev only\): React Native LogBox toast \(dev only\) takes touches there \(its container is wider than the toast\)/);
+  assert.match(r.stderr, /under React Native LogBox toast \(dev only\), which takes touches there \(its container is wider than the toast\)/);
   assert.equal(touched, false);
 });
 

@@ -221,6 +221,20 @@ class NativeTreeTest {
     }
   }
 
+  @Test fun aSkewedViewsFrameIsWhereItIsDrawn() = onMain {
+    // React Native draws skewX through View.setAnimationMatrix (kept in a tag), not View.getMatrix:
+    // fixture geo-skew, 80x40 skewed 30 deg, is drawn 103.1 wide.
+    val r = root()
+    val v = View(context).child(r, 40, 0, 80, 40, id = 2)
+    val m = android.graphics.Matrix().apply { setSkew(Math.tan(Math.toRadians(30.0)).toFloat(), 0f, 40f, 20f) }
+    v.setTag(com.facebook.react.R.id.skew_animation_matrix, m)
+    v.setAnimationMatrix(m)
+    val node = find(snap(r), 2)!!
+    val f = node.getJSONObject("screenFrame")
+    assertEquals(103.1, f.getDouble("w"), 0.2)
+    assertTrue(node.optBoolean("transformed"))
+  }
+
   @Test fun aTypedTextsColorIsItsSpansNotTheThemes() = onMain {
     // A dark theme makes the field's text color white; React Native colours the typed text with a span
     // (black by default): black is drawn, and reported.
