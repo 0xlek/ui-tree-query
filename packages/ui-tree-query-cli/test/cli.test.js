@@ -458,6 +458,50 @@ test('check lists every invariant problem in one call and exits 1; --allow accep
   assert.match(a.stdout, /no problems[\s\S]*4 allowed by --allow/);
 });
 
+test('check says elements under the same open sheet in one line', async (t) => {
+  const port = await freePort();
+  const server = await serve(port, tmpDir());
+  t.after(() => server.child.kill());
+  const under = (id) => ({ testID: id, type: 'RCTView', coverage: { opaque: 1, by: [{ testID: 'add-money-sheet', type: 'RCTView', opaque: true, share: 1 }] } });
+  const app = await fakeApp(port, hello({ platform: 'ios', os: 'iOS 26' }), (m) => {
+    const ok = (result) => ({ type: 'response', id: m.id, ok: true, result });
+    if (m.cmd === 'squeezed') return ok({ nodes: [] });
+    if (m.cmd === 'covered') return ok({ nodes: ['a', 'b', 'c', 'd', 'e', 'f'].map(under), overlays: [] });
+    if (m.cmd === 'touchmap') return ok({ nodes: [] });
+    return ok({});
+  });
+  t.after(() => app.close());
+  await new Promise((r) => setTimeout(r, 100));
+  const r = await uitq(['check', '--port', String(port)]);
+  assert.equal(r.code, 1, r.stdout + r.stderr);
+  assert.match(r.stdout, /check · 1 problem\b/);
+  assert.match(r.stdout, /covered\s+6 elements\s+hidden under add-money-sheet \(RCTView\): a, b, c, d and 2 more/);
+  const a = await uitq(['check', '--port', String(port), '--allow', 'a', '--allow', 'b', '--allow', 'c']);
+  assert.match(a.stdout, /check · 3 problems[\s\S]*3 allowed/);
+});
+
+test('iOS back refuses while a sheet is shown, even where the stack under it could go back', async (t) => {
+  // finance-sample: the Add money sheet left over Budgets took the edge swipe.
+  const port = await freePort();
+  const server = await serve(port, tmpDir());
+  t.after(() => server.child.kill());
+  let sent = false;
+  const app = await fakeApp(port, hello({ platform: 'ios', os: 'iOS 26' }), (m) => {
+    const ok = (result) => ({ type: 'response', id: m.id, ok: true, result });
+    if (m.cmd === 'route') return ok({ ok: true, found: true, focused: ['budgets'], navigators: [{ type: 'stack', index: 1, routes: [{ name: '(tabs)' }, { name: 'budgets' }] }] });
+    if (m.cmd === 'screens') return ok({ ok: true, screens: [] });
+    if (m.cmd === 'measure') return ok({ joined: [{ type: 'BottomSheetView', modalContent: 'add-money-sheet', tag: 9, status: 'visible', modal: true }] });
+    if (m.cmd === 'gesture' || m.cmd === 'back') sent = true;
+    return ok({ ok: true });
+  });
+  t.after(() => app.close());
+  await new Promise((r) => setTimeout(r, 100));
+  const r = await uitq(['back', '--port', String(port)]);
+  assert.notEqual(r.code, 0);
+  assert.match(r.stdout + r.stderr, /add-money-sheet is a sheet shown over budgets/);
+  assert.equal(sent, false);
+});
+
 test('nav warns about a modal left over from the previous screen', async (t) => {
   // finance-sample: the Add money sheet stayed open over Budgets after a push.
   const port = await freePort();
@@ -469,7 +513,7 @@ test('nav warns about a modal left over from the previous screen', async (t) => 
     if (m.cmd === 'open') { focused = ['budgets']; return ok({ ok: true, action: 'open' }); }
     if (m.cmd === 'route') return ok({ ok: true, found: true, focused, navigators: [{ type: 'stack', index: focused[0] === 'budgets' ? 1 : 0, routes: [{ name: '(tabs)' }, { name: 'budgets' }] }] });
     if (m.cmd === 'screens') return ok({ ok: true, screens: [] });
-    if (m.cmd === 'measure') return ok({ joined: [{ testID: 'add-money-sheet', type: 'BottomSheetView', tag: 9, status: 'visible', modal: true }] });
+    if (m.cmd === 'measure') return ok({ joined: [{ type: 'BottomSheetView', modalContent: 'add-money-sheet', tag: 9, status: 'visible', modal: true }] });
     return ok({});
   });
   t.after(() => app.close());

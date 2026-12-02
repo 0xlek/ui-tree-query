@@ -737,20 +737,11 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
         if (nativeOf(fibers[(size_t)a].get("tag"))) break;
       }
     }
-    // A library's own native component that its library moves itself (a bottom sheet's surface resting
-    // at a detent, laid out full height by React and slid down natively): the same, so it and what is
-    // inside it are where the library put them, not misplaced or off screen.
-    auto ty0 = str(f.get("type"));
-    bool libraryPlaced = ty0 && !ty0->empty() && ty0->rfind("RCT", 0) != 0 && ty0->rfind("RNS", 0) != 0 && ty0->rfind("RNSVG", 0) != 0 &&
-                         ty0->rfind("RNG", 0) != 0 && *ty0 != "View" && *ty0 != "Text" && *ty0 != "Image" && nativeOf(f.get("tag")) &&
-                         !(at(f, "props", "style") && at(f, "props", "style")->get("transform"));
-    if (auto ty = str(f.get("type")); modalChild || libraryPlaced || (ty && (ty->rfind("RNSModalScreen", 0) == 0 || ty->rfind("RNSScreen", 0) == 0 || ty->rfind("RNSFullWindowOverlay", 0) == 0))) {
+    if (auto ty = str(f.get("type")); modalChild || (ty && (ty->rfind("RNSModalScreen", 0) == 0 || ty->rfind("RNSScreen", 0) == 0 || ty->rfind("RNSFullWindowOverlay", 0) == 0))) {
       auto nv = nativeOf(f.get("tag"));
       auto nf = nv ? Rect::from(nv->get("frame")) : std::nullopt;
       auto r = Rect::from(f.get("rect"));
-      // A library's view counts as moved only when it kept its size (an offset, not a wrong layout).
-      bool sameSize = nf && r && std::fabs(nf->w - r->w) <= 1 && std::fabs(nf->h - r->h) <= 1;
-      if (nf && r && (!libraryPlaced || modalChild || sameSize)) {
+      if (nf && r) {
         double dx = nf->x - (r->x + rp.wx), dy = nf->y - (r->y + rp.wy);
         if (std::fabs(dx) > kEps || std::fabs(dy) > kEps) {
           shift = {dx, dy};
@@ -954,11 +945,12 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
     if (isTextHost(str(reactNodes[*it].get("type")))) continue;
     // A Modal's content is drawn in the presented window, not around its placeholder.
     if (auto mty = str(reactNodes[*it].get("type")); mty && (*mty == "ModalHostView" || *mty == "RCTModalHostView")) continue;
+    // A host that moves its content itself (a bottom sheet's card slid to its detent or parked below
+    // the screen): the content is where the host put it, not an overflow of the host.
+    if (!g.scroll && fibers[*it].get("originOffset")) continue;
     for (size_t c : hostChildren[(long)*it]) {
       const HostGeom &cg = geom[c];
       if (cg.hidden || !cg.frame || cg.inSvg) continue;
-      // Moved by its library or the platform (a sheet slid down to a detent): not an overflow of this one.
-      if (nativeShift.count(c) && !nativeShift.count(*it)) continue;
       Rect extent = *cg.frame;
       if (cg.painted && !cg.clips) extent = extent.unite(*cg.painted);
       g.painted = g.painted ? g.painted->unite(extent) : extent;
@@ -2487,7 +2479,8 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
         for (auto &ow : o->a) moved = moved || (ow.isStr() && (ow.s.rfind("AnimatedComponent(", 0) == 0 || ow.s.rfind("Animated(", 0) == 0));
       }
       if (auto hv = nativeOf(fibers[(size_t)h].get("tag")); hv && truthy(hv->get("transformed"))) moved = true;
-      if (nativeShift.count((size_t)h)) moved = true;  // placed by its library or the platform
+      // Inside a host that moves its content (a sheet's card at its detent): placed there on purpose.
+      if (h != (long)i && fibers[(size_t)h].get("originOffset") && !geom[(size_t)h].scroll) moved = true;
     }
     std::optional<Rect> bounds = screen;
     if (nv) {
@@ -2541,7 +2534,7 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
           auto bc = rgba(under);
           if (bc && (*tc)[3] >= 5) {
             int d = std::max({std::abs((*tc)[0] - (*bc)[0]), std::abs((*tc)[1] - (*bc)[1]), std::abs((*tc)[2] - (*bc)[2])});
-            if (d <= 8) why = "its color " + *str(ts->get("color")) + " is the background's under it (" + *str(under) + ")";
+            if (d <= 8) why = "its color " + *str(ts->get("color")) + " is the same as the background under it (" + *str(under) + ")";
           }
         }
       }
@@ -2577,11 +2570,27 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
       if (auto v = at(rn, "props", k)) j.set(k, *v);
     }
     if (auto hid = a11yHidden(i); !hid.empty()) j.set("a11yHidden", Json::string(hid));
+    if (auto oo = fibers[i].get("originOffset")) j.set("originOffset", *oo);  // it moves its children (scroll, sheet card)
     // A library's modal (a modal bottom sheet's host) while it is open: Back closes it, as it closes a
     // Modal. A sheet kept mounted while closed sits at index 0 (its closed detent): not shown.
     if (truthy(at(rn, "props", "modal"))) {
       const Json *index = at(rn, "props", "index");
-      if (!(index && index->isNum() && index->n <= 0)) j.set("modal", Json::boolean(true));
+      if (!(index && index->isNum() && index->n <= 0)) {
+        j.set("modal", Json::boolean(true));
+        // What is in it, by the first test id inside (the host itself is the library's view).
+        std::vector<long> todo{(long)i};
+        for (size_t seen = 0; !todo.empty() && seen < 2000; seen++) {
+          long h = todo.front();
+          todo.erase(todo.begin());
+          if (h != (long)i) {
+            if (auto id = str(reactNodes[(size_t)h].get("testID")); id && !id->empty()) {
+              j.set("modalContent", Json::string(*id));
+              break;
+            }
+          }
+          if (auto ch = hostChildren.find(h); ch != hostChildren.end()) todo.insert(todo.end(), ch->second.begin(), ch->second.end());
+        }
+      }
     }
     j.set("status", Json::string(status));
     if (drawnShare) j.set("drawnShare", Json::number(*drawnShare));

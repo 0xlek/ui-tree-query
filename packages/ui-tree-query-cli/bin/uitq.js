@@ -535,6 +535,7 @@ async function main() {
       const by = ((n.coverage || {}).by || []).filter((b) => b.opaque && !b.devOverlay);
       if (n.stack || !by.length || !((n.coverage || {}).opaque >= 0.1)) continue;
       add(n, 'covered', `${Math.round(n.coverage.opaque * 100)}% hidden under ${by.map(layersFmt.who).join(', ')}`);
+      found[found.length - 1].under = layersFmt.who(by[0]);
     }
     for (const ov of (cv.result && cv.result.overlays) || []) {
       if (ov.transparent) add(ov, 'touch-blocker', `draws nothing over ${Math.round(ov.coversScreen * 100)}% of the screen but takes the touches there`);
@@ -546,6 +547,15 @@ async function main() {
     }
     let kept = found, allowed = 0;
     if (o.allow) ({ kept, allowed } = allowNodes(found, o.allow));
+    // Many elements under the same thing (a modal sheet open over the screen): one line for them.
+    const byCover = new Map();
+    for (const f of kept) if (f.kind === 'covered') byCover.set(f.under, [...(byCover.get(f.under) || []), f]);
+    for (const [under, list] of byCover) {
+      if (list.length < 4) continue;
+      const first = kept.indexOf(list[0]);
+      for (const f of list) kept.splice(kept.indexOf(f), 1);
+      kept.splice(first, 0, { kind: 'covered', verdict: 'covered', type: `${list.length} elements`, problem: `hidden under ${under}: ${list.slice(0, 4).map((f) => f.testID || (f.text ? `"${f.text}"` : f.type)).join(', ')}${list.length > 4 ? ` and ${list.length - 4} more` : ''}`, members: list.map((f) => f.testID || f.text || f.type) });
+    }
     if (kept.length) process.exitCode = 1;
     if (o.json) return console.log(JSON.stringify({ device: dev, ok: kept.length === 0, problems: kept.map(({ verdict, ...rest }) => rest), allowed }, null, 2));
     const { c } = format;
@@ -1124,7 +1134,7 @@ async function main() {
       const m = await query({ port, device: dev, cmd: 'measure', params: { visibleOnly: true }, waitMs: 5000 });
       const joined = (m.result && m.result.joined) || [];
       const modal = joined.find((j) => (/^(RCT)?ModalHostView$|^RNSModalScreen$/.test(String(j.type)) || j.modal === true) && j.status !== 'detached');
-      return { state: afterDiff.state(joined), modal: modal && (modal.testID || modal.type) };
+      return { state: afterDiff.state(joined), modal: modal && (modal.testID || modal.modalContent || modal.type) };
     };
     const shown = isBack || cmd === 'nav' ? await onScreen() : null;
     // iOS: the screen on top may be presented (a modal / formSheet route, a page sheet). The back
@@ -1141,8 +1151,9 @@ async function main() {
     if (isBack && !o.force && !sheet) {
       const r = before.result || {};
       const canGoBack = (r.navigators || []).some((n) => n.index > 0);
-      // A Modal closes with Android's back key; on iOS a sheet closes by a swipe down, not the edge swipe.
-      if (shown.modal && /^ios/.test(dev) && (!r.found || !canGoBack)) {
+      // A Modal closes with Android's back key; on iOS a sheet closes by a swipe down, not the edge swipe
+      // (which the sheet over the screen takes, even when the stack under it could go back).
+      if (shown.modal && /^ios/.test(dev)) {
         throw refusal(`${dev} · ${shown.modal} is a sheet shown over ${settleNav.routeText(was)}: on iOS it closes by a swipe down, not the back swipe. Run uitq swipe <sheet testID> --dismiss, or add --force to send the back swipe anyway.`, { status: 'sheet' });
       }
       if (!shown.modal && (!r.found || !canGoBack)) {

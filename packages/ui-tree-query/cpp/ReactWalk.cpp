@@ -98,6 +98,9 @@ void addLayout(Walk &w) {
     if (k && k->isNum() && k->n == 5 && t && t->isNum()) wanted.insert(int(t->n));
   }
   std::unordered_map<int, std::pair<Json, Json>> byTag;
+  // Hosts that move their children themselves (a ScrollView's offset, a bottom sheet's card at its
+  // detent): their content origin offset, which `rect` and `box` of the children already include.
+  std::unordered_map<int, std::pair<double, double>> originOf;
   fr::LayoutableShadowNode::LayoutInspectingPolicy withT{};
   withT.includeTransform = true;
   withT.includeViewportOffset = true;
@@ -122,6 +125,15 @@ void addLayout(Walk &w) {
       if (wanted.count(tag) && !byTag.count(tag)) {
         byTag.emplace(tag, std::make_pair(rectJson(fr::LayoutableShadowNode::computeRelativeLayoutMetrics(path, withT)),
                                           rectJson(fr::LayoutableShadowNode::computeRelativeLayoutMetrics(path, without))));
+        // dynamic_cast finds no type info in React Native's prebuilt Android library: there, views
+        // (ConcreteViewShadowNode, so layoutable) are recognised by their trait. The offset is read from
+        // the same revision as `rect`, so the two agree.
+        const auto *l = dynamic_cast<const fr::LayoutableShadowNode *>(child);
+        if (!l && child->getTraits().check(fr::ShadowNodeTraits::Trait::ViewKind)) l = static_cast<const fr::LayoutableShadowNode *>(child);
+        if (l) {
+          fr::Point o = l->getContentOriginOffset(false);
+          if (std::isfinite(o.x) && std::isfinite(o.y) && (std::fabs(o.x) > 0.01 || std::fabs(o.y) > 0.01)) originOf[tag] = {o.x, o.y};
+        }
       }
       stack.push_back({child, 0});
     }
@@ -135,6 +147,12 @@ void addLayout(Walk &w) {
     auto it = t && t->isNum() ? byTag.find(int(t->n)) : byTag.end();
     n.set("rect", it == byTag.end() ? zeros : it->second.first);
     n.set("box", it == byTag.end() ? zeros : it->second.second);
+    if (auto o = t && t->isNum() ? originOf.find(int(t->n)) : originOf.end(); o != originOf.end()) {
+      Json off = Json::array();
+      off.push(Json::number(o->second.first));
+      off.push(Json::number(o->second.second));
+      n.set("originOffset", std::move(off));
+    }
   }
 }
 

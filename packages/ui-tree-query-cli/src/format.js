@@ -105,10 +105,10 @@ function devices(list) {
   ]), ['ID', 'APP', 'BUNDLE ID', 'VERSION', 'PLATFORM', 'OS', 'DEVICE', 'STATE', 'LAST SEEN', 'LABEL']);
 }
 
-function header(res) {
+function header(res, { keyboard: withKeyboard = true } = {}) {
   const r = obj(res);
   const kb = obj(obj(r.result).keyboard);
-  const keyboard = num(kb.h) ? ` · keyboard ${rect(kb)}` : '';
+  const keyboard = withKeyboard && num(kb.h) ? ` · keyboard ${rect(kb)}` : '';
   return c.dim(`${clean(r.device) || '?'} · ${clean(r.app) || ''} · ${num(r.ms) === null ? '?' : r.ms} ms`) + (keyboard ? c.yellow(keyboard) : '');
 }
 
@@ -299,7 +299,8 @@ function action(res, position) {
     const noKeyboard = (r.action === 'focus' || r.action === 'type') && state && obj(state).focused === true && p.keyboard === null
       ? c.yellow(`\nThe field is focused but no software keyboard is on screen. On an iOS simulator a connected hardware keyboard hides it: run again with --software-keyboard (it then shows until the app restarts), or turn the hardware keyboard off in Device Hub (Device > Keyboard) or Simulator (I/O > Keyboard > Connect Hardware Keyboard). On Android, check the input method (for example Gboard's stylus handwriting mode).`)
       : '';
-    return `${header(res)} · ${verb} ${c.cyan(clean(r.testID))}${state ? ` · ${inputText(state)}` : ''}${kb}${cover}${timing}${noKeyboard}`;
+    // The keyboard is said once, after the field: as it is once the field settled.
+    return `${header(res, { keyboard: !position })} · ${verb} ${c.cyan(clean(r.testID))}${state ? ` · ${inputText(state)}` : ''}${kb}${cover}${timing}${noKeyboard}`;
   }
   if (r.action !== 'scroll') {
     if (r.via === 'touch') return `${header(res)} · tapped ${c.cyan(clean(r.testID))}${c.dim(` (a finger at ${r1(num(obj(r.at).x) ?? 0)},${r1(num(obj(r.at).y) ?? 0)}${r.receiver ? `, taken by ${clean(r.receiver)}` : ''})`)}`;

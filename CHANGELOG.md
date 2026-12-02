@@ -3,6 +3,18 @@
 User-visible changes of @0xlek/ui-tree-query and @0xlek/ui-tree-query-cli, newest first. IDs refer to
 the canary.21 audit (A = bug, B = feature, C = gestures).
 
+## 0.1.0-canary.66
+
+- A host that moves its children itself (a bottom sheet's card at its detent or parked below the
+  screen, read from the shadow tree's content origin offset): its content is where the host put it,
+  so neither it nor its ancestors are "overflowing" or "exceeds-screen". Replaces canary.65's
+  native-offset guess, which never matched (React's layout already includes the offset).
+- `check` says elements under the same thing (an open sheet) in one line.
+- nav/back name an open library sheet by the first test id inside it.
+- iOS `back` refuses while a sheet is shown, also where the stack under it could go back.
+- `focus`/`type` say the keyboard once.
+- `measure` shows `originOffset` for hosts that move their children.
+
 ## 0.1.0-canary.65
 
 - `uitq check`: the intent-free checks in one call, problems only, exit 1 on any (text that does not

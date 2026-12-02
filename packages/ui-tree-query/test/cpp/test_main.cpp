@@ -664,16 +664,26 @@ TEST(elements_hidden_from_screen_readers_are_said_per_platform) {
 }
 
 TEST(a_library_view_its_library_slid_down_is_not_overflowing_or_off_screen) {
-  // finance-sample's Add money sheet (iOS): BottomSheetSurfaceView is laid out full height by React
-  // (0,0 390x844) and slid down natively to its detent (0,359): its ancestors do not overflow, and it
-  // is not "exceeds-screen". An app view placed wrong still is.
-  std::string native = window(nv(10, 0, 0, 390, 844, "", nv(11, 0, 359, 390, 844, R"(,"visibleRect":{"x":0,"y":359,"w":390,"h":485})",
-                                                                   nv(12, 0, 359, 390, 797, R"(,"visibleRect":{"x":0,"y":359,"w":390,"h":485})"))), 390, 844);
-  std::string r = react({fiber(-1, 3, nullptr, 0, "null"), fiber(0, 5, "BottomSheetView", 10, "{}", arr4(0, 0, 390, 844)),
-                         fiber(1, 5, "BottomSheetSurfaceView", 11, "{}", arr4(0, 0, 390, 844)),
-                         fiber(2, 5, "BottomSheetContentWrapperView", 12, "{}", arr4(0, 0, 390, 797))});
+  // finance-sample's Add money sheet (@swmansion/react-native-bottom-sheet): BottomSheetView's shadow
+  // node gives its children a content origin offset (the card at its detent, 359 pt down; parked at
+  // the screen's height when closed). React's layout and the native frames agree on 0,359 390x844:
+  // the card reaches past the screen bottom on purpose. Neither it nor its ancestors are flagged.
+  for (double y : {359.0, 844.0}) {
+    std::string vr = R"(,"visibleRect":{"x":0,"y":)" + std::to_string(y) + R"(,"w":390,"h":)" + std::to_string(844 - y) + "}";
+    std::string native = window(nv(9, 0, 0, 390, 844, "", nv(10, 0, 0, 390, 844, "", nv(11, 0, y, 390, 844, vr, nv(12, 0, y, 390, 797, vr)))), 390, 844);
+    std::string r = react({fiber(-1, 3, nullptr, 0, "null"), fiber(0, 5, "RNCSafeAreaProvider", 9, "{}", arr4(0, 0, 390, 844)),
+                           fiber(1, 5, "BottomSheetView", 10, "{}", arr4(0, 0, 390, 844), R"(,"originOffset":[0,)" + std::to_string(y) + "]"),
+                           fiber(2, 5, "BottomSheetSurfaceView", 11, "{}", arr4(0, y, 390, 844)),
+                           fiber(3, 5, "BottomSheetContentWrapperView", 12, "{}", arr4(0, y, 390, 797))});
+    Json f = query("squeezed", R"({"visibleOnly":false})", native, r);
+    CHECK(f.get("nodes")->a.empty());
+  }
+  // Without the offset (an app View laid out past the screen), the same layout is still reported.
+  std::string native = window(nv(9, 0, 0, 390, 844, "", nv(10, 0, 0, 390, 844, "", nv(11, 0, 359, 390, 844))), 390, 844);
+  std::string r = react({fiber(-1, 3, nullptr, 0, "null"), fiber(0, 5, "RCTView", 9, "{}", arr4(0, 0, 390, 844)),
+                         fiber(1, 5, "RCTView", 10, "{}", arr4(0, 0, 390, 844)), fiber(2, 5, "RCTView", 11, R"({"testID":"card"})", arr4(0, 359, 390, 844))});
   Json f = query("squeezed", R"({"visibleOnly":false})", native, r);
-  CHECK(f.get("nodes")->a.empty());
+  CHECK(!f.get("nodes")->a.empty());
 }
 
 TEST(text_nobody_can_read_is_invisible_text) {
