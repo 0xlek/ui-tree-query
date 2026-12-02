@@ -166,6 +166,10 @@ test('styles says when the system text size scaled a font, and measure says when
   const res = { device: 'd', result: { fontScale: 1.353, nodes: [{ testID: 'fs-scaled', type: 'RCTText', tag: 1, status: 'visible',
     react: { text: { fontSize: 16 } }, native: { text: { fontSize: 21.65 } }, diffs: [{ prop: 'text.fontSize', react: 16, native: 21.65 }] }] } };
   assert.match(strip(styles(res)), /≠\s+text\.fontSize\s+16\s+21\.65 \(system text size ×1\.35\)/);
+  // Capped below the system size by maxFontSizeMultiplier: both are said.
+  res.result.nodes[0].native.text.fontSize = 19.2;
+  res.result.nodes[0].diffs[0].native = 19.2;
+  assert.match(strip(styles(res)), /system text size ×1\.35, capped at ×1\.2 by maxFontSizeMultiplier/);
   // Without a raised system text size, a difference is just a difference.
   res.result.fontScale = undefined;
   assert.doesNotMatch(strip(styles(res)), /system text size/);

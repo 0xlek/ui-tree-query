@@ -3,6 +3,13 @@
 User-visible changes of @0xlek/ui-tree-query and @0xlek/ui-tree-query-cli, newest first. IDs refer to
 the canary.21 audit (A = bug, B = feature, C = gestures).
 
+## 0.1.0-canary.62
+
+- An element hidden by aria-hidden is said as "aria-hidden" (what the code declares), not the
+  platform prop React Native maps it to; the walk keeps aria-hidden from the components around a view.
+- `styles`: a font capped below the system text size says both ("system text size ×1.35, capped at
+  ×1.2 by maxFontSizeMultiplier").
+
 ## 0.1.0-canary.61
 
 - Elements hidden from screen readers (aria-hidden; accessibilityElementsHidden on iOS;

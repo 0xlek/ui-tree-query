@@ -640,7 +640,9 @@ TEST(elements_hidden_from_screen_readers_are_said_per_platform) {
                          fiber(1, 5, "RCTView", 11, R"({"testID":"ax-h-btn","accessibilityRole":"button"})", arr4(0, 0, 100, 40), press),
                          fiber(0, 5, "RCTView", 12, R"({"testID":"ax-n","importantForAccessibility":"no-hide-descendants"})", arr4(0, 60, 400, 50)),
                          fiber(3, 5, "RCTView", 13, R"({"testID":"ax-n-btn","accessibilityRole":"button"})", arr4(0, 60, 100, 40), press),
-                         fiber(0, 5, "RCTView", 14, R"({"testID":"ax-aria","aria-hidden":true,"accessibilityRole":"button"})", arr4(0, 120, 100, 40), press),
+                         // React Native's View maps aria-hidden to the platform prop: the host carries only that.
+                         fiber(0, 11, "View", 0, "null", "null", R"(,"ariaHidden":true)"),
+                         fiber(5, 5, "RCTView", 14, R"({"testID":"ax-aria","accessibilityElementsHidden":true,"importantForAccessibility":"no-hide-descendants","accessibilityRole":"button"})", arr4(0, 120, 100, 40), press),
                          fiber(0, 5, "RCTView", 15, R"({"testID":"ax-plain","accessibilityRole":"button"})", arr4(0, 180, 100, 40), press)});
   auto hidden = [&](const char *platform, const char *id) {
     std::string native = window(nv(10, 0, 0, 400, 50, "", nv(11, 0, 0, 100, 40)) + "," + nv(12, 0, 60, 400, 50, "", nv(13, 0, 60, 100, 40)) + "," +

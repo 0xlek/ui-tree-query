@@ -376,10 +376,16 @@ function styles(res, { diffsOnly = false } = {}) {
     const fontScale = num(obj(obj(res).result).fontScale);
     const scaled = (k) => k === 'text.fontSize' && fontScale && fontScale > 1 && num(react[k]) && num(native[k]) &&
       native[k] / react[k] > 1.001 && native[k] / react[k] <= fontScale + 0.05;
+    // Well under the system's size: capped (maxFontSizeMultiplier). Android scales large sizes a little
+    // less than its setting (nonlinear from Android 14), so only a clear gap counts as a cap.
+    const r2 = (v) => Math.round(v * 100) / 100;
+    const scaleNote = (ratio) => ratio < 0.9 * fontScale
+      ? ` (system text size ×${r2(fontScale)}, capped at ×${r2(ratio)} by maxFontSizeMultiplier)`
+      : ` (system text size ×${r2(ratio)})`;
     const rows = keys.map((k) => [
       diffs.has(k) ? c.red('≠') : k in react && k in native ? c.green('=') : c.dim('·'),
       c.dim(clean(k)), cell(react[k]), (k in native || !why[k] ? cell(native[k]) : c.yellow(clean(why[k]))) +
-        (diffs.has(k) && scaled(k) ? c.dim(` (system text size ×${Math.round((native[k] / react[k]) * 100) / 100})`) : ''),
+        (diffs.has(k) && scaled(k) ? c.dim(scaleNote(native[k] / react[k])) : ''),
     ]);
     const count = diffs.size ? c.red(` · ${diffs.size} difference${diffs.size === 1 ? '' : 's'}`) : '';
     const head = `${c.bold(label(n))} ${c.dim(`${clean(n.type)} #${str(n.tag) || '-'} · ${clean(n.status)}`)}${count}`;

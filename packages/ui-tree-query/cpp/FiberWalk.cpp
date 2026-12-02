@@ -50,7 +50,7 @@ std::optional<long long> whole(const jsi::Value &v) {
 
 struct Names {
   jsi::PropNameID tag, stateNode, canonical, nativeTag, memoizedProps, memoizedState, child, sibling, type, displayName,
-      name, render, next, current, touchState, getValue, containerInfo, containerTag, testID, get, set;
+      name, render, next, current, touchState, getValue, containerInfo, containerTag, testID, get, set, ariaHidden;
   explicit Names(jsi::Runtime &rt)
       : tag(jsi::PropNameID::forAscii(rt, "tag")), stateNode(jsi::PropNameID::forAscii(rt, "stateNode")),
         canonical(jsi::PropNameID::forAscii(rt, "canonical")), nativeTag(jsi::PropNameID::forAscii(rt, "nativeTag")),
@@ -62,7 +62,8 @@ struct Names {
         current(jsi::PropNameID::forAscii(rt, "current")), touchState(jsi::PropNameID::forAscii(rt, "_touchState")),
         getValue(jsi::PropNameID::forAscii(rt, "__getValue")), containerInfo(jsi::PropNameID::forAscii(rt, "containerInfo")),
         containerTag(jsi::PropNameID::forAscii(rt, "containerTag")), testID(jsi::PropNameID::forAscii(rt, "testID")),
-        get(jsi::PropNameID::forAscii(rt, "get")), set(jsi::PropNameID::forAscii(rt, "set")) {}
+        get(jsi::PropNameID::forAscii(rt, "get")), set(jsi::PropNameID::forAscii(rt, "set")),
+        ariaHidden(jsi::PropNameID::forAscii(rt, "aria-hidden")) {}
 };
 
 // Touch handlers whose presence decides which element a touch reaches (only their names are copied).
@@ -411,6 +412,12 @@ class Walker {
       o.set("kind", Json::number(kind));
       if (auto t = name(read(f, n.type), 0)) o.set("type", Json::string(*t));
       jsi::Value sn = read(f, n.stateNode);
+      // aria-hidden as the app wrote it: React Native's View turns it into the platform's prop
+      // (accessibilityElementsHidden, importantForAccessibility) before the host sees it.
+      if (kind == 0 || kind == 1 || kind == 11 || kind == 14 || kind == 15) {
+        jsi::Value ah = read(read(f, n.memoizedProps), n.ariaHidden);
+        if (ah.isBool() && ah.getBool()) o.set("ariaHidden", Json::boolean(true));
+      }
       if (kind == 5) {
         if (auto t = whole(read(read(sn, n.canonical), n.nativeTag))) o.set("tag", Json::number(double(*t)));
         jsi::Value props = read(f, n.memoizedProps);

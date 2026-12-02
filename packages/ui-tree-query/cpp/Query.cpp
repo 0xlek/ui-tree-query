@@ -885,7 +885,15 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
         auto id = str(rn.get("testID"));
         return h == (long)i ? std::string() : " on " + (id ? *id : std::string("an ancestor"));
       };
-      if (truthy(at(rn, "props", "aria-hidden"))) return "aria-hidden" + who();
+      // aria-hidden as written, on the host or on a component that rendered it (React Native's View
+      // maps it to the platform prop before the host).
+      bool aria = truthy(at(rn, "props", "aria-hidden"));
+      // Parents come before their children: each step goes to a smaller index, so it ends.
+      for (long long cur = h, k = asInt(fibers[(size_t)h].get("parent")).value_or(-1); !aria && k >= 0 && k < cur && k != hostParent[(size_t)h];
+           cur = k, k = asInt(fibers[(size_t)k].get("parent")).value_or(-1)) {
+        aria = truthy(fibers[(size_t)k].get("ariaHidden"));
+      }
+      if (aria) return "aria-hidden" + who();
       if (!android && truthy(at(rn, "props", "accessibilityElementsHidden"))) return "accessibilityElementsHidden" + who();
       auto ifa = str(at(rn, "props", "importantForAccessibility"));
       if (!ios && ifa && *ifa == "no-hide-descendants") return "importantForAccessibility no-hide-descendants" + who();
