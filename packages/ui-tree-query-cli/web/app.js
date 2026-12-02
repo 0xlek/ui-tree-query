@@ -43,7 +43,7 @@ function h(tag, attrs = {}, parent) {
 const verdictOf = (e) => str(e.fit ? obj(e.fit).verdict : e.verdict);
 const issuesOf = (e) => arr(e.fit ? obj(e.fit).issues : e.issues).map(obj);
 const cssVar = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim() || '#888';
-const colorVar = (e) => (e.status === 'hidden' || e.status === 'offscreen' || !Object.hasOwn(VAR, verdictOf(e)) ? '--v-off' : VAR[verdictOf(e)]);
+const colorVar = (e) => (e.status === 'hidden' || e.status === 'invisible' || e.status === 'offscreen' || !Object.hasOwn(VAR, verdictOf(e)) ? '--v-off' : VAR[verdictOf(e)]);
 const keyOf = (e) => str(e.testID) || `#${str(e.tag) || '?'}`;
 const rectText = (r) => { const b = G.rect(r); return b ? `${n1(b.x)}, ${n1(b.y)}  ${n1(b.w)}×${n1(b.h)}` : '—'; };
 const nameOf = (e) => { const t = str(e.text); return str(e.testID) || (t ? `"${t.length > 30 ? t.slice(0, 29) + '…' : t}"` : str(e.type) || '?'); };
@@ -263,7 +263,7 @@ function pick(model, x, y) {
   let best = null;
   for (const j of model.joined) {
     const f = G.rect(obj(j.native).screenFrame) || G.rect(obj(j.react).screenLayout);
-    if (!f || !G.contains(f, x, y) || j.status === 'hidden') continue;
+    if (!f || !G.contains(f, x, y) || j.status === 'hidden' || j.status === 'invisible') continue;
     const size = f.w * f.h;
     if (!best || size < best.size) best = { size, key: keyOf(j), label: `${nameOf(j)} · ${str(j.type)}` };
   }
@@ -409,7 +409,7 @@ function draw(model) {
     const selected = state.selected === key;
     const problem = verdictOf(j) && verdictOf(j) !== 'fits';
     if (!selected && !j.testID && !problem) continue;
-    if (j.status === 'hidden' && !selected) continue;
+    if ((j.status === 'hidden' || j.status === 'invisible') && !selected) continue;
     const color = cssVar(colorVar(j));
     ctx.save();
     if (layers.visible && visible) { ctx.fillStyle = color; ctx.globalAlpha = 0.18; ctx.fillRect(visible.x, visible.y, visible.w, visible.h); ctx.globalAlpha = 1; }

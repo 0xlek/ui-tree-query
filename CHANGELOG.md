@@ -3,6 +3,14 @@
 User-visible changes of @0xlek/ui-tree-query and @0xlek/ui-tree-query-cli, newest first. IDs refer to
 the canary.21 audit (A = bug, B = feature, C = gestures).
 
+## 0.1.0-canary.37
+
+### touches (Android)
+- A transparent view (opacity 0) still takes touches on Android, and uitq now knows it: `layers`
+  lists it in the stack (paints nothing, takes the touch), `tap` refuses an element under it (a
+  finger would press the transparent view), and its status is `invisible` instead of `hidden`, so
+  `tap` on it goes ahead with a warning. iOS is unchanged: its hit testing skips such views.
+
 ## 0.1.0-canary.35
 
 ### perf

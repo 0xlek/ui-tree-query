@@ -179,9 +179,14 @@ std::string statusOf(const Json *n, bool hasTag, const std::optional<Rect> &keyb
     if (rn && truthy(rn->get("clippedAway"))) return "offscreen";
     return !hasTag || (rn && truthy(rn->get("mounting"))) ? "not-mounted" : rn && truthy(rn->get("detached")) ? "detached" : "flattened";
   }
-  if (isHidden(*n)) return "hidden";
-  // Inside a transparent ancestor (a screen fading in): not drawn, though in view.
-  if (num(n->get("effectiveAlpha"), 1) < 0.01) return "hidden";
+  if (truthy(n->get("hidden"))) return "hidden";
+  // Transparent, or inside a transparent ancestor (a screen fading in): not drawn, though in view.
+  // Android still delivers touches to it and keeps its visible rect ("invisible": a finger there
+  // presses it); iOS hit testing skips it and gives it no visible rect.
+  if (num(n->get("alpha"), 1) < 0.01 || num(n->get("effectiveAlpha"), 1) < 0.01) {
+    auto sv = Rect::from(n->get("screenVisibleRect"));
+    return sv && sv->area() > 0 ? "invisible" : "hidden";
+  }
   auto vis = Rect::from(n->get("visibleRect"));
   if (!vis) {
     // Out of view where the keyboard is (a scroll view that shrank for it): the keyboard is what hides it.

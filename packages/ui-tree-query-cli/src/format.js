@@ -40,7 +40,7 @@ function verdictOf(e) {
 
 function verdict(e) {
   const v = verdictOf(e);
-  if (e.status === 'hidden' || e.status === 'offscreen') return c.gray(v || clean(e.status));
+  if (e.status === 'hidden' || e.status === 'invisible' || e.status === 'offscreen') return c.gray(v || clean(e.status));
   // Own-property lookup: a verdict such as "valueOf" must not reach Object.prototype.
   return (Object.hasOwn(VERDICT_COLOR, v) ? VERDICT_COLOR[v] : c.gray)(v || '-');
 }

@@ -247,7 +247,7 @@ TEST(query_reports_status_for_each_case) {
   std::string native = window(
       nv(10, 10, 10, 50, 50) + "," +
       nv(11, 10, 70, 200, 40, ",\"visibleRect\":" + rect(10, 70, 100, 40)) + "," +
-      nv(12, 10, 120, 50, 50, ",\"alpha\":0") + "," +
+      nv(12, 10, 120, 50, 50, ",\"alpha\":0,\"visibleRect\":null") + "," +
       nv(13, -500, 0, 50, 50, ",\"visibleRect\":null"));
   std::string r = react({
       fiber(-1, 3, nullptr, 0, "null", "null", ",\"rootTag\":1"),
@@ -3062,6 +3062,34 @@ TEST(an_element_inside_a_transparent_parent_is_hidden_not_offscreen) {
   Json m = query("measure", R"({"visibleOnly":false})", native, r);
   auto n = find(*m.get("joined"), "month-next");
   CHECK(n && str(n->get("status")) == "hidden");
+}
+
+TEST(a_transparent_view_on_android_takes_the_touch_it_is_over) {
+  // finance-sample's geo screen: geo-ghost (opacity 0, drawn after) lies over geo-under. Android's
+  // snapshot keeps the ghost's visible rect, and Android delivers the touch to it; it paints nothing.
+  const char *press = R"(,"handlers":["onStartShouldSetResponder","onResponderGrant","onResponderRelease"])";
+  std::string native = window(nv(10, 200, 336, 100, 40, R"(,"order":2,"backgroundColor":"#3B5BFDFF")") + "," +
+                              nv(11, 190, 326, 120, 60, R"(,"order":3,"alpha":0,"effectiveAlpha":0,"backgroundColor":"#FF0000FF")",
+                                 nv(12, 200, 336, 20, 20, R"(,"order":4,"effectiveAlpha":0)")));
+  std::string r = react({fiber(-1, 3, nullptr, 0, "null"), fiber(0, 5, "RCTView", 10, R"({"testID":"geo-under"})", arr4(200, 336, 100, 40), press),
+                         fiber(0, 5, "RCTView", 11, R"({"testID":"geo-ghost"})", arr4(190, 326, 120, 60), press),
+                         fiber(2, 5, "RCTView", 12, R"({"testID":"geo-ghost-dot"})", arr4(200, 336, 20, 20))});
+  Json m = query("measure", R"({"visibleOnly":false})", native, r);
+  CHECK_EQ(str(at(find(*m.get("joined"), "geo-ghost"), {"status"})), "invisible");
+  CHECK_EQ(str(at(find(*m.get("joined"), "geo-ghost-dot"), {"status"})), "invisible");
+  CHECK_EQ(str(at(find(*m.get("joined"), "geo-under"), {"status"})), "visible");  // nothing is drawn over it
+  Json l = query("layers", R"({"at":{"x":250,"y":356},"target":"geo-under"})", native, r);
+  CHECK_EQ(str(at(&l, {"touch", "receiver", "testID"})), "geo-ghost");
+  CHECK_EQ(str(at(&l, {"touch", "hit", "relation"})), "unrelated");
+  bool listed = false;
+  for (auto &v : l.get("stack")->a) if (str(v.get("testID")) == "geo-ghost") listed = !truthyJ(v.get("paints")) && truthyJ(v.get("takesTouch"));
+  CHECK(listed);
+  // iOS gives a transparent view no visible rect: hidden, and the touch reaches geo-under.
+  std::string ios = window(nv(10, 200, 336, 100, 40, R"(,"order":2,"backgroundColor":"#3B5BFDFF")") + "," +
+                           nv(11, 190, 326, 120, 60, R"(,"order":3,"alpha":0,"effectiveAlpha":0,"visibleRect":null)"));
+  CHECK_EQ(str(at(find(*query("measure", R"({"visibleOnly":false})", ios, r).get("joined"), "geo-ghost"), {"status"})), "hidden");
+  Json li = query("layers", R"({"at":{"x":250,"y":356}})", ios, r);
+  CHECK_EQ(str(at(&li, {"touch", "receiver", "testID"})), "geo-under");
 }
 
 TEST(a_pan_hit_slop_that_leaves_out_the_edge_takes_no_drag_there) {

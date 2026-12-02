@@ -1214,6 +1214,8 @@ async function main() {
         throw refusal(`${testID} is ${reason}: a user cannot tap it now, so tap refuses to call its onPress. ${advice}, or add --force.`, { status: j.status });
       }
       if (reason) warning = `${testID} is ${reason}; onPress was called anyway (--force)`;
+      // Android delivers touches to a transparent view: a finger there presses it, though nobody sees it.
+      if (j && j.status === 'invisible') warning = `${testID} is invisible (opacity 0): a user cannot see it, but a finger there presses it`;
       const r = j && j.native && j.native.screenVisibleRect;
       if (!reason && r && r.w > 0) {
         try {

@@ -259,7 +259,9 @@ object NativeTree {
   private fun walk(v: View, clip: RectF?, origin: FloatArray, sx: Float, sy: Float, d: Float, visibleOnly: Boolean, depth: Int, opacity: Float, order: IntArray): JSONObject? {
     val effectiveOpacity = opacity * (if (v.alpha.isFinite()) v.alpha else 1f)
     if (v.tag == FpsMeter.OVERLAY_TAG) return null
-    val hidden = v.visibility != View.VISIBLE || !(v.alpha >= 0.01f)
+    // Opacity is no reason to leave a view out: Android still delivers touches to a transparent view
+    // (iOS hit testing skips one), so it keeps its visible rect and the core tells drawn from touchable.
+    val hidden = v.visibility != View.VISIBLE
     if (visibleOnly && hidden) return null
     order[0]++
     val myOrder = order[0]

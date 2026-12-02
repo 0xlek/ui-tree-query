@@ -171,10 +171,14 @@ class NativeTreeTest {
     val s = snap(r)
     assertEquals(listOf(20.0, 20.0, 100.0, 40.0), find(s, 3).rect("visibleRect"))
     assertEquals(listOf(20.0, 100.0, 200.0, 40.0), find(s, 5).rect("visibleRect"))
-    for (tag in listOf(7, 8, 9)) assertNull("tag $tag", find(s, tag)?.optJSONObject("visibleRect"))
+    for (tag in listOf(7, 9)) assertNull("tag $tag", find(s, tag)?.optJSONObject("visibleRect"))
+    // A transparent view still takes touches on Android: it keeps its visible rect.
+    assertEquals(listOf(0.0, 300.0, 50.0, 50.0), find(s, 8).rect("visibleRect"))
+    assertEquals(0.0, find(s, 8)!!.getDouble("effectiveAlpha"), 0.0)
     val visible = snap(r, visibleOnly = true)
     assertNotNull(find(visible, 3))
-    for (tag in listOf(6, 7, 8, 9)) assertNull("tag $tag pruned", find(visible, tag))
+    assertNotNull(find(visible, 8))
+    for (tag in listOf(6, 7, 9)) assertNull("tag $tag pruned", find(visible, tag))
   }
 
   @Test fun scrollOffsetsAndScrollFlag() = onMain {

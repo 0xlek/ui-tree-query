@@ -37,7 +37,8 @@ void visit(const Json &n, long parent, double parentAlpha, Model &m, int &counte
   double ownAlpha = numOr(n.get("alpha"), 1);
   p.alpha = numOr(n.get("effectiveAlpha"), parentAlpha * ownAlpha);
   bool hidden = n.get("hidden") && n.get("hidden")->t == Json::T::Bool && n.get("hidden")->b;
-  if (!hidden && p.alpha >= 0.01) p.vis = box(n.get("screenVisibleRect"));
+  // A transparent view with a visible rect (Android only: iOS gives it none) paints nothing, but takes touches.
+  if (!hidden) p.vis = box(n.get("screenVisibleRect"));
   const Json *style = n.get("style");
   double bg = std::max(hexAlpha(n.get("backgroundColor")), hexAlpha(get(style, "backgroundColor")));
   p.background = bg * p.alpha;
