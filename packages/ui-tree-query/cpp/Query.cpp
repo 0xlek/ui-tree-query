@@ -2302,9 +2302,20 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
       // A full-screen layer that draws nothing but takes the touches over the app (a modal sheet's
       // transparent scrim): nothing is drawn over the content, yet a finger reaches none of it.
       double cx = lm.screen->x + lm.screen->w / 2, cy = lm.screen->y + lm.screen->h / 2;
+      // What takes a touch there: React's hit test, or a native taker (a control, or a library
+      // container that intercepts touches itself, as a bottom sheet's host does with its scrim).
+      auto nativeTaker = [&](size_t v) {
+        const Json *gs = lm.nodes[v].node ? lm.nodes[v].node->get("gestures") : nullptr;
+        if (!gs || !gs->isArr()) return false;
+        for (auto &g : gs->a) {
+          auto k = str(g.get("kind"));
+          if (k && (*k == "control" || *k == "button" || *k == "intercept" || *k == "tap")) return true;
+        }
+        return false;
+      };
       long first = -1;
       for (size_t w : layers::touchStackAt(lm, cx, cy)) {
-        if (hittable(w)) {
+        if (hittable(w) || nativeTaker(w)) {
           first = (long)w;
           break;
         }

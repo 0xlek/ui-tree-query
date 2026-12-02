@@ -3,6 +3,14 @@
 User-visible changes of @0xlek/ui-tree-query and @0xlek/ui-tree-query-cli, newest first. IDs refer to
 the canary.21 audit (A = bug, B = feature, C = gestures).
 
+## 0.1.0-canary.55
+
+- covered: a library container that takes touches itself is an overlay when it spans the screen over
+  the app (a modal bottom sheet's host and its scrim), on both platforms. Android reports such
+  containers (they intercept touches before their children) as a native touch taker, `intercept`;
+  libraries under com.swmansion other than Gesture Handler, Reanimated and Screens are no longer
+  left out of native touch takers.
+
 ## 0.1.0-canary.54
 
 Fixes from the bottom-sheet round (@swmansion/react-native-bottom-sheet).
