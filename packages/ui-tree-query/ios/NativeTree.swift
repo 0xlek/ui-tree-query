@@ -231,8 +231,14 @@ enum NativeTree {
     var result: [String: Any] = ["windows": nodes, "keyboard": TextInputs.keyboard ?? NSNull(), "platform": "ios"]
     if let (size, scale) = screenSize {
       result["screen"] = ["w": finite(size.width), "h": finite(size.height), "scale": finite(scale)]
-      // The system text size (Dynamic Type), as React Native scales text by it (body at 17 pt).
-      result["fontScale"] = finite((UIFontMetrics.default.scaledValue(for: 17) / 17 * 1000).rounded() / 1000)
+      // The system text size (Dynamic Type), as React Native scales text by it: its own table
+      // (RCTAccessibilityManager), not UIFontMetrics' curve.
+      let scales: [UIContentSizeCategory: CGFloat] = [
+        .extraSmall: 0.823, .small: 0.882, .medium: 0.941, .large: 1.0, .extraLarge: 1.118, .extraExtraLarge: 1.235,
+        .extraExtraExtraLarge: 1.353, .accessibilityMedium: 1.786, .accessibilityLarge: 2.143, .accessibilityExtraLarge: 2.643,
+        .accessibilityExtraExtraLarge: 3.143, .accessibilityExtraExtraExtraLarge: 3.571,
+      ]
+      result["fontScale"] = scales[UIApplication.shared.preferredContentSizeCategory] ?? 1.0
     }
     return result
   }

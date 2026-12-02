@@ -3,6 +3,11 @@
 User-visible changes of @0xlek/ui-tree-query and @0xlek/ui-tree-query-cli, newest first. IDs refer to
 the canary.21 audit (A = bug, B = feature, C = gestures).
 
+## 0.1.0-canary.63
+
+- iOS: the system text size is read as React Native scales text by it (its own size-category table:
+  ×1.353 at XXXL), so a font capped by maxFontSizeMultiplier is said as capped on iOS too.
+
 ## 0.1.0-canary.62
 
 - An element hidden by aria-hidden is said as "aria-hidden" (what the code declares), not the
