@@ -1068,6 +1068,7 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
     }
     return -1;
   };
+  std::function<bool(size_t)> takesTouch;  // `hittable`, defined below (describeView runs after it)
   auto describeView = [&](size_t v) {
     const layers::Painted &p = lm.nodes[v];
     Json d = Json::object();
@@ -1100,14 +1101,7 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
       if (auto id = firstIdIn(h, -1)) d.set("around", Json::string(*id));
       // "near" only for a view that draws or takes touches (a sheet's card or scrim): not React
       // Native's debugging overlay or a pointerEvents none container, which a sibling does not name.
-      else if (!d.get("devOverlay") && [&] {
-                 if (p.paints()) return true;
-                 const Json &rn = reactNodes[(size_t)h];
-                 const Json *pe = at(rn, "props", "pointerEvents");
-                 if (!pe) pe = at(rn, "style", "pointerEvents");
-                 bool none = pe && pe->isStr() && (pe->s == "none" || pe->s == "box-none");
-                 return p.touch && !p.passThrough && !none;
-               }()) {
+      else if (!d.get("devOverlay") && (p.paints() || (takesTouch && takesTouch(v)))) {
         long a = h;
         for (int up = 0; up < 2 && !d.get("near"); up++) {
           long parent = hostParent[(size_t)a];
@@ -1179,6 +1173,7 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
     }
     return true;
   };
+  takesTouch = hittable;
   auto isDisabled = [&](size_t h) {
     const Json &rn = reactNodes[h];
     bool d = truthy(at(rn, "props", "disabled")) || truthy(at(rn, "props", "aria-disabled"));

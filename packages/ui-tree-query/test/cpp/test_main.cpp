@@ -745,6 +745,15 @@ TEST(a_cover_without_a_test_id_is_named_by_the_first_one_inside) {
                           fiber(1, 5, "RCTView", 20, R"({"testID":"tab-bar"})", arr4(0, 0, 390, 60)),
                           fiber(1, 5, "RCTView", 21, R"({"pointerEvents":"none"})", arr4(0, 0, 390, 844))});
   Json f3 = query("layers", R"({"at":{"x":195,"y":30}})", n3, r3);
+  // React Native's DebuggingOverlay: the overlay itself sets nothing, a parent has pointerEvents none.
+  std::string n5 = window(nv(9, 0, 0, 390, 844, "", nv(20, 0, 0, 390, 60, "") + "," + nv(22, 0, 0, 390, 844, "", nv(23, 0, 0, 390, 844, ""))), 390, 844);
+  std::string r5 = react({fiber(-1, 3, nullptr, 0, "null"), fiber(0, 5, "RCTView", 9, "{}", arr4(0, 0, 390, 844)),
+                          fiber(1, 5, "RCTView", 20, R"({"testID":"tab-bar"})", arr4(0, 0, 390, 60)),
+                          fiber(1, 5, "RCTView", 22, R"({"pointerEvents":"none"})", arr4(0, 0, 390, 844)),
+                          fiber(3, 5, "DebuggingOverlay", 23, "{}", arr4(0, 0, 390, 844))});
+  Json f5 = query("layers", R"({"at":{"x":195,"y":30}})", n5, r5);
+  CHECK(f5.dump().find("DebuggingOverlay") != std::string::npos);
+  CHECK(f5.dump().find("near") == std::string::npos);
   CHECK(f3.dump().find("\"views\"") != std::string::npos || f3.dump().find("\"stack\"") != std::string::npos);
   CHECK(f3.dump().find("near") == std::string::npos);
 }

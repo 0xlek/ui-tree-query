@@ -3,6 +3,11 @@
 User-visible changes of @0xlek/ui-tree-query and @0xlek/ui-tree-query-cli, newest first. IDs refer to
 the canary.21 audit (A = bug, B = feature, C = gestures).
 
+## 0.1.0-canary.72
+
+- "near" names only views that draw or take touches by the same rule as `layers` (a parent's
+  pointerEvents none counts): React Native's DebuggingOverlay is no longer "near" a sibling.
+
 ## 0.1.0-canary.71
 
 - `uitq startup`:
