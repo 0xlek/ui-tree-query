@@ -599,6 +599,11 @@ TEST(a_transparent_scrim_that_takes_the_touches_is_an_overlay_and_a_redbox_is_na
     for (auto &o : ch.get("overlays")->a) found = found || (str(o.get("testID")) == "sm-host" && truthyJ(o.get("transparent")));
     CHECK(found);
   }
+  {  // measure carries a library modal's flag (back treats it like a Modal: Back closes it).
+    std::string rm = react({fiber(-1, 3, nullptr, 0, "null"), fiber(0, 5, "BottomSheetView", 20, R"({"testID":"add-money-sheet","modal":true})", arr4(0, 0, 400, 800))});
+    Json mm = query("measure", R"({"visibleOnly":false})", window(nv(20, 0, 0, 400, 800)), rm);
+    CHECK(truthyJ(at(find(*mm.get("joined"), "add-money-sheet"), {"modal"})));
+  }
   // Without the sheet: no overlay (the app's own full-screen containers are not one).
   std::string plain = window(nv(10, 0, 0, 400, 800, R"(,"order":2,"backgroundColor":"#F4F5F7FF")", rows));
   CHECK(query("covered", R"({"min":0})", plain, r).get("overlays")->a.empty());

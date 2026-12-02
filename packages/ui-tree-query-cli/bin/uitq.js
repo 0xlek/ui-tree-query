@@ -1093,7 +1093,7 @@ async function main() {
     const onScreen = async () => {
       const m = await query({ port, device: dev, cmd: 'measure', params: { visibleOnly: true }, waitMs: 5000 });
       const joined = (m.result && m.result.joined) || [];
-      const modal = joined.find((j) => /^(RCT)?ModalHostView$|^RNSModalScreen$/.test(String(j.type)) && j.status !== 'detached');
+      const modal = joined.find((j) => (/^(RCT)?ModalHostView$|^RNSModalScreen$/.test(String(j.type)) || j.modal === true) && j.status !== 'detached');
       return { state: afterDiff.state(joined), modal: modal && (modal.testID || modal.type) };
     };
     const shown = isBack ? await onScreen() : null;

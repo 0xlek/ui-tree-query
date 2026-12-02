@@ -432,12 +432,13 @@ test('back that closes a sheet without changing the route says what it closed; i
   const port = await freePort();
   const server = await serve(port, tmpDir());
   t.after(() => server.child.kill());
-  let open = true;
+  let open = true, sheetHost = false;
   const app = await fakeApp(port, hello({ platform: 'android', os: 'Android 17' }), (m) => {
     const ok = (result) => ({ type: 'response', id: m.id, ok: true, result });
     if (m.cmd === 'route') return ok({ ok: true, found: true, focused: ['home'], navigators: [{ type: 'stack', index: 0, routes: [{ name: 'home' }] }] });
     if (m.cmd === 'screens') return ok({ ok: true, screens: [] });
-    if (m.cmd === 'measure') return ok({ joined: [{ testID: 'home-title', status: 'visible' }, ...(open ? [{ type: 'ModalHostView', tag: 9, status: 'visible' }, { testID: 'budget-sheet', status: 'visible' }] : [])] });
+    const host = sheetHost ? { type: 'BottomSheetView', tag: 9, status: 'visible', modal: true } : { type: 'ModalHostView', tag: 9, status: 'visible' };
+    if (m.cmd === 'measure') return ok({ joined: [{ testID: 'home-title', status: 'visible' }, ...(open ? [host, { testID: 'budget-sheet', status: 'visible' }] : [])] });
     if (m.cmd === 'back') { open = false; return ok({ ok: true, action: 'back' }); }
     return ok({});
   });
@@ -449,6 +450,12 @@ test('back that closes a sheet without changing the route says what it closed; i
   const j = await uitq(['back', '--force', '--json', '--port', String(port)]);
   assert.equal(j.code, 1, j.stdout + j.stderr);
   assert.equal(JSON.parse(j.stdout).result.closed, undefined);
+  // A library's modal (a modal bottom sheet: BottomSheetView with modal) takes Back too, on the first screen.
+  sheetHost = true;
+  open = true;
+  const bs = await uitq(['back', '--port', String(port)]);
+  assert.equal(bs.code, 0, bs.stdout + bs.stderr);
+  assert.match(bs.stdout, /closed: budget-sheet/);
 });
 
 test('press on an element of a screen that is not shown says to navigate there, not to scroll', async (t) => {

@@ -3,6 +3,12 @@
 User-visible changes of @0xlek/ui-tree-query and @0xlek/ui-tree-query-cli, newest first. IDs refer to
 the canary.21 audit (A = bug, B = feature, C = gestures).
 
+## 0.1.0-canary.58
+
+- back (Android): a library's modal (an element with `modal`, such as a modal bottom sheet) takes
+  Back as a Modal does: back closes it instead of refusing as "would leave the app". `measure`
+  reports such elements with `modal: true`.
+
 ## 0.1.0-canary.57
 
 - covered (iOS): a transparent layer that takes the touches is an overlay when it spans most of the
