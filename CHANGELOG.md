@@ -5,6 +5,10 @@ the canary.21 audit (A = bug, B = feature, C = gestures).
 
 ## Unreleased
 
+- The module's `expo`, `react` and `react-native` peers are optional: a global install of the CLI adds
+  4 packages instead of about 500.
+- `uitq startup` launches the app again when a relaunch did not connect, so it is not left closed.
+- The fixture suite waits for the app's first screen after `uitq run` before checking.
 - `uitq skills install|list|remove [--agent claude,opencode,codex|all] [--scope user|project]`: skills
   for Claude Code, OpenCode and Codex that make an agent query the app through uitq instead of taking
   screenshots. A core skill with the rule and one small skill per tool, each matched by its keywords.

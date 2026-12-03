@@ -51,6 +51,15 @@
     "registry": "https://npm.pkg.github.com"
   },
   "peerDependenciesMeta": {
+    "expo": {
+      "optional": true
+    },
+    "react": {
+      "optional": true
+    },
+    "react-native": {
+      "optional": true
+    },
     "react-native-reanimated": {
       "optional": true
     }

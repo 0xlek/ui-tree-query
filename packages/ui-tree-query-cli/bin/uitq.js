@@ -801,7 +801,11 @@ async function main() {
         if (now && now.state === 'connected' && now.sessionId && now.sessionId !== session) break;
         now = null;
       }
-      if (!now) throw new Error(`run ${k}: the app did not connect again within 60 s after launching`);
+      if (!now) {
+        // Not left closed: launched once more, so the app is running for whatever comes next.
+        const again = await target.launch().then(() => 'It was launched again', (e) => `Launching it again failed too (${e.message})`);
+        throw new Error(`run ${k}: the app did not connect again within 60 s after launching (a slow or loaded simulator/emulator?). ${again}; retry when the machine is less busy.`);
+      }
       session = now.sessionId;
       // Raw record: taken once the screen stopped mounting for --quiet ms (or after 30 s).
       let record = null;

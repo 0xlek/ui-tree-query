@@ -357,6 +357,20 @@ const modes = {
     console.error(`the fixture is not connected as "${DEVICE}" on port ${PORT}: run it with uitq run ${platform} in fixtures/stress\n${ping.out}`);
     process.exit(2);
   }
+  // Right after `uitq run: launched` React Native may still be starting (no JS runtime, no navigator
+  // yet): every check would fail. Wait until a navigator answers (route exits 0), or a crash screen
+  // shows (said per mode below), for at most 3 minutes of wall-clock time.
+  const deadline = Date.now() + 180000;
+  for (let first = true; ; first = false) {
+    const r = uitq('route');
+    if (r.code === 0 || crashScreen()) break;
+    if (Date.now() > deadline) {
+      console.error(`the fixture did not show a screen within 3 minutes (uitq route: ${r.out.trim().split('\n').pop()})`);
+      process.exit(2);
+    }
+    if (first) console.log('waiting for the app to show its first screen…');
+    spawnSync('sleep', ['2']);
+  }
   for (const [m, fn] of Object.entries(modes)) {
     if (!want(m)) continue;
     // A RedBox or fatal error screen over the app (a crash) makes every check meaningless: said once.
