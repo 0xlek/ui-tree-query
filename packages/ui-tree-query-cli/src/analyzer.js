@@ -85,11 +85,11 @@ async function analyze(chunksText, opts = {}) {
     child.stderr.on('data', (d) => err.push(d));
     child.on('error', reject);
     child.on('close', (code) => {
-      if (code !== 0) return reject(new Error(`the perf analyzer failed (exit ${code}): ${Buffer.concat(err).toString().trim()}`));
+      if (code !== 0) return reject(new Error(`the analyzer (uitq-analyze ${(opts.args || ['perf'])[0]}) failed (exit ${code}): ${Buffer.concat(err).toString().trim()}`));
       try {
         resolve(JSON.parse(Buffer.concat(out).toString()));
       } catch {
-        reject(new Error('the perf analyzer printed no report'));
+        reject(new Error(`the analyzer (uitq-analyze ${(opts.args || ['perf'])[0]}) printed no report`));
       }
     });
     child.stdin.on('error', () => {});

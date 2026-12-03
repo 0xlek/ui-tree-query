@@ -33,6 +33,8 @@ struct Recording {
   int kind = 0;  // 0 until the first frame
   double startedAt = 0, stoppedAt = 0;  // epoch ms
   double startMono = 0;                 // seconds
+  double offsetMs = 0;                  // epoch ms - monotonic ms, read together at the start
+  double refreshHz = 60;                // the display's rate at the start
   std::string stopReason;
   long lostReports = 0;
   bool truncated = false;
@@ -79,7 +81,7 @@ void purge(State &s, double nowMs) {
 
 double round3(double v) { return std::round(v * 1000) / 1000; }
 
-Json describe(const State &s, const Recording &r, double nowMs, double nowMono, bool withRows) {
+Json describe(const Recording &r, double nowMs, bool withRows) {
   Json j = Json::object();
   j.set("id", Json::string(r.id));
   j.set("status", Json::string(r.running() ? "recording" : "stopped"));
@@ -90,14 +92,14 @@ Json describe(const State &s, const Recording &r, double nowMs, double nowMono, 
     j.set("expiresAt", Json::number(r.stoppedAt + kKeepAfterStopMs));
   }
   j.set("durationMs", Json::number(std::max(0.0, (r.running() ? nowMs : r.stoppedAt) - r.startedAt)));
-  j.set("refreshHz", Json::number(s.refreshHz));
+  j.set("refreshHz", Json::number(r.refreshHz));
   j.set("source", Json::string(r.kind == 1 ? "ios-displaylink" : r.kind == 2 ? "android-framemetrics" : "none"));
   j.set("frameCount", Json::number(double(r.rows.size())));
   if (r.lostReports) j.set("lostReports", Json::number(double(r.lostReports)));
   if (r.truncated) j.set("truncated", Json::boolean(true));
   if (!withRows) return j;
-  // Monotonic → epoch ms, from the clocks read together now.
-  double offsetMs = nowMs - nowMono * 1000;
+  // Monotonic → epoch ms with the offset of the start: a wall clock change later does not move the rows.
+  double offsetMs = r.offsetMs;
   Json fields = Json::array();
   int n = fieldCount(r.kind);
   const char *const *names = r.kind == 1 ? kIosFields : kAndroidFields;
@@ -145,7 +147,7 @@ Json command(State &s, const Json &params, double nowMs, double nowMono) {
   if (action == "status" || action == "list") {
     Json j = Json::object();
     Json list = Json::array();
-    for (auto &r : s.recordings) list.push(describe(s, r, nowMs, nowMono, false));
+    for (auto &r : s.recordings) list.push(describe(r, nowMs, false));
     j.set("recordings", std::move(list));
     j.set("refreshHz", Json::number(s.refreshHz));
     return j;
@@ -160,10 +162,12 @@ Json command(State &s, const Json &params, double nowMs, double nowMono) {
     r.id = "frames-" + std::to_string(s.nextId++);
     r.startedAt = nowMs;
     r.startMono = nowMono;
+    r.offsetMs = nowMs - nowMono * 1000;
+    r.refreshHz = s.refreshHz;
     s.recordings.push_back(std::move(r));
     refreshRunning(s);
     Json j = Json::object();
-    j.set("recording", describe(s, s.recordings.back(), nowMs, nowMono, false));
+    j.set("recording", describe(s.recordings.back(), nowMs, false));
     return j;
   }
   if (action == "stop" || action == "read") {
@@ -172,7 +176,7 @@ Json command(State &s, const Json &params, double nowMs, double nowMono) {
     if (action == "stop") stop(*r, nowMs, "stopped");
     refreshRunning(s);
     Json j = Json::object();
-    j.set("recording", describe(s, *r, nowMs, nowMono, true));
+    j.set("recording", describe(*r, nowMs, true));
     return j;
   }
   return error("unknown action \"" + action + "\"");
@@ -199,6 +203,10 @@ extern "C" void UiTreeQueryFramesAdd(int kind, const double *values, int count, 
   double start = rowStartSeconds(kind, row);
   for (auto &r : s.recordings) {
     if (!r.running() || start < r.startMono) continue;
+    if (start - r.startMono >= kMaxRecordingMs / 1000) {
+      stop(r, r.startedAt + kMaxRecordingMs, "max-duration");
+      continue;
+    }
     if (r.kind == 0) r.kind = kind;
     if (r.kind != kind) continue;
     r.lostReports += std::max(0, lostReports);
@@ -208,6 +216,7 @@ extern "C" void UiTreeQueryFramesAdd(int kind, const double *values, int count, 
     }
     r.rows.push_back(row);
   }
+  refreshRunning(s);
 }
 
 extern "C" void UiTreeQueryFramesSetRefreshRate(double hz) {

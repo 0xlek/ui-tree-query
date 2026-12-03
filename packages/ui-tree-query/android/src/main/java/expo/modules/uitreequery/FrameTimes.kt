@@ -6,6 +6,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
 import android.view.FrameMetrics
+import android.view.ViewTreeObserver
 import android.view.Window
 import org.json.JSONObject
 import java.util.WeakHashMap
@@ -20,8 +21,11 @@ object FrameTimes {
   private var thread: HandlerThread? = null
   private val listeners = WeakHashMap<Window, Window.OnFrameMetricsAvailableListener>()
   private val scan = Runnable { sync() }
+  private val unreachable = java.util.Collections.newSetFromMap(WeakHashMap<android.view.View, Boolean>())
   private var purgeScheduled = false
   private var windowsSeen = 0  // windows attached during the current recording
+  private var windowsUnreachable = 0  // dialog windows whose Window could not be reached (reflection refused)
+  private val focusWatched = WeakHashMap<android.view.View, ViewTreeObserver.OnWindowFocusChangeListener>()
   var activityProvider: () -> Activity? = { null }
 
   fun command(params: JSONObject): String {
@@ -32,11 +36,20 @@ object FrameTimes {
     val activity = activityProvider()
     val display = if (Build.VERSION.SDK_INT >= 30) activity?.display else @Suppress("DEPRECATION") activity?.windowManager?.defaultDisplay
     display?.refreshRate?.toDouble()?.takeIf { it.isFinite() && it > 0 }?.let { UiTreeQueryCore.framesSetRefreshRate(it) }
-    if (payload.optString("action") == "start") windowsSeen = 0
+    if (payload.optString("action") == "start") {
+      windowsSeen = 0
+      windowsUnreachable = 0
+      unreachable.clear()
+    }
     val reply = UiTreeQueryCore.framesCommand(payload.toString(), System.currentTimeMillis().toDouble(), System.nanoTime() / 1e9)
     sync()
     schedulePurge()
-    return UiTreeQueryClient.withField(reply, "windows", windowsSeen.toString())
+    return UiTreeQueryClient.withField(UiTreeQueryClient.withField(reply, "windows", windowsSeen.toString()), "windowsUnreachable", windowsUnreachable.toString())
+  }
+
+  /** A new activity resumed: attach to its window now. */
+  fun onActivityResumed() {
+    if (UiTreeQueryCore.framesRunning()) sync()
   }
 
   /** Attaches to windows that appeared and detaches everything once no recording runs. */
@@ -44,6 +57,8 @@ object FrameTimes {
     if (!UiTreeQueryCore.framesRunning()) {
       for ((w, l) in listeners) runCatching { w.removeOnFrameMetricsAvailableListener(l) }
       listeners.clear()
+      for ((v, l) in focusWatched) runCatching { v.viewTreeObserver.removeOnWindowFocusChangeListener(l) }
+      focusWatched.clear()
       thread?.quitSafely()
       thread = null
       main.removeCallbacks(scan)
@@ -62,10 +77,16 @@ object FrameTimes {
           windowsSeen++
         }
       }
+      // A dialog taking the focus is a new window: attach to it now rather than at the next scan.
+      val decor = activity.window?.decorView
+      if (decor != null && !focusWatched.containsKey(decor)) {
+        val l = ViewTreeObserver.OnWindowFocusChangeListener { main.post { sync() } }
+        runCatching { decor.viewTreeObserver.addOnWindowFocusChangeListener(l) }.onSuccess { focusWatched[decor] = l }
+      }
     }
     // Dialogs (React Native's Modal) and a new activity open later: look again while recording.
     main.removeCallbacks(scan)
-    main.postDelayed(scan, 500)
+    main.postDelayed(scan, 250)
   }
 
   /** The activity's window and those of its dialogs (each dialog's decor view holds its PhoneWindow). */
@@ -73,9 +94,15 @@ object FrameTimes {
     val out = mutableListOf<Window>()
     activity.window?.let { out.add(it) }
     for (root in NativeTree.rootViews(activity)) {
+      if (root === activity.window?.decorView) continue
       val w = runCatching {
         root.javaClass.getDeclaredField("mWindow").apply { isAccessible = true }.get(root) as? Window
-      }.getOrNull() ?: continue
+      }.getOrNull()
+      if (w == null) {
+        // Only a decor view (a dialog's) has a Window; popups and toasts have none to record.
+        if (root.javaClass.name == "com.android.internal.policy.DecorView" && unreachable.add(root)) windowsUnreachable++
+        continue
+      }
       if (w !in out) out.add(w)
     }
     return out

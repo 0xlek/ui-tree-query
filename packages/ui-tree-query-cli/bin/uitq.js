@@ -219,11 +219,12 @@ Commands
                 uitq fps list
   frames      Per-frame timing (Android: FrameMetrics, the data behind dumpsys gfxinfo; iOS: display link):
                 uitq frames start            record every frame until stop (up to 10 minutes)
-                uitq frames stop [--id frames-1] [--max-janky <percent>] [-o file.json] [--csv]
+                uitq frames stop [--id frames-1] [--max-janky <percent>] [-o file] [--csv]
                                              frame time p50/p90/p95/p99/max, janky frames, missed vsyncs,
                                              hitch ms per second, the slowest frames; on Android the stage
-                                             janky frames spend most in. --max-janky: exit 1 above it.
-                                             -o saves the raw rows and the report; --csv prints the raw rows.
+                                             janky frames spend most in. --max-janky: exit 1 above it,
+                                             2 with no frame to judge. Exit 2 when frames are missing.
+                                             -o saves the raw rows and the report (with --csv: the rows).
                 uitq frames read [--id frames-1]   the same for a running or stopped recording (kept 30 minutes)
                 uitq frames list
               e.g. uitq frames start && uitq swipe --from 200,700 --to 200,200 && uitq frames stop
@@ -471,26 +472,41 @@ async function main() {
       if (!/^\d+(\.\d+)?$/.test(o['max-janky']) || Number(o['max-janky']) > 100) throw new Error('--max-janky must be a percentage from 0 to 100');
       maxJanky = Number(o['max-janky']);
     }
+    if (o.csv && (o.json || maxJanky !== undefined)) throw new Error('--csv prints the raw rows only: it does not combine with --json or --max-janky');
     const params = { action };
     if (o.id) params.id = o.id;
     const res = await query({ port, device, cmd, params, waitMs: Number(o.wait) * 1000 });
     const result = res.result || {};
-    if (result.error) throw new Error(result.error);
+    if (result.error) {
+      const e = new Error(result.error);
+      e.notJudged = /no running|no such/.test(result.error);
+      throw e;
+    }
     if (action === 'start') {
       if (o.json) return console.log(JSON.stringify(res, null, 2));
       return console.log(`${res.device} · ${framesFmt.recordingLine(result.recording || {}, format.c)}\nStop it with: uitq frames stop`);
     }
     if (action === 'list' || action === 'status') return console.log(o.json ? JSON.stringify(res, null, 2) : framesFmt.list(res, format.c));
     const rec = result.recording || {};
-    if (o.csv) return console.log(framesFmt.csv(rec));
+    if (o.csv) {
+      if (!o.out) return console.log(framesFmt.csv(rec));
+      fs.writeFileSync(path.resolve(o.out), `${framesFmt.csv(rec)}\n`);
+      return console.log(format.c.dim(`saved: ${path.resolve(o.out)}`));
+    }
     const rep = await analyzer.analyze(`${JSON.stringify(rec)}\n`, { args: ['frames'] });
-    if (o.out) fs.writeFileSync(path.resolve(o.out), JSON.stringify({ device: res.device, app: res.app, platform: res.platform, at: new Date().toISOString(), report: rep, recording: rec }, null, 2));
-    if (maxJanky !== undefined && (rep.jankyPct || 0) > maxJanky) process.exitCode = 1;
+    // Window counts belong to the recording that just stopped, not to an older one read by id.
+    const windows = action === 'stop' ? { windows: result.windows, windowsUnreachable: result.windowsUnreachable } : {};
+    if (o.out) fs.writeFileSync(path.resolve(o.out), JSON.stringify({ device: res.device, app: res.app, platform: res.platform, at: new Date().toISOString(), ...windows, report: rep, recording: rec }, null, 2));
+    // 1: over --max-janky. 2: nothing to judge, or frames missing (cap reached, unreported, a window not recorded).
+    const incomplete = !!(rep.truncated || rep.lostReports || windows.windowsUnreachable);
+    const judged = maxJanky === undefined ? undefined : rep.frames ? !((rep.jankyPct || 0) > maxJanky) : null;
+    if (judged === false) process.exitCode = 1;
+    else if (judged === null || incomplete) process.exitCode = 2;
     if (o.json) {
       const { frames: _rows, ...meta } = rec;
-      return console.log(JSON.stringify({ device: res.device, app: res.app, platform: res.platform, ok: true, recording: meta, report: rep, ...(maxJanky !== undefined ? { maxJanky, passed: !((rep.jankyPct || 0) > maxJanky) } : {}) }, null, 2));
+      return console.log(JSON.stringify({ device: res.device, app: res.app, platform: res.platform, ok: true, ...windows, incomplete, recording: meta, report: rep, ...(maxJanky !== undefined ? { maxJanky, passed: judged } : {}) }, null, 2));
     }
-    console.log(framesFmt.report(rep, rec, res.device, format.c, { maxJanky, windows: result.windows }));
+    console.log(framesFmt.report(rep, rec, res.device, format.c, { maxJanky, ...windows }));
     if (o.out) console.log(format.c.dim(`saved: ${path.resolve(o.out)}`));
     return;
   }

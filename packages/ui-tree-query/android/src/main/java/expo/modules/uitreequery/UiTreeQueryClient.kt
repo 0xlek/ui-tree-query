@@ -43,7 +43,10 @@ object UiTreeQueryClient {
     if (app != null) return
     app = application
     application.registerActivityLifecycleCallbacks(object : Application.ActivityLifecycleCallbacks {
-      override fun onActivityResumed(a: Activity) { activity = WeakReference(a) }
+      override fun onActivityResumed(a: Activity) {
+        activity = WeakReference(a)
+        FrameTimes.onActivityResumed()
+      }
       override fun onActivityCreated(a: Activity, b: Bundle?) {}
       override fun onActivityStarted(a: Activity) {}
       override fun onActivityPaused(a: Activity) {}

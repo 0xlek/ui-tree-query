@@ -11,6 +11,9 @@ the canary.21 audit (A = bug, B = feature, C = gestures).
   missed vsyncs, hitch ms per second, the slowest janky frames and, on Android, the stage they spend
   most in. `--max-janky <percent>` exits 1 above it; `-o` saves the raw rows and the report; `--csv`
   prints the rows. The app records raw rows only; the analyzer (`uitq-analyze frames`) judges them.
+  Exit 2 when there is no frame to judge with `--max-janky`, or when frames are missing (the frame
+  cap, frames Android could not report, a dialog window that could not be recorded). A stage is named
+  only when it holds at least a quarter of the janky frames' time.
 
 ## 0.1.0-canary.85
 

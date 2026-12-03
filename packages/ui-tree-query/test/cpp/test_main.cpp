@@ -4648,6 +4648,35 @@ TEST(frames_analysis_android_counts_janky_frames_by_deadline_and_names_the_stage
   UiTreeQueryFramesReset();
 }
 
+TEST(frames_analysis_names_no_stage_that_does_not_explain_the_time_and_counts_vsyncs_not_deadlines) {
+  Json rec = Json::parse(R"({"source":"android-framemetrics","refreshHz":120,"startedAt":0,"durationMs":1000,"frames":[
+    [100,100,45,33.333,0,0,0,0,0,0,0,0,0,0],
+    [200,200,5,8.333,0.2,0.1,0.5,0.3,1,0.2,0.5,0.4,0,0]]})");
+  Json r = uitq::frames::analyze(rec);
+  CHECK_EQ(num(r.get("janky")), 1);
+  CHECK_EQ(num(r.get("missedVsyncs")), 2);  // 11.7 ms past a 33.3 ms deadline at 120 Hz: two vsyncs, not one deadline
+  CHECK(!r.get("slowestStage"));
+  CHECK(r.get("stagesUnexplained"));
+  CHECK(r.get("gpuReported") && !r.get("gpuReported")->b);
+  CHECK(!r.get("worst")->a[0].get("stage"));
+}
+
+TEST(frames_recorder_keeps_the_start_clock_and_stops_at_its_duration_cap) {
+  UiTreeQueryFramesReset();
+  const double ms0 = 1.7e12;
+  framesCmd(R"({"action":"start"})", ms0, 100.0);
+  androidFrame(100.5, 5, 1);
+  // Read with a wall clock stepped by an hour: the rows keep the start's clock.
+  Json read = framesCmd(R"({"action":"read"})", ms0 + 3600e3, 101.0);
+  CHECK(std::fabs(at(&read, {"recording"})->get("frames")->a[0].a[0].n - (ms0 + 500)) < 0.01);
+  androidFrame(100.0 + 601, 5, 1);  // past 10 minutes of frames: the recording stops
+  CHECK_EQ(UiTreeQueryFramesRunning(), 0);
+  Json list = framesCmd(R"({"action":"list"})", ms0 + 601e3, 701.0);
+  CHECK_EQ(str(at(&list.get("recordings")->a[0], {"stopReason"})), "max-duration");
+  CHECK_EQ(num(at(&list.get("recordings")->a[0], {"frameCount"})), 1);
+  UiTreeQueryFramesReset();
+}
+
 TEST(frames_analysis_ios_counts_missed_vsyncs_and_skips_background_pauses) {
   const double p = 1000.0 / 120;
   Json rec = Json::object();
@@ -4671,6 +4700,8 @@ TEST(frames_analysis_ios_counts_missed_vsyncs_and_skips_background_pauses) {
   rec.set("frames", std::move(rows));
   Json r = uitq::frames::analyze(rec);
   CHECK_EQ(num(r.get("pauses")), 1);
+  // Hitch time over the recorded frames only, not the background pause: 3 periods in about 0.93 s.
+  CHECK(std::fabs(num(r.get("hitchMsPerS")) - 3 * p / (107 * p + 4 * p) * 1000) < 0.1);
   CHECK_EQ(num(r.get("frames")), 108);
   CHECK_EQ(num(r.get("janky")), 1);
   CHECK_EQ(num(r.get("missedVsyncs")), 3);
@@ -4690,6 +4721,21 @@ TEST(frames_analysis_ios_counts_missed_vsyncs_and_skips_background_pauses) {
   }
   jitter.set("frames", std::move(jr));
   CHECK_EQ(num(uitq::frames::analyze(jitter).get("janky")), 0);
+  // A rate change (120 → 60 Hz) is not a missed frame.
+  Json change = Json::object();
+  change.set("source", Json::string("ios-displaylink"));
+  Json cr = Json::array();
+  double ct = 0;
+  for (int i = 0; i < 20; i++) {
+    double per = i < 10 ? p : 2 * p;
+    Json row = Json::array();
+    row.push(Json::number(ct));
+    row.push(Json::number(ct + per));
+    cr.push(std::move(row));
+    ct += per;
+  }
+  change.set("frames", std::move(cr));
+  CHECK_EQ(num(uitq::frames::analyze(change).get("janky")), 0);
   // Garbage is an empty report, not a crash.
   CHECK_EQ(num(uitq::frames::analyze(Json::parse("[1,2]")).get("frames")), 0);
   Json junk = Json::parse(R"({"source":"android-framemetrics","frames":[[1],"x",[1,2,3,4,5,6,7,8,9,10,11,12,13,14]]})");

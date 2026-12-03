@@ -734,7 +734,10 @@ test('frames start and stop: the report from the app raw rows; --max-janky exits
   const app = await fakeApp(port, hello(), (m) => {
     if (m.cmd !== 'frames') return { type: 'response', id: m.id, ok: true, result: {} };
     seen.push(m.params);
-    const result = m.params.action === 'start' ? { recording: { id: 'frames-1', status: 'recording', durationMs: 0, frameCount: 0 } } : { recording: androidRecording() };
+    const empty = { ...androidRecording(), id: 'frames-2', frames: [], frameCount: 0 };
+    const result = m.params.action === 'start' ? { recording: { id: 'frames-1', status: 'recording', durationMs: 0, frameCount: 0 } }
+      : m.params.id === 'frames-9' ? { error: 'no such recording (stopped recordings are kept for 30 minutes)' }
+        : m.params.id === 'frames-2' ? { recording: empty } : { recording: androidRecording(), windows: 2, windowsUnreachable: 0 };
     return { type: 'response', id: m.id, ok: true, platform: 'android', result };
   });
   t.after(() => app.close());
@@ -753,6 +756,16 @@ test('frames start and stop: the report from the app raw rows; --max-janky exits
   assert.equal(j.passed, true);
   assert.equal(j.recording.frames, undefined);  // raw rows stay out of --json (use -o or --csv)
   assert.deepEqual(seen.map((p) => p.action), ['start', 'stop', 'read']);
+  assert.match(st.stdout, /2 windows recorded/);
+  // Nothing to judge: no frame drawn is exit 2 with --max-janky, not a pass.
+  const none = await uitq(['frames', 'read', '--id', 'frames-2', '--max-janky', '5', '--port', String(port)], { timeout: 90000 });
+  assert.equal(none.code, 2, none.stdout + none.stderr);
+  assert.match(none.stdout, /Nothing to judge/);
+  const missing = await uitq(['frames', 'read', '--id', 'frames-9', '--port', String(port)]);
+  assert.equal(missing.code, 2, missing.stdout + missing.stderr);
+  const both = await uitq(['frames', 'stop', '--csv', '--json', '--port', String(port)]);
+  assert.equal(both.code, 1);
+  assert.match(both.stderr, /--csv prints the raw rows only/);
   const bad = await uitq(['frames', 'stop', '--max-janky', 'lots', '--port', String(port)]);
   assert.equal(bad.code, 1);
   assert.match(bad.stderr, /--max-janky must be a percentage/);
