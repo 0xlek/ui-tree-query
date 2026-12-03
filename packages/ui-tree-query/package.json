@@ -1,6 +1,6 @@
 {
   "name": "@0xlek/ui-tree-query",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Expo native module that answers UI tree, layout and fit queries from a ui-tree-query server",
   "main": "js/index.js",
   "types": "js/index.d.ts",
@@ -23,7 +23,7 @@
   "license": "MIT",
   "homepage": "https://github.com/0xlek/ui-tree-query#readme",
   "dependencies": {
-    "@0xlek/uitq-noop": "0.1.1"
+    "@0xlek/uitq-noop": "0.1.2"
   },
   "peerDependencies": {
     "expo": "*",
