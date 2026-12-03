@@ -285,7 +285,7 @@ extern "C" double UiTreeQueryFpsCurrent(void) {
 }
 
 extern "C" int UiTreeQueryFpsNeedsFrames(void) {
-  if (uitq::trace::needsFrames()) return 1;
+  if (uitq::trace::needsFrames() || UiTreeQueryFramesRunning()) return 1;
   State &s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   for (auto &r : s.recordings) {

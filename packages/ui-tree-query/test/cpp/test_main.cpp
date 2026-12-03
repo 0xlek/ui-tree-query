@@ -1,6 +1,7 @@
 // Unit tests for the shared C++ core: JSON codec and the query/join/fit logic.
 #include "ErrorMatch.hpp"
 #include "Glob.hpp"
+#include "FramesAnalyze.hpp"
 #include "Gesture.hpp"
 #include "Json.hpp"
 #include "Perf.hpp"
@@ -4556,6 +4557,143 @@ TEST(fps_rejects_bad_commands_and_input) {
   Json list = fps(R"({"action":"list"})", 1);
   CHECK_EQ(list.get("recordings")->a.size(), 20u);
   CHECK_EQ(num(at(&list.get("recordings")->a[0], {"intervalMs"})), 50);
+}
+
+// ---------------------------------------------------------------------------------------------
+// frames
+
+Json framesCmd(const std::string &params, double nowMs, double nowMono) {
+  char *out = UiTreeQueryFramesCommand(params.c_str(), nowMs, nowMono);
+  Json j = Json::parse(out ? out : "");
+  UiTreeQueryFree(out);
+  CHECK(j.isObj());
+  return j;
+}
+
+// One Android FrameMetrics row: starts at `startS` (monotonic seconds), `totalMs` long, `drawMs` of it in draw.
+void androidFrame(double startS, double totalMs, double drawMs, double deadlineMs = 8.333) {
+  double ns = 1e6;
+  double v[14] = {startS * 1e9, startS * 1e9 + 0.1 * ns, totalMs * ns, deadlineMs * ns, 0.2 * ns, 0.1 * ns, 0.5 * ns,
+                  0.3 * ns, drawMs * ns, 0.2 * ns, 0.5 * ns, 0.4 * ns, 1.0 * ns, 0};
+  UiTreeQueryFramesAdd(2, v, 14, 0);
+}
+
+TEST(frames_records_raw_rows_in_epoch_time_while_running) {
+  UiTreeQueryFramesReset();
+  UiTreeQueryFpsReset();
+  UiTreeQueryFramesSetRefreshRate(120);
+  const double ms0 = 1.7e12;
+  androidFrame(100.2, 5, 1);  // before any recording: dropped
+  CHECK_EQ(UiTreeQueryFramesRunning(), 0);
+  Json started = framesCmd(R"({"action":"start"})", ms0, 100.0);
+  CHECK_EQ(str(at(&started, {"recording", "id"})), "frames-1");
+  CHECK_EQ(UiTreeQueryFramesRunning(), 1);
+  CHECK_EQ(UiTreeQueryFpsNeedsFrames(), 1);  // the iOS display link keeps running for it
+  androidFrame(99.9, 5, 1);    // began before the start: not part of the window
+  androidFrame(100.5, 5, 1);
+  androidFrame(100.6, 20, 15);
+  double ios[2] = {100.7, 100.708};
+  UiTreeQueryFramesAdd(1, ios, 2, 0);  // another kind than the recording's: ignored
+  double bad[14] = {NAN};
+  UiTreeQueryFramesAdd(2, bad, 14, 0);
+  UiTreeQueryFramesAdd(2, bad, 3, 0);
+  Json stopped = framesCmd(R"({"action":"stop"})", ms0 + 1000, 101.0);
+  CHECK_EQ(UiTreeQueryFramesRunning(), 0);
+  const Json *rec = stopped.get("recording");
+  CHECK_EQ(str(rec->get("source")), "android-framemetrics");
+  CHECK_EQ(num(rec->get("frameCount")), 2);
+  CHECK_EQ(num(rec->get("refreshHz")), 120);
+  CHECK_EQ(rec->get("fields")->a.size(), 14u);
+  const Json &row = rec->get("frames")->a[0];
+  CHECK(std::fabs(row.a[0].n - (ms0 + 500)) < 0.01);
+  CHECK(std::fabs(row.a[2].n - 5) < 1e-9);
+  CHECK(std::fabs(row.a[3].n - 8.333) < 1e-9);
+  androidFrame(101.5, 5, 1);  // after the stop
+  Json read = framesCmd(R"({"action":"read","id":"frames-1"})", ms0 + 2000, 102.0);
+  CHECK_EQ(num(at(&read, {"recording", "frameCount"})), 2);
+  CHECK_EQ(str(framesCmd(R"({"action":"stop"})", ms0, 1).get("error")), "no running frames recording");
+  CHECK(framesCmd(R"({"action":"explode"})", ms0, 1).get("error"));
+  CHECK(framesCmd("not json", ms0, 1).get("recordings"));
+  for (int i = 0; i < 10; i++) CHECK(framesCmd(R"({"action":"start"})", ms0, 1).get("recording"));
+  CHECK_EQ(str(framesCmd(R"({"action":"start"})", ms0, 1).get("error")), "too many recordings are running");
+  CHECK_EQ(UiTreeQueryFramesPurge(ms0 + 11 * 60 * 1000.0), 10);  // past 10 minutes: stopped, kept
+  CHECK_EQ(UiTreeQueryFramesRunning(), 0);
+  CHECK_EQ(UiTreeQueryFramesPurge(ms0 + 42 * 60 * 1000.0), 0);
+  UiTreeQueryFramesReset();
+}
+
+TEST(frames_analysis_android_counts_janky_frames_by_deadline_and_names_the_stage) {
+  UiTreeQueryFramesReset();
+  UiTreeQueryFramesSetRefreshRate(120);
+  const double ms0 = 1.7e12;
+  framesCmd(R"({"action":"start"})", ms0, 100.0);
+  for (int i = 0; i < 97; i++) androidFrame(100.01 + i * 0.00833, 5, 1);
+  for (int i = 0; i < 3; i++) androidFrame(101 + i * 0.1, 20, 15);  // 2 vsyncs missed each, in draw
+  Json stopped = framesCmd(R"({"action":"stop"})", ms0 + 2000, 102.0);
+  Json r = uitq::frames::analyze(*stopped.get("recording"));
+  CHECK_EQ(num(r.get("frames")), 100);
+  CHECK_EQ(num(r.get("janky")), 3);
+  CHECK_EQ(num(r.get("jankyPct")), 3);
+  CHECK_EQ(num(r.get("missedVsyncs")), 6);
+  CHECK_EQ(num(at(&r, {"frameMs", "p50"})), 5);
+  CHECK_EQ(num(at(&r, {"frameMs", "max"})), 20);
+  CHECK_EQ(num(r.get("budgetMs")), 8.33);
+  CHECK_EQ(str(r.get("slowestStage")), "draw");
+  const Json *worst = r.get("worst");
+  CHECK_EQ(worst->a.size(), 3u);
+  CHECK_EQ(str(worst->a[0].get("stage")), "draw");
+  CHECK_EQ(num(worst->a[0].get("atMs")), 1000);
+  CHECK_EQ(num(worst->a[0].get("missed")), 2);
+  CHECK(std::fabs(num(r.get("hitchMsPerS")) - 3 * (20 - 8.333) / 2) < 0.01);
+  UiTreeQueryFramesReset();
+}
+
+TEST(frames_analysis_ios_counts_missed_vsyncs_and_skips_background_pauses) {
+  const double p = 1000.0 / 120;
+  Json rec = Json::object();
+  rec.set("source", Json::string("ios-displaylink"));
+  rec.set("refreshHz", Json::number(120));
+  rec.set("startedAt", Json::number(0));
+  rec.set("durationMs", Json::number(10000));
+  Json rows = Json::array();
+  double t = 0;
+  auto add = [&](double at) {
+    Json row = Json::array();
+    row.push(Json::number(at));
+    row.push(Json::number(at + p));
+    rows.push(std::move(row));
+  };
+  for (int i = 0; i < 50; i++, t += p) add(t);
+  t += 3 * p;  // three vsyncs without a callback: one frame of 4 periods
+  for (int i = 0; i < 50; i++, t += p) add(t);
+  t += 6000;  // backgrounded
+  for (int i = 0; i < 10; i++, t += p) add(t);
+  rec.set("frames", std::move(rows));
+  Json r = uitq::frames::analyze(rec);
+  CHECK_EQ(num(r.get("pauses")), 1);
+  CHECK_EQ(num(r.get("frames")), 108);
+  CHECK_EQ(num(r.get("janky")), 1);
+  CHECK_EQ(num(r.get("missedVsyncs")), 3);
+  CHECK_EQ(num(r.get("budgetMs")), 8.33);
+  CHECK(!r.get("stages"));
+  CHECK_EQ(num(at(&r, {"worst"})->a[0].get("missed")), 3);
+  // Half a period of jitter is not a missed frame.
+  Json jitter = Json::object();
+  jitter.set("source", Json::string("ios-displaylink"));
+  Json jr = Json::array();
+  for (int i = 0; i < 10; i++) {
+    Json row = Json::array();
+    double at = i * p + (i % 2 ? 0.4 * p : 0);
+    row.push(Json::number(at));
+    row.push(Json::number(at + p));
+    jr.push(std::move(row));
+  }
+  jitter.set("frames", std::move(jr));
+  CHECK_EQ(num(uitq::frames::analyze(jitter).get("janky")), 0);
+  // Garbage is an empty report, not a crash.
+  CHECK_EQ(num(uitq::frames::analyze(Json::parse("[1,2]")).get("frames")), 0);
+  Json junk = Json::parse(R"({"source":"android-framemetrics","frames":[[1],"x",[1,2,3,4,5,6,7,8,9,10,11,12,13,14]]})");
+  CHECK_EQ(num(uitq::frames::analyze(junk).get("frames")), 1);
 }
 
 } // namespace

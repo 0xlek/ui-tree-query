@@ -23,6 +23,7 @@ add_library(uitreequery SHARED
   ../cpp/Query.cpp
   ../cpp/Styles.cpp
   ../cpp/Fps.cpp
+  ../cpp/Frames.cpp
   ../cpp/Trace.cpp
   ../cpp/TraceAnalysis.cpp
   ../cpp/TraceJsi.cpp

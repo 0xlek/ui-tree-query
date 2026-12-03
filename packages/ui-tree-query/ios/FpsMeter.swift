@@ -29,6 +29,18 @@ final class FpsMeter: NSObject {
     return UiTreeQueryClient.withField(reply, "overlay", overlayShown ? "true" : "false")
   }
 
+  /// Handles the `frames` command (per-frame timing, raw rows for the host's analyzer) on the main thread.
+  func framesCommand(_ params: [String: Any]) -> String {
+    var payload = params
+    payload.removeValue(forKey: "cmd")
+    let json = (try? JSONSerialization.data(withJSONObject: payload)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+    UiTreeQueryFramesSetRefreshRate(Double(activeScreen()?.maximumFramesPerSecond ?? 60))
+    let out = UiTreeQueryFramesCommand(json, Date().timeIntervalSince1970 * 1000, CACurrentMediaTime())
+    defer { UiTreeQueryFree(out) }
+    updateFrameSource()
+    return out.map { String(cString: $0) } ?? "{}"
+  }
+
   private func setOverlay(_ shown: Bool) {
     overlayShown = shown
     if shown { attachOverlay() } else { detachOverlay() }
@@ -56,7 +68,8 @@ final class FpsMeter: NSObject {
     }
     if purgeTimer == nil {
       purgeTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] timer in
-        let remaining = UiTreeQueryFpsPurge(Date().timeIntervalSince1970 * 1000)
+        let now = Date().timeIntervalSince1970 * 1000
+        let remaining = UiTreeQueryFpsPurge(now) + UiTreeQueryFramesPurge(now)
         self?.updateFrameSource()
         if remaining == 0 {
           timer.invalidate()
@@ -68,6 +81,10 @@ final class FpsMeter: NSObject {
 
   @objc private func tick(_ link: CADisplayLink) {
     UiTreeQueryFpsFrame(link.timestamp, Date().timeIntervalSince1970 * 1000)
+    if UiTreeQueryFramesRunning() != 0 {
+      var row = [link.timestamp, link.targetTimestamp]
+      UiTreeQueryFramesAdd(1, &row, 2, 0)
+    }
     if UiTreeQueryTraceRunning() != 0 { TraceSampler.shared.tick() }
     if overlayShown, link.timestamp - lastLabelUpdate >= 0.25 {
       lastLabelUpdate = link.timestamp

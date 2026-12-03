@@ -61,7 +61,7 @@ plugins: ['@0xlek/ui-tree-query/babel']
 | Layout and fit | `tree`, `measure`, `fits`, `squeezed`, `check`, `align`, `compare` (frames or `--styles` against a design), `styles`, `pixel`, `testids` |
 | Overlap and touch | `covered`, `layers`, `touches [--verify]` |
 | Acting like a user | `tap`, `press`, `swipe`, `pinch`, `gesture`, `scroll`, `type` / `focus` / `blur`, `nav`, `back`, `route` |
-| Performance | `perf start/stop/dump/nodes` (renders, commits, causes, findings), `trace` (animation curves and stalls), `fps`, `startup` (cold launch phases, `--compare`) |
+| Performance | `perf start/stop/dump/nodes` (renders, commits, causes, findings), `trace` (animation curves and stalls), `frames` (per-frame timing and janky frames, like `dumpsys gfxinfo`), `fps`, `startup` (cold launch phases, `--compare`) |
 | Build | `run ios\|android` (zero-trace debug build) |
 
 Run `uitq --help` for every flag. Some example commands:
@@ -73,6 +73,7 @@ uitq tap add-money-confirm                    # a real finger; refuses when a us
 uitq press row-3 --hold 800                   # who takes the touch, pressed styles, what changed
 uitq perf start && uitq tap refresh && uitq perf stop
 uitq startup --runs 5 --out a.json && uitq startup --compare a.json b.json
+uitq frames start && uitq swipe --from 200,700 --to 200,200 && uitq frames stop --max-janky 5
 ```
 
 ### Output contract
@@ -115,6 +116,7 @@ PORT=8347 node scripts/test-fixtures.js ios|android   # regression fixture (see 
   - when a screen waits on a fetch longer than `--quiet`, raise `--quiet`.
 - Third-party native widgets: geometry, cover and fit are verified for the SWM bottom sheet. Android touch predictions for library scrims can be wrong, but observed touches (`press`, `touches --verify`) are authoritative.
 - `swipe` doesn't name a library's own native pan gesture.
+- `frames`: on iOS a frame is the interval between display link callbacks on the main thread, so idle vsyncs count and stalls in the render server are not seen. Android needs 8.0 (API 26); a dialog's window is found by reflection (best effort).
 - iOS private APIs are used for touch injection (UITouch/IOHID) and `--software-keyboard` (UIKeyboardImpl). The module is debug-only, but a new iOS version can break them.
 - `uitq run`:
   - a bare project's committed `ios/` / `android/` is copied into the shadow once and not refreshed;

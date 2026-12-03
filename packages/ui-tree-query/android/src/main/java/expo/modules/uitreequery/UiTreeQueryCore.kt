@@ -62,6 +62,16 @@ object UiTreeQueryCore {
   fun fpsCommand(params: String, nowEpochMs: Double): String =
     fpsCommand(params.utf8(), nowEpochMs)?.toString(Charsets.UTF_8) ?: "{}"
 
+  // Frame timing recorder (raw FrameMetrics rows).
+  external fun framesRunning(): Boolean
+  external fun framesAdd(kind: Int, values: DoubleArray, lostReports: Int)
+  external fun framesSetRefreshRate(hz: Double)
+  external fun framesPurge(nowEpochMs: Double): Int
+  private external fun framesCommand(params: ByteArray, nowEpochMs: Double, nowMonoSeconds: Double): ByteArray?
+
+  fun framesCommand(params: String, nowEpochMs: Double, nowMonoSeconds: Double): String =
+    framesCommand(params.utf8(), nowEpochMs, nowMonoSeconds)?.toString(Charsets.UTF_8) ?: "{}"
+
   // Trace recorder.
   private external fun traceInit()
   external fun traceInstall(runtime: Long)

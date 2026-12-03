@@ -30,7 +30,7 @@ const ACTIONS = new Set(['tap', 'press', 'scroll', 'type', 'focus', 'blur', 'swi
 let jsonOutput = false;
 let userCommand = null;
 // Commands that only read; anything else sent may be the action itself.
-const READS = new Set([...WALK, 'route', 'screens', 'screenshot', 'perf', 'trace', 'ping', 'fps', 'scrollstate', 'textinputs', 'keyboard', 'startup']);
+const READS = new Set([...WALK, 'route', 'screens', 'screenshot', 'perf', 'trace', 'ping', 'fps', 'frames', 'scrollstate', 'textinputs', 'keyboard', 'startup']);
 let actionSent = false;
 async function query(args) {
   const res = await rawQuery(args);
@@ -55,6 +55,7 @@ const perfFmt = require('../src/perf');
 const layersFmt = require('../src/layers');
 const startupRun = require('../src/startup');
 const analyzer = require('../src/analyzer');
+const framesFmt = require('../src/frames');
 const { version } = require('../package.json');
 
 const QUERY_COMMANDS = ['ping', 'tree', 'measure', 'fits', 'squeezed', 'testids', 'styles'];
@@ -216,6 +217,16 @@ Commands
                 uitq fps stop [--id fps-1]   stop and print the recording (--csv for all samples)
                 uitq fps read [--id fps-1]   read a recording; stopped ones are kept for 30 minutes
                 uitq fps list
+  frames      Per-frame timing (Android: FrameMetrics, the data behind dumpsys gfxinfo; iOS: display link):
+                uitq frames start            record every frame until stop (up to 10 minutes)
+                uitq frames stop [--id frames-1] [--max-janky <percent>] [-o file.json] [--csv]
+                                             frame time p50/p90/p95/p99/max, janky frames, missed vsyncs,
+                                             hitch ms per second, the slowest frames; on Android the stage
+                                             janky frames spend most in. --max-janky: exit 1 above it.
+                                             -o saves the raw rows and the report; --csv prints the raw rows.
+                uitq frames read [--id frames-1]   the same for a running or stopped recording (kept 30 minutes)
+                uitq frames list
+              e.g. uitq frames start && uitq swipe --from 200,700 --to 200,200 && uitq frames stop
 
 Options
   -p, --port <n>       Port for apps, web UI and API (default 8347)
@@ -295,6 +306,7 @@ async function main() {
       png: { type: 'boolean', default: false },
       plain: { type: 'boolean', default: false },
       csv: { type: 'boolean', default: false },
+      'max-janky': { type: 'string' },
       id: { type: 'string' },
       interval: { type: 'string' },
       wraps: { type: 'boolean', default: false },
@@ -448,6 +460,39 @@ async function main() {
     const out = format.fps(res, { csv: o.csv });
     if (res.result && res.result.error) throw new Error(res.result.error);
     return console.log(out);
+  }
+
+  if (cmd === 'frames') {
+    const action = positionals[1] || 'list';
+    const ACTIONS = ['start', 'stop', 'read', 'list', 'status'];
+    if (!ACTIONS.includes(action)) throw new Error(`Unknown frames action "${action}". Use one of: ${ACTIONS.join(', ')}`);
+    let maxJanky;
+    if (o['max-janky'] !== undefined) {
+      if (!/^\d+(\.\d+)?$/.test(o['max-janky']) || Number(o['max-janky']) > 100) throw new Error('--max-janky must be a percentage from 0 to 100');
+      maxJanky = Number(o['max-janky']);
+    }
+    const params = { action };
+    if (o.id) params.id = o.id;
+    const res = await query({ port, device, cmd, params, waitMs: Number(o.wait) * 1000 });
+    const result = res.result || {};
+    if (result.error) throw new Error(result.error);
+    if (action === 'start') {
+      if (o.json) return console.log(JSON.stringify(res, null, 2));
+      return console.log(`${res.device} · ${framesFmt.recordingLine(result.recording || {}, format.c)}\nStop it with: uitq frames stop`);
+    }
+    if (action === 'list' || action === 'status') return console.log(o.json ? JSON.stringify(res, null, 2) : framesFmt.list(res, format.c));
+    const rec = result.recording || {};
+    if (o.csv) return console.log(framesFmt.csv(rec));
+    const rep = await analyzer.analyze(`${JSON.stringify(rec)}\n`, { args: ['frames'] });
+    if (o.out) fs.writeFileSync(path.resolve(o.out), JSON.stringify({ device: res.device, app: res.app, platform: res.platform, at: new Date().toISOString(), report: rep, recording: rec }, null, 2));
+    if (maxJanky !== undefined && (rep.jankyPct || 0) > maxJanky) process.exitCode = 1;
+    if (o.json) {
+      const { frames: _rows, ...meta } = rec;
+      return console.log(JSON.stringify({ device: res.device, app: res.app, platform: res.platform, ok: true, recording: meta, report: rep, ...(maxJanky !== undefined ? { maxJanky, passed: !((rep.jankyPct || 0) > maxJanky) } : {}) }, null, 2));
+    }
+    console.log(framesFmt.report(rep, rec, res.device, format.c, { maxJanky, windows: result.windows }));
+    if (o.out) console.log(format.c.dim(`saved: ${path.resolve(o.out)}`));
+    return;
   }
 
   if (cmd === 'perf') {

@@ -76,6 +76,23 @@ char *UiTreeQueryFpsCommand(const char *params, double nowEpochMs);
 /// Clears all state (tests).
 void UiTreeQueryFpsReset(void);
 
+// Frame timing recorder (Frames.cpp), raw rows for the host's analyzer. kind 1: iOS display link
+// {vsync, targetTimestamp} in CACurrentMediaTime seconds; kind 2: Android FrameMetrics {intended
+// vsync, vsync, total, deadline, unknown delay, input, animation, layout, draw, sync, command issue,
+// swap buffers, gpu, first draw} in System.nanoTime nanoseconds (0 where the API level lacks one).
+/// 1 while a frames recording runs (the platform must keep delivering frames).
+int UiTreeQueryFramesRunning(void);
+/// One frame's row; lostReports: frames the platform reports it could not deliver since the last call.
+void UiTreeQueryFramesAdd(int kind, const double *values, int count, int lostReports);
+void UiTreeQueryFramesSetRefreshRate(double hz);
+/// Drops expired recordings and stops ones past 10 minutes; returns how many remain.
+int UiTreeQueryFramesPurge(double nowEpochMs);
+/// Handles {"action":"start"|"stop"|"read"|"list"|"status", "id"?}; nowMonoSeconds is the clock of
+/// the rows (CACurrentMediaTime / System.nanoTime in seconds), read together with nowEpochMs. malloc'd JSON.
+char *UiTreeQueryFramesCommand(const char *params, double nowEpochMs, double nowMonoSeconds);
+/// Clears all state (tests).
+void UiTreeQueryFramesReset(void);
+
 // Trace recorder (Trace.cpp). The JS API is installed into a JSI runtime on the JS thread;
 // the native sampler resolves watched views and feeds one sample per view per vsync.
 /// Installs `global.__uitqTrace` into the jsi::Runtime* (TraceJsi.cpp; only in builds with JSI).

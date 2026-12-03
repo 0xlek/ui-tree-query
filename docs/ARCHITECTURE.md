@@ -16,7 +16,7 @@ uitq has three parts: a native module inside the app (debug builds only), a serv
 ## Principles
 
 - Logic lives in C++ (shared by both platforms) or in Swift/Kotlin where only the platform knows. App JS does almost nothing; the React walk runs over JSI from native.
-- The app records raw data and hands it over. Analysis that can wait runs on the host: the perf and startup analyzers are C++ compiled into `uitq-analyze` on first use. Recording stays cheap, and a CLI update alone ships analyzer fixes.
+- The app records raw data and hands it over. Analysis that can wait runs on the host: the perf, startup and frames analyzers are C++ compiled into `uitq-analyze` on first use. Recording stays cheap, and a CLI update alone ships analyzer fixes.
 - Verdicts rest on ground truth. Every rule was checked against screenshots, pixels, app counters, logcat or adb input; see `fixtures/stress/EXPECTED.md`.
 - Refuse rather than pretend. An action a user could not do (an element covered, off screen, behind the keyboard) is refused with the reason and exit code 1. `--force` overrides.
 
@@ -32,6 +32,7 @@ uitq has three parts: a native module inside the app (debug builds only), a serv
 | `Styles.cpp` | Declared vs rendered styles, and effects a platform does not draw. |
 | `Trace*.cpp` | The trace recorder (JSI host functions into a lock-free buffer) and its analysis: curves, overshoot, stalls, lag. |
 | `Perf*.cpp` | perf recording: React renders through the DevTools hook and Fabric commit/mount hooks; chunks spooled to app storage and streamed to the server. `PerfAnalyze.cpp` holds the findings. |
+| `Frames.cpp`, `FramesAnalyze.cpp` | `frames`: raw per-frame rows in the app (iOS display link, Android FrameMetrics); percentiles, janky frames, missed vsyncs and stages in the analyzer. |
 | `Startup.cpp`, `StartupAnalyze.cpp` | Startup: raw launch timestamps in the app; milestones, phases, ready, the rank test and compare in the analyzer. |
 | `Gesture.cpp` | Gesture planning (strokes, easing, sampling) for the native players. |
 
@@ -42,16 +43,16 @@ uitq has three parts: a native module inside the app (debug builds only), a serv
   - `TouchInjector` and `GesturePlayer`: UITouch/IOHID events, a private API;
   - `TextInputs`, `TraceSampler` (CADisplayLink), `FpsMeter`, `Screenshot`;
   - `UiTreeQueryClient`: the WebSocket client and its command dispatch.
-- Android (`android/.../*.kt` + `src/main/cpp/UiTreeQueryJni.cpp`): the same roles, with MotionEvent injection and the Choreographer. `UiTreeQueryPackage` holds the lifecycle hooks (startup marks) and the client's start.
+- Android (`android/.../*.kt` + `src/main/cpp/UiTreeQueryJni.cpp`): the same roles, with MotionEvent injection, the Choreographer and FrameMetrics (`FrameTimes`). `UiTreeQueryPackage` holds the lifecycle hooks (startup marks) and the client's start.
 - The release builds have none of this: iOS links the pod into Debug only; Android `release` uses `src/noop`; `@0xlek/uitq-noop` stands in for the JS API.
 
 ## On the machine: `packages/ui-tree-query-cli`
 
 - `bin/uitq.js`: the CLI. Commands, refusals, settle logic and output.
 - `src/server.js`: HTTP API (`/api/<command>`), WebSocket for apps, device registry (`registry.js`) and perf sessions (`sessions.js`), stored in `UITQ_HOME` (default `~/.uitq`).
-- `src/analyzer.js`: compiles and runs `uitq-analyze` (perf and startup) from the CLI's own `native/src` copy, or this repository's `cpp/` when the versions match.
+- `src/analyzer.js`: compiles and runs `uitq-analyze` (perf, startup and frames) from the CLI's own `native/src` copy, or this repository's `cpp/` when the versions match.
 - `src/run.js`: `uitq run`. It builds the shadow project, prebuilds when the config or module changes, and launches per platform.
-- `src/format.js`, `layers.js`, `perf.js`, `trace.js`, `startup.js`: the text output.
+- `src/format.js`, `layers.js`, `perf.js`, `trace.js`, `startup.js`, `frames.js`: the text output.
 - `web/`: the web UI (canvas view of the tree with verdicts).
 
 ## Protocol

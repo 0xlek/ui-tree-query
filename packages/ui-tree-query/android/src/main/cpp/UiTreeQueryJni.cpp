@@ -161,6 +161,40 @@ extern "C" JNIEXPORT jbyteArray JNICALL Java_expo_modules_uitreequery_UiTreeQuer
   return arr;
 }
 
+// ---- frame timing -----------------------------------------------------------------------------------
+
+extern "C" JNIEXPORT jboolean JNICALL Java_expo_modules_uitreequery_UiTreeQueryCore_framesRunning(JNIEnv *, jobject) {
+  return UiTreeQueryFramesRunning() ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT void JNICALL Java_expo_modules_uitreequery_UiTreeQueryCore_framesAdd(JNIEnv *env, jobject, jint kind, jdoubleArray values, jint lost) {
+  if (!values) return;
+  jsize n = env->GetArrayLength(values);
+  if (n <= 0 || n > 32) return;
+  jdouble buf[32];
+  env->GetDoubleArrayRegion(values, 0, n, buf);
+  UiTreeQueryFramesAdd(kind, buf, int(n), lost);
+}
+
+extern "C" JNIEXPORT void JNICALL Java_expo_modules_uitreequery_UiTreeQueryCore_framesSetRefreshRate(JNIEnv *, jobject, jdouble hz) {
+  UiTreeQueryFramesSetRefreshRate(hz);
+}
+
+extern "C" JNIEXPORT jint JNICALL Java_expo_modules_uitreequery_UiTreeQueryCore_framesPurge(JNIEnv *, jobject, jdouble now) {
+  return UiTreeQueryFramesPurge(now);
+}
+
+extern "C" JNIEXPORT jbyteArray JNICALL Java_expo_modules_uitreequery_UiTreeQueryCore_framesCommand(JNIEnv *env, jobject, jbyteArray params, jdouble now, jdouble mono) {
+  std::string p = bytes(env, params);
+  char *out = UiTreeQueryFramesCommand(p.c_str(), now, mono);
+  if (!out) return nullptr;
+  std::string result(out);
+  UiTreeQueryFree(out);
+  jbyteArray arr = env->NewByteArray(jsize(result.size()));
+  env->SetByteArrayRegion(arr, 0, jsize(result.size()), reinterpret_cast<const jbyte *>(result.data()));
+  return arr;
+}
+
 // ---- trace recorder ---------------------------------------------------------------------------------
 
 namespace {

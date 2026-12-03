@@ -52,6 +52,7 @@ object UiTreeQueryClient {
       override fun onActivityDestroyed(a: Activity) {}
     })
     FpsMeter.activityProvider = { currentActivity() }
+    FrameTimes.activityProvider = { currentActivity() }
     startPerf(application)
     connect()
   }
@@ -289,6 +290,7 @@ object UiTreeQueryClient {
     when (cmd) {
       "ping" -> socket.send("{\"type\":\"response\",\"id\":$id,\"ok\":true,\"pong\":true}")
       "fps" -> socket.send("{\"type\":\"response\",\"id\":$id,\"ok\":true,\"platform\":\"android\",\"result\":${FpsMeter.command(params)}}")
+      "frames" -> socket.send("{\"type\":\"response\",\"id\":$id,\"ok\":true,\"platform\":\"android\",\"result\":${FrameTimes.command(params)}}")
       "trace" -> {
         val payload = JSONObject(params.toString()).apply { remove("cmd") }
         val run = {

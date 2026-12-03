@@ -257,6 +257,8 @@ final class UiTreeQueryClient: NSObject {
       send(t, raw: "{\"type\":\"response\",\"id\":\(id),\"ok\":true,\"pong\":true}")
     case "fps":
       send(t, raw: "{\"type\":\"response\",\"id\":\(id),\"ok\":true,\"platform\":\"ios\",\"result\":\(FpsMeter.shared.command(params))}")
+    case "frames":
+      send(t, raw: "{\"type\":\"response\",\"id\":\(id),\"ok\":true,\"platform\":\"ios\",\"result\":\(FpsMeter.shared.framesCommand(params))}")
     case "trace":
       params.removeValue(forKey: "cmd")
       let json = Self.json(params) ?? "{}"

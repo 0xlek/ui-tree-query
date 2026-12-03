@@ -10,7 +10,7 @@ const os = require('os');
 const path = require('path');
 const { execFile, spawn } = require('child_process');
 
-const SOURCES = ['Json.hpp', 'Json.cpp', 'Perf.hpp', 'PerfAnalyze.cpp', 'PerfWire.hpp', 'PerfWire.cpp', 'StartupAnalyze.hpp', 'StartupAnalyze.cpp'];
+const SOURCES = ['Json.hpp', 'Json.cpp', 'Perf.hpp', 'PerfAnalyze.cpp', 'PerfWire.hpp', 'PerfWire.cpp', 'StartupAnalyze.hpp', 'StartupAnalyze.cpp', 'FramesAnalyze.hpp', 'FramesAnalyze.cpp'];
 
 /**
  * Where the C++ sources are: the copy shipped with this CLI, so a CLI update alone brings its analyzer

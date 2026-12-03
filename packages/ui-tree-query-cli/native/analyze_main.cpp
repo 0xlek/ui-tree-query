@@ -1,9 +1,11 @@
 // uitq-analyze: the server's analyzer. Reads JSON lines on stdin and prints the report (JSON) on
-// stdout. Built by the uitq server from these sources (Json, PerfWire, PerfAnalyze, StartupAnalyze)
+// stdout. Built by the uitq server from these sources (Json, PerfWire, PerfAnalyze, StartupAnalyze, FramesAnalyze)
 // the first time it needs it.
 //   uitq-analyze                         a perf session's chunks, one per line
 //   uitq-analyze startup [quietMs]       `uitq startup` runs, one per line
 //   uitq-analyze startup-compare         two startup reports (before, after), one per line
+//   uitq-analyze frames                  one `uitq frames` recording
+#include "FramesAnalyze.hpp"
 #include "PerfWire.hpp"
 #include "StartupAnalyze.hpp"
 
@@ -36,6 +38,15 @@ int main(int argc, char **argv) {
     startup::Options o;
     if (argc > 2) o.quietMs = std::max(50.0, std::atof(argv[2]));
     std::cout << startup::analyze(readLines(), o).dump() << "\n";
+    return 0;
+  }
+  if (mode == "frames") {
+    auto lines = readLines();
+    if (lines.size() != 1) {
+      std::cerr << "frames needs one recording\n";
+      return 2;
+    }
+    std::cout << frames::analyze(lines[0]).dump() << "\n";
     return 0;
   }
   if (mode == "startup-compare") {

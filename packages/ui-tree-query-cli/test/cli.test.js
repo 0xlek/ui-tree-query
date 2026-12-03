@@ -11,7 +11,7 @@ const { spawn } = require('child_process');
 const net = require('net');
 const fc = require('fast-check');
 const WebSocket = require('ws');
-const { FUZZ, hello, fakeApp, tmpDir } = require('./helpers');
+const { FUZZ, hello, fakeApp, tmpDir, androidRecording } = require('./helpers');
 
 const BIN = path.join(__dirname, '..', 'bin', 'uitq.js');
 
@@ -724,6 +724,38 @@ test('perf start, stop prints the report (exit 1 with warnings), nodes prints wh
   assert.match(nd.stdout, /10 host elements .*→ 5 native views/);
   assert.match(nd.stdout, /#11 in Card: collapsable=\{false\}/);
   assert.match(nd.stdout, /5 deep from #21 in List/);
+});
+
+test('frames start and stop: the report from the app raw rows; --max-janky exits 1 above it, -o saves them', async (t) => {
+  const port = await freePort();
+  const server = await serve(port, tmpDir());
+  t.after(() => server.child.kill());
+  const seen = [];
+  const app = await fakeApp(port, hello(), (m) => {
+    if (m.cmd !== 'frames') return { type: 'response', id: m.id, ok: true, result: {} };
+    seen.push(m.params);
+    const result = m.params.action === 'start' ? { recording: { id: 'frames-1', status: 'recording', durationMs: 0, frameCount: 0 } } : { recording: androidRecording() };
+    return { type: 'response', id: m.id, ok: true, platform: 'android', result };
+  });
+  t.after(() => app.close());
+  await new Promise((r) => setTimeout(r, 100));
+  const s = await uitq(['frames', 'start', '--port', String(port)]);
+  assert.equal(s.code, 0, s.stdout + s.stderr);
+  assert.match(s.stdout, /frames-1 recording/);
+  const out = path.join(tmpDir(), 'f.json');
+  const st = await uitq(['frames', 'stop', '--max-janky', '2', '-o', out, '--port', String(port)], { timeout: 90000 });
+  assert.equal(st.code, 1, st.stdout + st.stderr);
+  assert.match(st.stdout, /3 janky \(3%\)/);
+  assert.equal(JSON.parse(fs.readFileSync(out, 'utf8')).report.janky, 3);
+  const ok = await uitq(['frames', 'read', '--id', 'frames-1', '--max-janky', '5', '--json', '--port', String(port)], { timeout: 90000 });
+  assert.equal(ok.code, 0, ok.stdout + ok.stderr);
+  const j = JSON.parse(ok.stdout);
+  assert.equal(j.passed, true);
+  assert.equal(j.recording.frames, undefined);  // raw rows stay out of --json (use -o or --csv)
+  assert.deepEqual(seen.map((p) => p.action), ['start', 'stop', 'read']);
+  const bad = await uitq(['frames', 'stop', '--max-janky', 'lots', '--port', String(port)]);
+  assert.equal(bad.code, 1);
+  assert.match(bad.stderr, /--max-janky must be a percentage/);
 });
 
 test('scroll --to end --animated waits for the scroll to stop, and goes on to a grown end as the same action', async (t) => {

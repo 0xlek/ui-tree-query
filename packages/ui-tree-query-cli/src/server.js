@@ -11,7 +11,7 @@ const { Registry, httpError } = require('./registry');
 const { SessionStore, SESSION_ID } = require('./sessions');
 const analyzer = require('./analyzer');
 
-const COMMANDS = new Set(['startup', 'perfflush', 'ping', 'tree', 'measure', 'fits', 'squeezed', 'testids', 'styles', 'screenshot', 'fps', 'trace', 'covered', 'layers', 'touchmap', 'pressstate', 'align', 'perf', 'perfnodes', 'scrollstate', 'route', 'screens', 'open', 'back', 'touch', 'gesture', 'tap', 'scroll', 'focus', 'type', 'blur']);
+const COMMANDS = new Set(['startup', 'perfflush', 'ping', 'tree', 'measure', 'fits', 'squeezed', 'testids', 'styles', 'screenshot', 'fps', 'frames', 'trace', 'covered', 'layers', 'touchmap', 'pressstate', 'align', 'perf', 'perfnodes', 'scrollstate', 'route', 'screens', 'open', 'back', 'touch', 'gesture', 'tap', 'scroll', 'focus', 'type', 'blur']);
 const WEB_ROOT = path.join(__dirname, '..', 'web');
 const STATIC = { '/': 'index.html', '/app.js': 'app.js', '/geometry.js': 'geometry.js', '/style.css': 'style.css' };
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8' };
@@ -71,6 +71,23 @@ function validateFps(params) {
       out.interval = v;
     } else {
       throw httpError(400, `Unknown fps field "${k}"`);
+    }
+  }
+  return out;
+}
+
+/** frames: {action, id? (recording id)}. */
+function validateFrames(params) {
+  const out = {};
+  for (const [k, v] of Object.entries(params)) {
+    if (k === 'action') {
+      if (!['start', 'stop', 'read', 'list', 'status'].includes(v)) throw httpError(400, 'action must be one of start, stop, read, list, status');
+      out.action = v;
+    } else if (k === 'id') {
+      if (typeof v !== 'string' || !/^[A-Za-z0-9-]{1,64}$/.test(v)) throw httpError(400, 'id must be a recording id such as frames-1');
+      out.id = v;
+    } else {
+      throw httpError(400, `Unknown frames field "${k}"`);
     }
   }
   return out;
@@ -280,6 +297,7 @@ function validateParams(params, cmd) {
   if (typeof params !== 'object' || Array.isArray(params)) throw httpError(400, 'params must be a JSON object');
   if (cmd === 'screenshot') return validateScreenshot(params, 'params');
   if (cmd === 'fps') return validateFps(params);
+  if (cmd === 'frames') return validateFrames(params);
   if (cmd === 'trace') return validateTrace(params);
   if (cmd === 'tap' || cmd === 'scroll') return validateAction(params, cmd);
   if (cmd === 'touch') return validateTouch(params);

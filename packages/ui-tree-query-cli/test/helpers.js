@@ -76,4 +76,17 @@ function tmpDir() {
 
 const fixture = (name) => JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', name), 'utf8'));
 
-module.exports = { FUZZ, hello, fakeApp, startServer, connectedCount, api, tmpDir, fixture };
+const ANDROID_FIELDS = ['intendedVsync', 'vsync', 'total', 'deadline', 'delay', 'input', 'animation', 'layout', 'draw', 'sync', 'commands', 'swap', 'gpu', 'firstDraw'];
+
+// A recording as the app hands it over (Frames.cpp): 97 frames of 5 ms, 3 of 25 ms spent in animation.
+function androidRecording() {
+  const rows = [];
+  for (let i = 0; i < 100; i++) {
+    const slow = i % 33 === 32;
+    const t = 1000 + i * 8.333;
+    rows.push([t, t + 0.1, slow ? 25 : 5, 8.333, 0.2, 0.1, slow ? 20 : 0.5, 0.3, 1, 0.2, 0.5, 0.4, 1, 0]);
+  }
+  return { id: 'frames-1', status: 'stopped', startedAt: 1000, durationMs: 1000, refreshHz: 120, source: 'android-framemetrics', frameCount: 100, fields: ANDROID_FIELDS, frames: rows };
+}
+
+module.exports = { FUZZ, hello, fakeApp, startServer, connectedCount, api, tmpDir, fixture, androidRecording };
