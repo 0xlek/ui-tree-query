@@ -55,7 +55,7 @@ test('uitq run builds a shadow project and writes nothing to the project', async
     assert.equal(fs.readlinkSync(path.join(shadow, 'src')), path.join(project, 'src'));
     assert.equal(fs.readlinkSync(path.join(shadow, 'index.ts')), path.join(project, 'index.ts'));
     assert.ok(!fs.lstatSync(path.join(shadow, 'package.json')).isSymbolicLink());
-    assert.equal(JSON.parse(fs.readFileSync(path.join(shadow, 'package.json'), 'utf8')).dependencies['@0xlek/ui-tree-query'], '0.1.0');
+    assert.equal(JSON.parse(fs.readFileSync(path.join(shadow, 'package.json'), 'utf8')).dependencies['@0xlek/ui-tree-query'], require('../../ui-tree-query/package.json').version);
     const appConfig = fs.readFileSync(path.join(shadow, 'app.config.js'), 'utf8');
     assert.match(appConfig, /getConfig\(".*\/app"/);
     assert.ok(appConfig.includes(`['@0xlek/ui-tree-query', {"iosUrl":"ws://localhost:8348","androidUrl":"ws://localhost:8348","label":"x"}]`));
