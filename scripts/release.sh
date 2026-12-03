@@ -23,11 +23,21 @@ if [ "$1" != "--current" ]; then
     for (const ws of ['uitq-noop', 'ui-tree-query', 'ui-tree-query-cli']) {
       const f = './packages/' + ws + '/package.json', p = require(f);
       p.version = v;
-      if (p.dependencies && p.dependencies['@0xlek/uitq-noop']) p.dependencies['@0xlek/uitq-noop'] = v;
+      // Every package of this repository that another depends on moves with it (the CLI depends on both).
+      for (const dep of ['@0xlek/uitq-noop', '@0xlek/ui-tree-query']) {
+        if (p.dependencies && p.dependencies[dep]) p.dependencies[dep] = v;
+      }
       fs.writeFileSync(f, JSON.stringify(p, null, 2) + '\n');
     }"
   npm install --package-lock-only --ignore-scripts >/dev/null
   npm install --package-lock-only --silent
+  # The workspace packages must resolve to the workspace: one from the registry means a version that
+  # did not move with the others, and CI (no registry token at install) cannot fetch it.
+  if grep -q '"resolved": "https://npm.pkg.github.com/download/@0xlek/' package-lock.json; then
+    echo "package-lock.json resolves an @0xlek package from the registry: a workspace version did not move" >&2
+    git checkout -- package-lock.json packages/*/package.json
+    exit 1
+  fi
 fi
 VERSION="$(node -p "require('./packages/ui-tree-query/package.json').version")"
 if [ "$1" != "--current" ]; then
