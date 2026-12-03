@@ -63,5 +63,9 @@
     "react-native-reanimated": {
       "optional": true
     }
+  },
+  "devDependencies": {
+    "@babel/core": "^7.29.16",
+    "expo": "~58.1.0"
   }
 }
