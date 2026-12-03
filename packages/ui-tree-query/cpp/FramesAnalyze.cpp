@@ -78,16 +78,20 @@ Json analyze(const Json &rec) {
       double v = (*rows[i])[1].n - (*rows[i])[0].n;
       return v > 0.5 && v < 100 ? v : nominal;
     };
+    bool inPause = false;
     for (size_t i = 1; i < rows.size(); i++) {
       double prev = (*rows[i - 1])[0].n, t = (*rows[i])[0].n;
       double interval = t - prev;
-      if (interval <= 0) continue;
       // The first callback after the background ends a pause, not a frame. A long gap without it is the
-      // main thread hanging in the foreground: a frame, however long.
+      // main thread hanging in the foreground: a frame, however long. Consecutive marked rows (callbacks
+      // while in the background, then the first one back) are one pause.
       if (rows[i]->size() > 2 && (*rows[i])[2].n == 1) {
-        pauses++;
+        if (!inPause) pauses++;
+        inPause = true;
         continue;
       }
+      inPause = false;
+      if (interval <= 0) continue;
       double budget = std::max(period(i - 1), period(i));
       frames.push_back({prev - startedAt, interval, budget, budget, int(i)});
     }

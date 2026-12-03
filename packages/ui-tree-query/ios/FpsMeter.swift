@@ -13,8 +13,11 @@ final class FpsMeter: NSObject {
   private var lastLabelUpdate: CFTimeInterval = 0
   private var purgeTimer: Timer?
   private(set) var overlayShown = false
-  /// Set when the app comes back from the background: the gap before the next frame is a pause, not a hitch.
-  private var resumed = false
+  /// Set when the app goes to the background. The first callback once it is no longer in the background
+  /// ends the gap: that frame is marked as a pause, not a hitch. (willEnterForeground arrives after
+  /// that first callback, so it cannot mark it; callbacks just before the app is suspended are still
+  /// in the background state and leave the flag set.)
+  private var wentToBackground = false
   private var observingForeground = false
 
   /// Handles the `fps` command on the main thread and returns the JSON reply.
@@ -36,9 +39,11 @@ final class FpsMeter: NSObject {
   func framesCommand(_ params: [String: Any]) -> String {
     if !observingForeground {
       observingForeground = true
-      NotificationCenter.default.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
-        self?.resumed = true
+      NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
+        self?.wentToBackground = true
       }
+      // Asked while in the background: the return is still to come.
+      if UIApplication.shared.applicationState == .background { wentToBackground = true }
     }
     var payload = params
     payload.removeValue(forKey: "cmd")
@@ -91,8 +96,11 @@ final class FpsMeter: NSObject {
   @objc private func tick(_ link: CADisplayLink) {
     UiTreeQueryFpsFrame(link.timestamp, Date().timeIntervalSince1970 * 1000)
     if UiTreeQueryFramesRunning() != 0 {
+      // Every interval that ends in the background (a wake for a push or a fetch) or at the first
+      // callback back is part of the pause.
+      let resumed = wentToBackground
+      if resumed && UIApplication.shared.applicationState != .background { wentToBackground = false }
       var row = [link.timestamp, link.targetTimestamp, resumed ? 1 : 0]
-      resumed = false
       UiTreeQueryFramesAdd(1, &row, 3, 0)
     }
     if UiTreeQueryTraceRunning() != 0 { TraceSampler.shared.tick() }

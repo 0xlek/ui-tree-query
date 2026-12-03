@@ -4707,6 +4707,7 @@ TEST(frames_analysis_ios_counts_missed_vsyncs_and_skips_background_pauses) {
   for (int i = 0; i < 50; i++, t += p) add(t);
   t += 3 * p;  // three vsyncs without a callback: one frame of 4 periods
   for (int i = 0; i < 50; i++, t += p) add(t);
+  add(t, 1);  // a callback while already in the background, before the app is suspended
   t += 6000;  // backgrounded: the next callback is marked as the first after the background
   add(t, 1);
   t += p;
@@ -4716,7 +4717,7 @@ TEST(frames_analysis_ios_counts_missed_vsyncs_and_skips_background_pauses) {
   CHECK_EQ(num(r.get("pauses")), 1);
   // Hitch time over the recorded frames only, not the background pause: 3 periods in about 0.93 s.
   CHECK(std::fabs(num(r.get("hitchMsPerS")) - 3 * p / (107 * p + 4 * p) * 1000) < 0.1);
-  CHECK_EQ(num(r.get("frames")), 108);
+  CHECK_EQ(num(r.get("frames")), 108);  // the marked rows are one pause, not frames
   CHECK_EQ(num(r.get("janky")), 1);
   CHECK_EQ(num(r.get("missedVsyncs")), 3);
   CHECK_EQ(num(r.get("budgetMs")), 8.33);
@@ -4741,6 +4742,10 @@ TEST(frames_analysis_ios_counts_missed_vsyncs_and_skips_background_pauses) {
   CHECK(!hr.get("pauses"));
   CHECK_EQ(num(hr.get("janky")), 1);
   CHECK_EQ(num(at(&hr, {"frameMs", "max"})), 6000);
+  // A recording that starts in the background: its return is still one pause.
+  Json bg = Json::parse(R"({"source":"ios-displaylink","frames":[[0,8.333,1],[7000,7008.333,1],[7008.333,7016.667,0]]})");
+  CHECK_EQ(num(uitq::frames::analyze(bg).get("pauses")), 1);
+  CHECK_EQ(num(uitq::frames::analyze(bg).get("frames")), 1);
   // A rate change (120 → 60 Hz) is not a missed frame.
   Json change = Json::object();
   change.set("source", Json::string("ios-displaylink"));
