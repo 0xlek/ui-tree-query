@@ -1,6 +1,6 @@
 {
   "name": "@0xlek/ui-tree-query-cli",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Server, web UI and CLI for querying the UI tree, layout and fit of apps running the ui-tree-query Expo module",
   "license": "MIT",
   "bin": {
@@ -18,8 +18,8 @@
   },
   "dependencies": {
     "ws": "^8.18.0",
-    "@0xlek/ui-tree-query": "0.1.2",
-    "@0xlek/uitq-noop": "0.1.2"
+    "@0xlek/ui-tree-query": "0.1.3",
+    "@0xlek/uitq-noop": "0.1.3"
   },
   "keywords": [
     "react-native",
