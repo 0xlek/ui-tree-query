@@ -62,6 +62,7 @@ final class UiTreeQueryClient: NSObject {
     DispatchQueue.main.async {
       guard !self.started else { return }
       self.started = true
+      Self.observeLifecycle()
       TextInputs.startTracking()
       self.startPerf()
       self.connect()
@@ -219,6 +220,53 @@ final class UiTreeQueryClient: NSObject {
     }
   }
 
+  /// The smallest (arrival - sentAt) seen on this connection: the clock difference plus the shortest
+  /// delivery time. Learned from the server's `clock` message right after hello.
+  private static var minDeliveryMs: Double?
+  /// The app's last stay in the background (local epoch ms); `foregroundAt` older than
+  /// `backgroundAt` means it has not been seen coming back yet.
+  private static var backgroundAt: Double?
+  private static var foregroundAt: Double?
+  private static var observingLifecycle = false
+
+  static func observeLifecycle() {
+    guard !observingLifecycle else { return }
+    observingLifecycle = true
+    let nc = NotificationCenter.default
+    nc.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { _ in
+      backgroundAt = Date().timeIntervalSince1970 * 1000
+    }
+    nc.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { _ in
+      foregroundAt = Date().timeIntervalSince1970 * 1000
+    }
+  }
+
+  /// A command that arrived later than the server waits for its answer is not run when the app was in
+  /// the background at the time it should have arrived: the CLI already reported it as not answered.
+  /// Late without a stay in the background means a clock moved: the delivery time is learned again.
+  private static func isStale(_ req: [String: Any]) -> Bool {
+    guard let sentAt = req["sentAt"] as? Double else { return false }
+    let now = Date().timeIntervalSince1970 * 1000
+    let delta = now - sentAt
+    if req["type"] as? String == "clock" {
+      minDeliveryMs = delta
+      return false
+    }
+    guard let limit = req["limitMs"] as? Double else { return false }
+    let fastest = min(minDeliveryMs ?? delta, delta)
+    minDeliveryMs = fastest
+    guard delta - fastest > limit else { return false }
+    // Queued while in the background: it was due after the app left, and it arrives before the app is
+    // seen back or in the burst right after (a clock that moved meanwhile is relearned after it).
+    let due = sentAt + fastest  // when it would have arrived, on this device's clock
+    let fg = foregroundAt ?? 0
+    if let bg = backgroundAt, due >= bg - 1000, fg <= bg || now - fg <= 5000 {
+      return true
+    }
+    minDeliveryMs = delta
+    return false
+  }
+
   private func handle(_ text: String) {
     guard let t = task,
           let data = text.data(using: .utf8),
@@ -232,8 +280,16 @@ final class UiTreeQueryClient: NSObject {
       }
       return
     }
+    if req["type"] as? String == "clock" {
+      _ = Self.isStale(req)
+      return
+    }
     let id = Self.json(req["id"] ?? NSNull()) ?? "null"
     let cmd = req["cmd"] as? String ?? ""
+    if Self.isStale(req) {
+      NSLog("[uitq] dropped \(cmd) \(id): it arrived after the server stopped waiting for it")
+      return
+    }
     var params = req["params"] as? [String: Any] ?? [:]
     params["cmd"] = cmd
 

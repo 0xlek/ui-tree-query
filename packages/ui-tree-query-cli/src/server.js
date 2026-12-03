@@ -665,7 +665,9 @@ function createServer({ port = 8347, host = '127.0.0.1', timeoutMs = 10000, log 
           resolve({ ...msg, device: device.id, app: device.appName, ms: Date.now() - started });
         },
       });
-      socket.send(JSON.stringify({ id, cmd, params: clean }));
+      // sentAt and limitMs let the app drop a command that reaches it after the server gave up on it
+      // (an iOS app in the background gets its queued messages only when it comes back).
+      socket.send(JSON.stringify({ id, cmd, params: clean, sentAt: Date.now(), limitMs: limit }));
     });
   }
 
@@ -681,6 +683,8 @@ function createServer({ port = 8347, host = '127.0.0.1', timeoutMs = 10000, log 
         log(`connected    ${result.record.id}  ${result.record.appName || result.record.bundleId} ${result.record.appVersion || ''} · ${result.record.os || result.record.platform} · ${result.record.deviceName || ''}`);
         changed();
         checkPerf(result.record);
+        // The app learns how late our messages reach it on this connection (see the commands' sentAt).
+        socket.send(JSON.stringify({ type: 'clock', sentAt: Date.now() }));
       } else if (msg.type === 'perfChunk') {
         const deviceId = registry.idOfSocket(socket);
         const rec = deviceId && registry.records.get(deviceId);

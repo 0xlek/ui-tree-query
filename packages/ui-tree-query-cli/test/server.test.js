@@ -14,7 +14,11 @@ const post = (body) => ({ method: 'POST', headers: { 'content-type': 'applicatio
 test('registers an app and answers a command through the API', async (t) => {
   const { server, port, url } = await startServer();
   t.after(() => server.close());
-  const app = await fakeApp(port, hello(), (m) => ({ type: 'response', id: m.id, ok: true, result: { cmd: m.cmd, params: m.params } }));
+  const sent = [];
+  const app = await fakeApp(port, hello(), (m) => {
+    sent.push(m);
+    return { type: 'response', id: m.id, ok: true, result: { cmd: m.cmd, params: m.params } };
+  });
   t.after(() => app.close());
   await connectedCount(server, 1);
   const devices = await api(url, '/api/devices');
@@ -27,6 +31,12 @@ test('registers an app and answers a command through the API', async (t) => {
   assert.equal(res.body.device, devices.body[0].id);
   assert.equal(res.body.app, 'Example');
   assert.ok(Number.isFinite(res.body.ms));
+  // When it was sent and how long the server waits: the app drops a command that arrives later.
+  // First, right after hello, the clock message the app learns its delivery time from.
+  assert.equal(sent[0].type, 'clock');
+  const cmd = sent.find((m) => m.cmd === 'measure');
+  assert.ok(Math.abs(cmd.sentAt - Date.now()) < 5000);
+  assert.equal(cmd.limitMs, 1500);
   // Commands are POST with a JSON body only (a page elsewhere cannot send one without asking first).
   const viaGet = await api(url, `/api/ping?device=${devices.body[0].id}&params=${encodeURIComponent('{"visibleOnly":true}')}`);
   assert.equal(viaGet.status, 405);

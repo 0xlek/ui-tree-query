@@ -40,7 +40,7 @@ function fakeProject() {
   return { root, project };
 }
 
-test('uitq run builds a shadow project and writes nothing to the project', () => {
+test('uitq run builds a shadow project and writes nothing to the project', async () => {
   const { root, project } = fakeProject();
   const prevHome = process.env.UITQ_HOME;
   process.env.UITQ_HOME = path.join(root, 'home');
@@ -80,6 +80,25 @@ test('uitq run builds a shadow project and writes nothing to the project', () =>
     run.prepare(project, {});
     assert.deepEqual(snapshot(project), again);
     assert.ok(!fs.existsSync(path.join(shadow, 'index.ts')));
+    // The module is swapped in whole: no copy left beside it.
+    assert.deepEqual(fs.readdirSync(path.join(shadow, 'node_modules', '@0xlek')).filter((e) => e.includes('.uitq-')), []);
+    // A live uitq run with another module build on this shadow: refused, nothing replaced under it.
+    const other = require('child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 20000)', 'uitq', 'run', 'test']);
+    try {
+      fs.writeFileSync(path.join(shadow, '.uitq-sessions', String(other.pid)), JSON.stringify({ version: '0.0.1-other', stamp: 'another build' }));
+      assert.throws(() => run.prepare(project, {}), /another uitq run \(process \d+, CLI 0\.0\.1-other\)/);
+      assert.ok(!fs.existsSync(path.join(shadow, '.uitq-sessions', String(process.pid))), 'a refused run leaves no claim');
+    } finally {
+      other.kill();
+    }
+    // A dead run, or a pid now used by another program, is cleared; so are its temp copies.
+    fs.writeFileSync(path.join(shadow, '.uitq-sessions', String(other.pid)), JSON.stringify({ version: '0.0.1-other', stamp: 'x' }));
+    fs.writeFileSync(path.join(shadow, '.uitq-sessions', String(process.ppid)), JSON.stringify({ version: '0.0.1-other', stamp: 'x' }));
+    fs.mkdirSync(path.join(shadow, '.uitq-tmp', 'new-999999'), { recursive: true });
+    await new Promise((r) => setTimeout(r, 200));
+    run.prepare(project, {});
+    assert.deepEqual(fs.readdirSync(path.join(shadow, '.uitq-sessions')), [String(process.pid)]);
+    assert.ok(!fs.existsSync(path.join(shadow, '.uitq-tmp', 'new-999999')));
   } finally {
     if (prevHome === undefined) delete process.env.UITQ_HOME;
     else process.env.UITQ_HOME = prevHome;

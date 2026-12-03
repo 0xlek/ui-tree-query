@@ -48,9 +48,15 @@ object UiTreeQueryClient {
         FrameTimes.onActivityResumed()
       }
       override fun onActivityCreated(a: Activity, b: Bundle?) {}
-      override fun onActivityStarted(a: Activity) {}
+      // In the background = no activity of the app started (multi-window keeps several started).
+      override fun onActivityStarted(a: Activity) {
+        if (startedActivities++ == 0) foregroundAt = System.currentTimeMillis().toDouble()
+      }
       override fun onActivityPaused(a: Activity) {}
-      override fun onActivityStopped(a: Activity) {}
+      override fun onActivityStopped(a: Activity) {
+        startedActivities = maxOf(0, startedActivities - 1)
+        if (startedActivities == 0) backgroundAt = System.currentTimeMillis().toDouble()
+      }
       override fun onActivitySaveInstanceState(a: Activity, b: Bundle) {}
       override fun onActivityDestroyed(a: Activity) {}
     })
@@ -261,6 +267,44 @@ object UiTreeQueryClient {
     }
   }
 
+  /**
+   * The smallest (arrival - sentAt) seen on this connection: the clock difference plus the shortest
+   * delivery time. Learned from the server's `clock` message right after hello.
+   */
+  private var minDeliveryMs: Double? = null
+  /** The app's last stay in the background (local epoch ms), from the activity lifecycle. */
+  @Volatile internal var backgroundAt: Double? = null
+  @Volatile internal var foregroundAt: Double? = null
+  private var startedActivities = 0
+
+  /**
+   * A command that arrived later than the server waits for its answer is not run when the app was in
+   * the background at the time it should have arrived: the CLI already reported it as not answered.
+   * Late without a stay in the background means a clock moved: the delivery time is learned again.
+   */
+  private fun isStale(req: JSONObject): Boolean {
+    if (!req.has("sentAt")) return false
+    val now = System.currentTimeMillis().toDouble()
+    val sentAt = req.optDouble("sentAt")
+    val delta = now - sentAt
+    if (req.optString("type") == "clock") {
+      minDeliveryMs = delta
+      return false
+    }
+    if (!req.has("limitMs")) return false
+    val fastest = minOf(minDeliveryMs ?: delta, delta)
+    minDeliveryMs = fastest
+    if (delta - fastest <= req.optDouble("limitMs")) return false
+    // Queued while in the background: it was due after the app left, and it arrives before the app is
+    // seen back or in the burst right after (a clock that moved meanwhile is relearned after it).
+    val due = sentAt + fastest
+    val bg = backgroundAt
+    val fg = foregroundAt ?: 0.0
+    if (bg != null && due >= bg - 1000 && (fg <= bg || now - fg <= 5000)) return true
+    minDeliveryMs = delta
+    return false
+  }
+
   private fun handle(webSocket: WebSocket, text: String) {
     val socket = Replies(webSocket)
     val req = try { JSONObject(text) } catch (_: Throwable) { return }
@@ -272,8 +316,16 @@ object UiTreeQueryClient {
       }
       return
     }
+    if (req.optString("type") == "clock") {
+      isStale(req)
+      return
+    }
     val id = JSONObject.wrap(req.opt("id"))?.let { if (it is String) JSONObject.quote(it) else it.toString() } ?: "null"
     val cmd = req.optString("cmd")
+    if (isStale(req)) {
+      android.util.Log.w("uitq", "dropped $cmd $id: it arrived after the server stopped waiting for it")
+      return
+    }
     val params = req.optJSONObject("params") ?: JSONObject()
     params.put("cmd", cmd)
 

@@ -63,17 +63,16 @@ function link(to, at) {
   fs.symlinkSync(to, at);
 }
 
-/** Copies a package (not its node_modules or build output) when its version changed. */
-function copyPackage(from, to) {
+const SKIP = new Set(['node_modules', 'build', '.cxx', '.gradle', 'Pods']);
+
+/** A package's identity for copying: its version, path and every file's size and time (in this
+ * repository the version stays the same while the sources change). */
+function stampOf(from) {
   const version = JSON.parse(fs.readFileSync(path.join(from, 'package.json'), 'utf8')).version;
-  const stamp = path.join(to, '.uitq-copied');
-  // The version, plus every file's size and time: in this repository the version stays the same while
-  // the sources change.
-  const skip = new Set(['node_modules', 'build', '.cxx', '.gradle', 'Pods']);
   const h = crypto.createHash('sha1');
   const walk = (d) => {
     for (const e of fs.readdirSync(d, { withFileTypes: true })) {
-      if (skip.has(e.name)) continue;
+      if (SKIP.has(e.name)) continue;
       const p = path.join(d, e.name);
       if (e.isDirectory()) walk(p);
       else {
@@ -83,15 +82,95 @@ function copyPackage(from, to) {
     }
   };
   walk(from);
-  const want = `${version} ${from} ${h.digest('hex')}`;
+  return `${version} ${from} ${h.digest('hex')}`;
+}
+
+/** Copies a package (not its node_modules or build output) when it changed. */
+function copyPackage(from, to, tmp) {
+  const want = stampOf(from);
   try {
-    if (fs.readFileSync(stamp, 'utf8') === want && !process.env.UITQ_RUN_RECOPY) return;
+    if (fs.readFileSync(path.join(to, '.uitq-copied'), 'utf8') === want && !process.env.UITQ_RUN_RECOPY) return;
   } catch {
     // not copied yet
   }
-  fs.rmSync(to, { recursive: true, force: true });
-  fs.cpSync(from, to, { recursive: true, filter: (src) => !skip.has(path.basename(src)) });
-  fs.writeFileSync(stamp, want);
+  // Copied outside node_modules (Metro watches it), then swapped in: another run's Metro never sees a half copy.
+  fs.mkdirSync(tmp, { recursive: true });
+  const fresh = path.join(tmp, `new-${process.pid}`);
+  const old = path.join(tmp, `old-${process.pid}`);
+  fs.rmSync(fresh, { recursive: true, force: true });
+  fs.rmSync(old, { recursive: true, force: true });
+  fs.cpSync(from, fresh, { recursive: true, filter: (src) => !SKIP.has(path.basename(src)) });
+  fs.writeFileSync(path.join(fresh, '.uitq-copied'), want);
+  if (fs.existsSync(to)) fs.renameSync(to, old);
+  fs.renameSync(fresh, to);
+  fs.rmSync(old, { recursive: true, force: true });
+}
+
+/** Whether `pid` is a live uitq process (a pid reused by something else is not). */
+function liveUitq(pid) {
+  try {
+    process.kill(pid, 0);
+  } catch (e) {
+    if (e.code !== 'EPERM') return false;
+  }
+  try {
+    // `uitq run …` or `node …/uitq.js run …`, options possibly before `run`.
+    return /\buitq(\.js)?\s(.*\s)?run(\s|$)/.test(execFileSync('ps', ['-p', String(pid), '-o', 'command='], { encoding: 'utf8' }));
+  } catch {
+    return process.platform === 'win32';  // no ps: a live pid is taken as the run that wrote the claim
+  }
+}
+
+/**
+ * Registers this run on the shadow. Runs of one project (iOS and Android) share it; one that would copy
+ * another module build (another CLI version, or this repository's sources since changed) would replace
+ * it under the other's Metro and native build: refused. Left-overs of dead runs are cleared.
+ */
+const claims = new Set();  // this process's claim files, released on exit
+
+function claimShadow(shadow, stamp) {
+  const dir = path.join(shadow, '.uitq-sessions');
+  const tmp = path.join(shadow, '.uitq-tmp');
+  fs.mkdirSync(dir, { recursive: true });
+  const mine = path.join(dir, String(process.pid));
+  const version = require('../package.json').version;
+  fs.writeFileSync(mine, JSON.stringify({ version, stamp }));
+  const release = () => fs.rmSync(mine, { force: true });
+  for (const f of fs.readdirSync(dir)) {
+    const pid = Number(f);
+    if (!Number.isInteger(pid) || pid === process.pid) continue;
+    if (!liveUitq(pid)) {
+      fs.rmSync(path.join(dir, f), { force: true });
+      continue;
+    }
+    let theirs;
+    try {
+      theirs = JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8'));
+    } catch {
+      continue;  // it ended meanwhile, or an older CLI's file
+    }
+    if (theirs.stamp !== stamp) {
+      release();
+      throw new Error(`another uitq run (process ${pid}, CLI ${theirs.version}) is using this project's build (${shadow}) with another module build than this one (CLI ${version}). Stop it first, or run both with the same CLI.`);
+    }
+  }
+  if (fs.existsSync(tmp)) {
+    for (const e of fs.readdirSync(tmp)) {
+      const pid = Number(e.split('-').pop());
+      if (pid !== process.pid && !liveUitq(pid)) fs.rmSync(path.join(tmp, e), { recursive: true, force: true });
+    }
+  }
+  if (!claims.size) {
+    process.on('exit', () => {
+      for (const f of claims) fs.rmSync(f, { force: true });
+    });
+    // Ctrl+C ends `uitq run` (and its Metro): the claim goes with it.
+    for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
+      process.once(sig, () => process.exit(128 + (sig === 'SIGINT' ? 2 : sig === 'SIGTERM' ? 15 : 1)));
+    }
+  }
+  claims.add(mine);
+  return tmp;
 }
 
 /** Whether the project commits its own native folder (a bare project) rather than generating it. */
@@ -118,6 +197,7 @@ function writeIfChanged(file, text) {
 function prepare(project, { iosUrl, androidUrl, label } = {}) {
   const shadow = shadowOf(project);
   fs.mkdirSync(shadow, { recursive: true });
+  const tmp = claimShadow(shadow, MODULES.map((m) => stampOf(modulePath(m))).join('\n'));
 
   // The project's own entries, as links (stale links to entries since removed go too).
   const entries = new Set(fs.readdirSync(project).filter((e) => !OWN.has(e)));
@@ -148,7 +228,7 @@ function prepare(project, { iosUrl, androidUrl, label } = {}) {
     fs.mkdirSync(path.join(nm, path.dirname(name)), { recursive: true });
     const at = path.join(nm, name);
     if (fs.existsSync(at) && fs.lstatSync(at).isSymbolicLink()) fs.rmSync(at);
-    copyPackage(modulePath(name), at);
+    copyPackage(modulePath(name), at, tmp);
   }
 
   // package.json: the project's, depending on the module.
@@ -324,6 +404,8 @@ async function startMetro(expo, shadow, port) {
   if (await portInUse(port)) throw new Error(`port ${port} is already in use (another Metro?): pick a free one with --metro-port`);
   const metro = spawn(expo, ['start', '--port', String(port)], { cwd: shadow, stdio: 'inherit' });
   const done = new Promise((resolve) => metro.on('exit', (code) => resolve(code ?? 0)));
+  // Metro ends with this run: also when it is stopped by a signal sent to it alone, not the terminal's Ctrl+C.
+  process.on('exit', () => metro.kill());
   if (!(await waitForMetro(port))) {
     metro.kill();
     throw new Error(`Metro did not start on port ${port}`);

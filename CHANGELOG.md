@@ -5,6 +5,14 @@ the canary.21 audit (A = bug, B = feature, C = gestures).
 
 ## Unreleased
 
+- A command that reaches the app after the server stopped waiting for it, because the app was in the
+  background (iOS hands over queued messages on return), is dropped instead of run late: a tap no
+  longer lands seconds after the CLI said "did not answer". Commands carry their send time; a clock
+  that moved is learned again.
+- `uitq run`: a second run of one project with another module build (another CLI version, or this
+  repository's sources since changed) is refused while the first is live, instead of replacing the
+  module under its Metro; the module copy is swapped in whole; Ctrl+C or a kill releases the claim
+  and stops Metro.
 - `uitq frames start|stop|read|list`: per-frame timing. Android records FrameMetrics from the
   activity's and its dialogs' windows, from before a dialog's first frame (the data behind `dumpsys
   gfxinfo`: the same frame count; frame time = TOTAL_DURATION; janky = done
