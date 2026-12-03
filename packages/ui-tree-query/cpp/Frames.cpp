@@ -22,6 +22,7 @@ constexpr double kMaxRecordingMs = 10 * 60 * 1000.0;
 constexpr size_t kMaxRecordings = 10;
 constexpr size_t kMaxFrames = 30000;  // about 4 minutes at 120 Hz
 constexpr int kMaxValues = 14;
+constexpr int kLost = kMaxValues;  // per row, not dumped: reports Android lost just before it
 
 // Row layouts, by kind. Times are the platform's monotonic clock (iOS seconds, Android nanoseconds).
 const char *const kIosFields[] = {"vsync", "target", "resumed"};  // resumed: first callback after the background
@@ -38,7 +39,8 @@ struct Recording {
   std::string stopReason;
   long lostReports = 0;
   bool truncated = false;
-  std::vector<std::array<double, kMaxValues>> rows;
+  double truncatedAt = 0;               // monotonic s of the first frame left out by the cap
+  std::vector<std::array<double, kMaxValues + 1>> rows;
   bool running() const { return stoppedAt == 0; }
 };
 
@@ -57,7 +59,8 @@ State &state() {
 
 int fieldCount(int kind) { return kind == 1 ? 3 : kind == 2 ? kMaxValues : 0; }
 
-double rowStartSeconds(int kind, const std::array<double, kMaxValues> &r) { return kind == 2 ? r[0] / 1e9 : r[0]; }
+template <typename Row>
+double rowStartSeconds(int kind, const Row &r) { return kind == 2 ? r[0] / 1e9 : r[0]; }
 
 void refreshRunning(State &s) {
   s.anyRunning = std::any_of(s.recordings.begin(), s.recordings.end(), [](const Recording &r) { return r.running(); });
@@ -158,6 +161,10 @@ Json command(State &s, const Json &params, double nowMs, double nowMono) {
       if (it == s.recordings.end()) return error("too many recordings are running");
       s.recordings.erase(it);
     }
+    Json others = Json::array();
+    for (auto &o : s.recordings) {
+      if (o.running()) others.push(Json::string(o.id));
+    }
     Recording r;
     r.id = "frames-" + std::to_string(s.nextId++);
     r.startedAt = nowMs;
@@ -168,12 +175,31 @@ Json command(State &s, const Json &params, double nowMs, double nowMono) {
     refreshRunning(s);
     Json j = Json::object();
     j.set("recording", describe(s.recordings.back(), nowMs, false));
+    if (!others.a.empty()) j.set("alsoRunning", std::move(others));
     return j;
   }
   if (action == "stop" || action == "read") {
     Recording *r = find(s, params.get("id"), action == "stop");
     if (!r) return error(action == "stop" ? "no running frames recording" : "no such recording (stopped recordings are kept for 30 minutes)");
-    if (action == "stop") stop(*r, nowMs, "stopped");
+    if (action == "stop") {
+      // untilMono: when the stop was asked. Android delivers a frame's metrics a little after it was
+      // drawn, so it stops a moment later; rows that began after the ask are not part of the window.
+      double stopAt = nowMs;
+      if (auto u = params.get("untilMono"); u && u->isNum() && std::isfinite(u->n) && u->n <= nowMono && u->n >= r->startMono) {
+        double until = u->n;
+        // What began after the ask is not part of the window: its rows, the reports lost with them,
+        // and the cap when only such frames were left out.
+        r->rows.erase(std::remove_if(r->rows.begin(), r->rows.end(), [&](const std::array<double, kMaxValues + 1> &row) {
+                        if (rowStartSeconds(r->kind, row) <= until) return false;
+                        r->lostReports -= long(row[kLost]);
+                        return true;
+                      }),
+                      r->rows.end());
+        if (r->truncated && r->truncatedAt > until) r->truncated = false;
+        stopAt = nowMs - (nowMono - until) * 1000;
+      }
+      stop(*r, stopAt, "stopped");
+    }
     refreshRunning(s);
     Json j = Json::object();
     j.set("recording", describe(*r, nowMs, true));
@@ -192,7 +218,7 @@ extern "C" int UiTreeQueryFramesRunning(void) {
 
 extern "C" void UiTreeQueryFramesAdd(int kind, const double *values, int count, int lostReports) {
   if (!values || fieldCount(kind) == 0 || count != fieldCount(kind)) return;
-  std::array<double, kMaxValues> row{};
+  std::array<double, kMaxValues + 1> row{};
   for (int i = 0; i < count; i++) {
     if (!std::isfinite(values[i])) return;
     row[i] = values[i];
@@ -210,10 +236,12 @@ extern "C" void UiTreeQueryFramesAdd(int kind, const double *values, int count, 
     if (r.kind == 0) r.kind = kind;
     if (r.kind != kind) continue;
     if (r.rows.size() >= kMaxFrames) {
+      if (!r.truncated) r.truncatedAt = start;
       r.truncated = true;
       continue;
     }
     r.lostReports += std::max(0, lostReports);
+    row[kLost] = std::max(0, lostReports);
     r.rows.push_back(row);
   }
   refreshRunning(s);

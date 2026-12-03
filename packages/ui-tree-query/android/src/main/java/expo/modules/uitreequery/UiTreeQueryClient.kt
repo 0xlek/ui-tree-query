@@ -293,7 +293,7 @@ object UiTreeQueryClient {
     when (cmd) {
       "ping" -> socket.send("{\"type\":\"response\",\"id\":$id,\"ok\":true,\"pong\":true}")
       "fps" -> socket.send("{\"type\":\"response\",\"id\":$id,\"ok\":true,\"platform\":\"android\",\"result\":${FpsMeter.command(params)}}")
-      "frames" -> socket.send("{\"type\":\"response\",\"id\":$id,\"ok\":true,\"platform\":\"android\",\"result\":${FrameTimes.command(params)}}")
+      "frames" -> FrameTimes.command(params) { reply -> socket.send("{\"type\":\"response\",\"id\":$id,\"ok\":true,\"platform\":\"android\",\"result\":$reply}") }
       "trace" -> {
         val payload = JSONObject(params.toString()).apply { remove("cmd") }
         val run = {

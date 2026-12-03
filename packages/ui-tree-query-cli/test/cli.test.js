@@ -761,7 +761,7 @@ test('frames start and stop: the report from the app raw rows; --max-janky exits
   // Nothing to judge: no frame drawn is exit 2 with --max-janky, not a pass.
   const none = await uitq(['frames', 'read', '--id', 'frames-2', '--max-janky', '5', '--port', String(port)], { timeout: 90000 });
   assert.equal(none.code, 2, none.stdout + none.stderr);
-  assert.match(none.stdout, /Nothing to judge/);
+  assert.match(none.stdout, /nothing to judge/i);
   // Frames missing and under the limit: not a pass (they could have been janky).
   const cut = await uitq(['frames', 'read', '--id', 'frames-3', '--max-janky', '50', '--json', '--port', String(port)], { timeout: 90000 });
   assert.equal(cut.code, 2, cut.stdout + cut.stderr);

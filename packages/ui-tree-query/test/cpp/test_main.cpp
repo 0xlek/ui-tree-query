@@ -4672,6 +4672,17 @@ TEST(frames_recorder_keeps_the_start_clock_and_stops_at_its_duration_cap) {
   androidFrame(100.0 + 601, 5, 1);  // past 10 minutes of frames: the recording stops
   CHECK_EQ(UiTreeQueryFramesRunning(), 0);
   Json list = framesCmd(R"({"action":"list"})", ms0 + 601e3, 701.0);
+  // A stop asked at untilMono keeps the frames that began before it, drops later ones.
+  framesCmd(R"({"action":"start"})", ms0 + 700e3, 800.0);
+  Json both = framesCmd(R"({"action":"start"})", ms0 + 700e3, 800.0);
+  CHECK_EQ(str(&both.get("alsoRunning")->a[0]), "frames-2");
+  androidFrame(800.1, 5, 1);
+  double late[14] = {800.3e9, 800.3e9, 5e6, 8.333e6, 0, 0, 0, 0, 1e6, 0, 0, 0, 0, 0};
+  UiTreeQueryFramesAdd(2, late, 14, 3);  // began after the stop was asked, with 3 lost reports
+  Json st = framesCmd(R"({"action":"stop","id":"frames-3","untilMono":800.2})", ms0 + 700.5e3, 800.5);
+  CHECK_EQ(num(at(&st, {"recording", "frameCount"})), 1);
+  CHECK(std::fabs(num(at(&st, {"recording", "durationMs"})) - 200) < 0.5);
+  CHECK(!at(&st, {"recording"})->get("lostReports"));  // lost with the frames left out: not counted
   CHECK_EQ(str(at(&list.get("recordings")->a[0], {"stopReason"})), "max-duration");
   CHECK_EQ(num(at(&list.get("recordings")->a[0], {"frameCount"})), 1);
   UiTreeQueryFramesReset();

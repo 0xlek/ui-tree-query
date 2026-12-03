@@ -6,8 +6,10 @@ the canary.21 audit (A = bug, B = feature, C = gestures).
 ## Unreleased
 
 - `uitq frames start|stop|read|list`: per-frame timing. Android records FrameMetrics from the
-  activity's and its dialogs' windows (the data behind `dumpsys gfxinfo`: the same frame and janky
-  counts); iOS records the display link. The report: frame time p50/p90/p95/p99/max, janky frames,
+  activity's and its dialogs' windows, from before a dialog's first frame (the data behind `dumpsys
+  gfxinfo`: the same frame count; frame time = TOTAL_DURATION; janky = done
+  after the deadline; under load gfxinfo can differ, as it forgives frames triple buffering
+  absorbs); iOS records the display link. The report: frame time p50/p90/p95/p99/max, janky frames,
   missed vsyncs, hitch ms per second, the slowest janky frames and, on Android, the stage they spend
   most in. `--max-janky <percent>` exits 1 above it; `-o` saves the raw rows and the report; `--csv`
   prints the rows. The app records raw rows only; the analyzer (`uitq-analyze frames`) judges them.

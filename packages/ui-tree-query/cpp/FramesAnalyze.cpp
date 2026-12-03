@@ -20,7 +20,7 @@ constexpr double kStageShare = 0.25;  // a stage is named only when it holds thi
 
 struct Frame {
   double at;      // ms from the recording's start
-  double ms;      // frame time
+  double ms;      // frame time: iOS the interval; Android TOTAL_DURATION (intended vsync until done)
   double budget;  // ms the frame had
   double period;  // ms of one vsync
   int row;
@@ -111,15 +111,18 @@ Json analyze(const Json &rec) {
     times.push_back(f.ms);
     budgets.push_back(f.budget);
   }
-  std::sort(times.begin(), times.end());
   std::sort(budgets.begin(), budgets.end());
-  Json ms = Json::object();
-  ms.set("p50", Json::number(round2(percentile(times, 0.5))));
-  ms.set("p90", Json::number(round2(percentile(times, 0.9))));
-  ms.set("p95", Json::number(round2(percentile(times, 0.95))));
-  ms.set("p99", Json::number(round2(percentile(times, 0.99))));
-  ms.set("max", Json::number(round2(times.back())));
-  out.set("frameMs", std::move(ms));
+  auto pcts = [](std::vector<double> v) {
+    std::sort(v.begin(), v.end());
+    Json ms = Json::object();
+    ms.set("p50", Json::number(round2(percentile(v, 0.5))));
+    ms.set("p90", Json::number(round2(percentile(v, 0.9))));
+    ms.set("p95", Json::number(round2(percentile(v, 0.95))));
+    ms.set("p99", Json::number(round2(percentile(v, 0.99))));
+    ms.set("max", Json::number(round2(v.back())));
+    return ms;
+  };
+  out.set("frameMs", pcts(times));
   out.set("budgetMs", Json::number(round2(percentile(budgets, 0.5))));
 
   // iOS: janky once 1.5 periods or longer (a whole vsync missed; half a period is jitter).

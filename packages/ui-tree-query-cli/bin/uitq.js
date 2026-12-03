@@ -484,14 +484,16 @@ async function main() {
     }
     if (action === 'start') {
       if (o.json) return console.log(JSON.stringify(res, null, 2));
-      return console.log(`${res.device} · ${framesFmt.recordingLine(result.recording || {}, format.c)}\nStop it with: uitq frames stop`);
+      const others = Array.isArray(result.alsoRunning) && result.alsoRunning.length ? `\n${format.c.yellow(`Also recording: ${result.alsoRunning.join(', ')} (stop each with uitq frames stop --id <id>)`)}` : '';
+      return console.log(`${res.device} · ${framesFmt.recordingLine(result.recording || {}, format.c)}${others}\nStop it with: uitq frames stop${result.alsoRunning && result.alsoRunning.length ? ` --id ${result.recording && result.recording.id}` : ''}`);
     }
     if (action === 'list' || action === 'status') return console.log(o.json ? JSON.stringify(res, null, 2) : framesFmt.list(res, format.c));
     const rec = result.recording || {};
     // Window counts are the current recording's: they belong to a stop, or to a read of a running one.
     const current = action === 'stop' || rec.status === 'recording';
     const windows = current ? { windows: result.windows, windowsUnreachable: result.windowsUnreachable } : {};
-    const missing = !!(rec.truncated || rec.lostReports || windows.windowsUnreachable);
+    // Frames missing: the cap, unreported ones, a dialog not reachable, or no window listened to at all (Android).
+    const missing = !!(rec.truncated || rec.lostReports || windows.windowsUnreachable || (res.platform === 'android' && windows.windows === 0));
     if (o.csv) {
       if (missing) process.exitCode = 2;
       if (!o.out) return console.log(framesFmt.csv(rec));
@@ -511,7 +513,7 @@ async function main() {
       const { frames: _rows, ...meta } = rec;
       return console.log(JSON.stringify({ device: res.device, app: res.app, platform: res.platform, ok: true, ...windows, incomplete, recording: meta, report: rep, ...(maxJanky !== undefined ? { maxJanky, passed: judged } : {}) }, null, 2));
     }
-    console.log(framesFmt.report(rep, rec, res.device, format.c, { maxJanky, judged, ...windows }));
+    console.log(framesFmt.report(rep, rec, res.device, format.c, { maxJanky, judged, platform: res.platform, ...windows }));
     if (o.out) console.log(format.c.dim(`saved: ${path.resolve(o.out)}`));
     return;
   }

@@ -34,10 +34,12 @@ function list(res, c) {
   return `${res.device || '?'} · ${recs.length} frames recording${recs.length === 1 ? '' : 's'}\n${recs.map((r) => `  ${recordingLine(r, c)}`).join('\n')}`;
 }
 
-function report(rep, rec, device, c, { maxJanky, judged, windows, windowsUnreachable } = {}) {
-  const ios = rep.source === 'ios-displaylink';
+function report(rep, rec, device, c, { maxJanky, judged, windows, windowsUnreachable, platform } = {}) {
+  // No frame at all leaves no source: the platform says which one it was.
+  const ios = rep.source === 'ios-displaylink' || (rep.source === 'none' && platform === 'ios');
+  const android = rep.source === 'android-framemetrics' || (rep.source === 'none' && platform === 'android');
   const lines = [];
-  const what = ios ? 'iOS display link' : rep.source === 'android-framemetrics' ? 'Android FrameMetrics' : 'no frame source';
+  const what = ios ? 'iOS display link' : android ? 'Android FrameMetrics' : 'no frame source';
   lines.push(`${device || '?'} · ${c.cyan(String(rep.id || rec.id || '?'))} · ${typeof rep.durationMs === 'number' ? (rep.durationMs / 1000).toFixed(1) : '?'}s · ${what} · ${ios ? `display up to ${n2(rep.refreshHz)} Hz` : `${n2(rep.refreshHz)} Hz`}`);
   if (typeof windows === 'number' && windows > 1) lines.push(c.dim(`${windows} windows recorded (the activity and its dialogs)`));
   if (windowsUnreachable) lines.push(c.yellow(`${windowsUnreachable} dialog window${windowsUnreachable === 1 ? '' : 's'} could not be recorded: ${windowsUnreachable === 1 ? 'its' : 'their'} frames are missing from these numbers.`));
@@ -45,9 +47,12 @@ function report(rep, rec, device, c, { maxJanky, judged, windows, windowsUnreach
   const pauses = rep.pauses ? c.dim(`${rep.pauses} pause${rep.pauses === 1 ? '' : 's'} (the app in the background) not counted`) : null;
   if (!rep.frames) {
     if (pauses) lines.push(pauses);
-    lines.push(ios || rep.source === 'none'
-      ? 'No frames recorded: nothing to judge.'
-      : 'No frames drawn: nothing on screen changed while recording (Android draws only when something changes). Nothing to judge.');
+    // "Nothing changed" only when a window was listened to; with none attached, nothing could be recorded.
+    lines.push(android && windows > 0
+      ? 'No frames drawn: nothing on screen changed while recording (Android draws only when something changes). Nothing to judge.'
+      : android && windows === 0
+        ? c.yellow('No frames recorded: no window of the app could be listened to (no activity in the foreground?). Nothing to judge.')
+        : 'No frames recorded: nothing to judge.');
     return lines.join('\n');
   }
   const jankyPct = rep.jankyPct ?? 0;
@@ -76,7 +81,7 @@ function report(rep, rec, device, c, { maxJanky, judged, windows, windowsUnreach
   if (rep.lostReports) lines.push(c.yellow(`Android could not report ${rep.lostReports} frame${rep.lostReports === 1 ? '' : 's'}: they are missing from these numbers.`));
   lines.push(c.dim(ios
     ? 'iOS: a frame is the time between two display link callbacks on the main thread, idle vsyncs included; janky = longer than 1.5 vsync periods (a whole vsync missed); a hang counts as one long frame. Stalls in the render server are not seen.'
-    : 'Android: the same per-frame data as `adb shell dumpsys gfxinfo`; janky = over the frame\'s deadline. Only drawn frames count. Debug build: compare runs with each other.'));
+    : 'Android: FrameMetrics, the data behind `dumpsys gfxinfo`. Frame time runs from the intended vsync until the frame is done (FrameMetrics TOTAL_DURATION); janky = done after its deadline. Under load gfxinfo\'s numbers can differ: it also forgives frames that triple buffering absorbs. Only drawn frames count. Debug build: compare runs with each other.'));
   if (over) lines.push(c.red(`${n2(jankyPct)}% janky frames is over --max-janky ${maxJanky}%`));
   else if (judged === null) lines.push(c.yellow(`Not judged against --max-janky ${maxJanky}%: frames are missing from the recording.`));
   return lines.join('\n');
