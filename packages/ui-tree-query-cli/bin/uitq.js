@@ -460,26 +460,27 @@ async function main() {
     const waitMs = Number(o.wait) * 1000;
     const m = await query({ port, device, cmd: 'measure', params: { visibleOnly: false, match: { testID: o.testID } }, waitMs });
     const nodes = (m.result && m.result.joined) || [];
-    const shots = shotsPlan.plan(nodes, { alone: o.alone, pad, index });
+    const kb = m.result && m.result.keyboard && m.result.keyboard.h > 0 ? m.result.keyboard : undefined;
+    const shots = shotsPlan.plan(nodes, { alone: o.alone, pad, index, keyboard: kb });
     if (!shots.length) throw Object.assign(new Error(`No element with testID "${o.testID}"${index !== undefined ? ` at index ${index}` : ''} on this screen`), { notJudged: true });
     if (oneFile && shots.filter((x) => !x.skip).length > 1) throw new Error(`${shots.filter((x) => !x.skip).length} elements match "${o.testID}": -o names one file. Give a directory (-o ${path.basename(o.out, path.extname(o.out))}/) or --index`);
     const results = [];
     for (const s of shots) {
       if (s.skip) {
-        results.push({ name: s.name, testID: s.node.testID, tag: s.node.tag, status: s.node.status, skipped: s.skip });
+        results.push({ name: s.name, testID: s.node.testID, tag: s.node.tag, status: s.node.status, skipped: s.skip, note: null });
         continue;
       }
       const res = await query({ port, device, cmd: 'screenshot', params: { ...params, ...s.params }, waitMs });
       const shot = res.result && res.result.screenshot;
       if (!shot || !shot.image) {
-        results.push({ name: s.name, testID: s.node.testID, tag: s.node.tag, status: s.node.status, skipped: (shot && shot.error) || 'the app returned no image' });
+        results.push({ name: s.name, testID: s.node.testID, tag: s.node.tag, status: s.node.status, skipped: (shot && shot.error) || 'the app returned no image', note: null });
         continue;
       }
       const file = shotsPlan.fileFor(o.out, s.name, shot.format === 'png' ? 'png' : 'jpg', oneFile);
       fs.mkdirSync(path.dirname(file), { recursive: true });
       fs.writeFileSync(file, Buffer.from(shot.image, 'base64'));
       results.push({ name: s.name, testID: s.node.testID, tag: s.node.tag, status: s.node.status, file, mode: o.alone ? 'alone' : 'seen',
-        pixelWidth: shot.pixelWidth, pixelHeight: shot.pixelHeight, scale: shot.scale, rect: shot.rect || { w: shot.w, h: shot.h }, note: s.note || undefined });
+        pixelWidth: shot.pixelWidth, pixelHeight: shot.pixelHeight, scale: shot.scale, rect: shot.rect || { w: shot.w, h: shot.h }, note: s.note || null });
     }
     // Exit 2 when an element could not be pictured (not on screen, no view of its own).
     if (results.some((r) => r.skipped)) process.exitCode = 2;

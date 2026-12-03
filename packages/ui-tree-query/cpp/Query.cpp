@@ -2805,7 +2805,8 @@ Json build(const std::string &cmd, const Json &params, Json native, const Json &
     if (auto t = asInt(rn.get("tag")); t && cmd == "measure") {
       if (auto it = lm.byTag.find(*t); it != lm.byTag.end() && lm.nodes[it->second].vis) {
         layers::Coverage c = coverageOf(i, it->second, 10);
-        if (c.opaque + c.translucent > 0) j.set("coveredBy", coverageJson(c));
+        // Unknown cover too (a view whose pixels cannot be judged: Skia, video, a web view).
+        if (c.opaque + c.translucent + c.unknown > 0) j.set("coveredBy", coverageJson(c));
       }
     }
     j.set("fit", std::move(fit));

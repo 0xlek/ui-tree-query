@@ -83,10 +83,10 @@ object Screenshot {
           val sx = screen.width / sw
           val sy = screen.height / sh
           // A frame on a pixel boundary (to rounding) stays on it, rather than growing by a pixel.
-          val left = Math.floor(region.left * sx + 0.01).toInt().coerceIn(0, screen.width - 1)
-          val top = Math.floor(region.top * sy + 0.01).toInt().coerceIn(0, screen.height - 1)
-          val right = Math.ceil(region.right * sx - 0.01).toInt().coerceIn(left + 1, screen.width)
-          val bottom = Math.ceil(region.bottom * sy - 0.01).toInt().coerceIn(top + 1, screen.height)
+          val left = Math.floor(region.left * sx + 0.05).toInt().coerceIn(0, screen.width - 1)
+          val top = Math.floor(region.top * sy + 0.05).toInt().coerceIn(0, screen.height - 1)
+          val right = Math.ceil(region.right * sx - 0.05).toInt().coerceIn(left + 1, screen.width)
+          val bottom = Math.ceil(region.bottom * sy - 0.05).toInt().coerceIn(top + 1, screen.height)
           return try {
             val crop = Bitmap.createBitmap(screen, left, top, right - left, bottom - top)
             if (crop !== screen) screen.recycle()

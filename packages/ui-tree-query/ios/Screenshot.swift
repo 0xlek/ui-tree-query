@@ -47,18 +47,25 @@ enum Screenshot {
     guard let view = windows.lazy.compactMap({ find($0.0) }).first else {
       return ["error": "no native view with tag \(tag) on screen"]
     }
-    let size = CGSize(width: NativeTree.finite(view.bounds.width), height: NativeTree.finite(view.bounds.height))
-    guard size.width > 0, size.height > 0, size.width * options.scale <= 8192, size.height * options.scale <= 8192 else {
+    // Whole pixels: a width of 58.667 pt at 3x is 176 px, not 177 (the renderer rounds a fraction up).
+    let s = options.scale
+    let px = { (v: CGFloat) -> CGFloat in max(1, (NativeTree.finite(v) * s - 0.05).rounded(.up)) / s }
+    let size = CGSize(width: px(view.bounds.width), height: px(view.bounds.height))
+    guard view.bounds.width > 0, view.bounds.height > 0, size.width * options.scale <= 8192, size.height * options.scale <= 8192 else {
       return ["error": "view size \(size.width)x\(size.height) at scale \(options.scale) cannot be drawn"]
     }
     let format = UIGraphicsImageRendererFormat()
     format.scale = options.scale
     format.opaque = false
     format.preferredRange = .standard
-    let image = UIGraphicsImageRenderer(size: size, format: format).image { ctx in
+    // The renderer rounds size × scale up: 86/3 pt at 3x is 86.00000001 px and became 87. Whole pixels
+    // (up, past 0.05 px of rounding) and a size a hair under them keep it exact, at the screen's scale.
+    let whole = { (v: CGFloat) -> CGFloat in max(1, (v * options.scale - 0.05).rounded(.up)) }
+    let canvas = CGSize(width: (whole(size.width) - 0.001) / options.scale, height: (whole(size.height) - 0.001) / options.scale)
+    let image = UIGraphicsImageRenderer(size: canvas, format: format).image { ctx in
       // drawHierarchy draws what the render server shows for the view (images, text, effects);
       // when it cannot (a view not in a window yet), the layer tree is rendered instead.
-      if !view.drawHierarchy(in: CGRect(origin: .zero, size: size), afterScreenUpdates: false) {
+      if !view.drawHierarchy(in: CGRect(origin: .zero, size: view.bounds.size), afterScreenUpdates: false) {
         // The layer draws in its bounds' coordinates: a scrolled scroll view's content at its offset.
         ctx.cgContext.translateBy(x: -view.bounds.minX, y: -view.bounds.minY)
         view.layer.render(in: ctx.cgContext)
@@ -98,9 +105,9 @@ enum Screenshot {
       if region.isNull || region.width <= 0 || region.height <= 0 { return ["error": "the region is not on screen"] }
       // Whole pixels, at least one (a hairline is still pictured), so nothing is resampled.
       let s = options.scale
-      // A frame on a pixel boundary (to rounding) stays on it, rather than growing by a pixel.
-      let x0 = (region.minX * s + 0.01).rounded(.down), y0 = (region.minY * s + 0.01).rounded(.down)
-      let x1 = max(x0 + 1, (region.maxX * s - 0.01).rounded(.up)), y1 = max(y0 + 1, (region.maxY * s - 0.01).rounded(.up))
+      // A frame on a pixel boundary (to the 0.01 pt the frames are given in) stays on it, rather than growing by a pixel.
+      let x0 = (region.minX * s + 0.05).rounded(.down), y0 = (region.minY * s + 0.05).rounded(.down)
+      let x1 = max(x0 + 1, (region.maxX * s - 0.05).rounded(.up)), y1 = max(y0 + 1, (region.maxY * s - 0.05).rounded(.up))
       region = CGRect(x: x0 / s, y: y0 / s, width: (x1 - x0) / s, height: (y1 - y0) / s).intersection(screenRect)
     }
     let size = region.size
@@ -113,7 +120,11 @@ enum Screenshot {
     // sRGB, 8 bits per channel. The default follows the screen's wide-color range, which captures
     // Display P3 values: sRGB #D93A3A comes back as about #C74540 and every pixel check is off.
     format.preferredRange = .standard
-    let image = UIGraphicsImageRenderer(size: size, format: format).image { ctx in
+    // The renderer rounds size × scale up: 86/3 pt at 3x is 86.00000001 px and became 87. Whole pixels
+    // (up, past 0.05 px of rounding) and a size a hair under them keep it exact, at the screen's scale.
+    let whole = { (v: CGFloat) -> CGFloat in max(1, (v * options.scale - 0.05).rounded(.up)) }
+    let canvas = CGSize(width: (whole(size.width) - 0.001) / options.scale, height: (whole(size.height) - 0.001) / options.scale)
+    let image = UIGraphicsImageRenderer(size: canvas, format: format).image { ctx in
       UIColor.black.setFill()
       ctx.fill(CGRect(origin: .zero, size: size))
       ctx.cgContext.translateBy(x: -region.minX, y: -region.minY)

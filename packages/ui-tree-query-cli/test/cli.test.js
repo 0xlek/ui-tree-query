@@ -810,6 +810,8 @@ test('screenshot --testID: one picture per match, seen or alone; one not on scre
   const a = await uitq(['screenshot', '--testID', 'card', '--index', '0', '--alone', '-o', path.join(dir, 'a.png'), '--port', String(port)]);
   assert.equal(a.code, 0, a.stdout + a.stderr);
   assert.deepEqual(asked[1], { format: 'png', tag: 11 });
+  const j = await uitq(['screenshot', '--testID', 'card', '--index', '0', '--json', '-o', `${dir}/j/`, '--port', String(port)]);
+  assert.equal(JSON.parse(j.stdout).shots[0].note, null);  // always there, null when there is nothing to say
   const none = await uitq(['screenshot', '--testID', 'nope-*', '--index', '5', '--port', String(port)]);
   assert.equal(none.code, 2);
 });
