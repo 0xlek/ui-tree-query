@@ -5,6 +5,9 @@ the canary.21 audit (A = bug, B = feature, C = gestures).
 
 ## Unreleased
 
+- `uitq skills install|list|remove [--agent claude,opencode,codex|all] [--scope user|project]`: skills
+  for Claude Code, OpenCode and Codex that make an agent query the app through uitq instead of taking
+  screenshots. A core skill with the rule and one small skill per tool, each matched by its keywords.
 - `uitq screenshot --testID <id or glob>`: a picture of each matching element at the device's
   resolution. By default the screen cropped to it, as the user sees it (what covers it too; `--pad`
   for context); `--alone` draws its own native view by itself (PNG, transparent around) for a close

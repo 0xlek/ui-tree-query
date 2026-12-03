@@ -458,6 +458,29 @@ test('check lists every invariant problem in one call and exits 1; --allow accep
   assert.match(a.stdout, /no problems[\s\S]*4 allowed by --allow/);
 });
 
+test('check with a --testID that matches nothing, or an app that cannot answer, is not a pass (exit 2)', async (t) => {
+  const port = await freePort();
+  const server = await serve(port, tmpDir());
+  t.after(() => server.child.kill());
+  let fail = false;
+  const app = await fakeApp(port, hello(), (m) => {
+    if (fail && m.cmd === 'squeezed') return { type: 'response', id: m.id, ok: false, error: 'JS runtime not available' };
+    const joined = m.params && m.params.match && m.params.match.testID === 'footer' ? [{ testID: 'footer', status: 'offscreen' }] : [];
+    return { type: 'response', id: m.id, ok: true, result: m.cmd === 'measure' ? { joined } : { nodes: [] } };
+  });
+  t.after(() => app.close());
+  await new Promise((r) => setTimeout(r, 100));
+  const none = await uitq(['check', '--testID', 'typo-*', '--port', String(port)]);
+  assert.equal(none.code, 2, none.stdout + none.stderr);
+  assert.match(none.stderr, /No element with testID "typo-\*" on this screen: nothing was checked/);
+  const away = await uitq(['check', '--testID', 'footer', '--port', String(port)]);
+  assert.equal(away.code, 2, away.stdout + away.stderr);
+  assert.match(away.stderr, /matches 1 element, none on screen \(offscreen\): nothing was checked/);
+  fail = true;
+  const broken = await uitq(['check', '--port', String(port)]);
+  assert.equal(broken.code, 2, broken.stdout + broken.stderr);
+});
+
 test('check says elements under the same open sheet in one line', async (t) => {
   const port = await freePort();
   const server = await serve(port, tmpDir());

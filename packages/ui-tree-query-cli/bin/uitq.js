@@ -69,6 +69,13 @@ Usage
   uitq devices                 List every app and device the server knows, with state
   uitq devices --prune         Forget all disconnected devices
   uitq forget <id>             Forget one disconnected device
+  uitq skills install          Install skills for coding agents (Claude Code, OpenCode, Codex) so they use uitq
+                               instead of screenshots: one core skill plus one small skill per tool (layout,
+                               align, styles, touch, act, perf, frames, trace, startup, screenshot), each
+                               matched by its keywords. [--agent claude,opencode,codex|all] (default all)
+                               [--scope user|project] (default user: every project) [--project <dir>]
+                               [--force] replaces same-named skills uitq did not write.
+                               uitq skills (list) | remove
   uitq <command> [options]     Query an app
 
 Commands
@@ -316,6 +323,8 @@ async function main() {
       csv: { type: 'boolean', default: false },
       'max-janky': { type: 'string' },
       pad: { type: 'string' },
+      agent: { type: 'string' },
+      scope: { type: 'string' },
       alone: { type: 'boolean', default: false },
       id: { type: 'string' },
       interval: { type: 'string' },
@@ -412,6 +421,47 @@ async function main() {
       project,
       target: o.target, metroPort: o['metro-port'] ? wholeNumber(o['metro-port'], '--metro-port') : undefined, serverPort, extra: positionals.slice(2),
     });
+    return;
+  }
+
+  if (cmd === 'skills') {
+    // Skills for coding agents (Claude Code, OpenCode, Codex): they query the app through uitq
+    // instead of taking screenshots.
+    const skills = require('../src/skills');
+    const action = positionals[1] || 'list';
+    if (!['install', 'remove', 'list'].includes(action)) throw new Error('Usage: uitq skills install|remove|list [--agent claude,opencode,codex|all] [--scope user|project] [--project <dir>] [--force]');
+    // --project <dir> means the project scope; the directory must exist (a typo is not created).
+    const scope = o.scope || (o.project ? 'project' : 'user');
+    if (!['user', 'project'].includes(scope)) throw new Error('--scope must be user (every project) or project');
+    if (o.project && scope !== 'project') throw new Error('--project is for --scope project');
+    const agents = skills.parseAgents(o.agent);
+    const projectDir = path.resolve(o.project || process.cwd());
+    if (scope === 'project' && !(fs.existsSync(projectDir) && fs.statSync(projectDir).isDirectory())) throw new Error(`${projectDir} is not a directory`);
+    const c = format.c;
+    if (action === 'list') {
+      const res = skills.list({ agents, scope, projectDir });
+      if (o.json) return console.log(JSON.stringify({ available: skills.available(), agents: res }, null, 2));
+      if (res.some((r) => r.error)) process.exitCode = 1;
+      return console.log(res.map((r) => `${skills.NAMES[r.agent]}  ${c.dim(r.dir)}\n  ${r.error ? c.red(`cannot read: ${r.error}`) : r.installed.length ? r.installed.map((i) => `${i.name}${i.version ? c.dim(` ${i.version}`) : ''}`).join(', ') : c.dim('none installed')}`).join('\n'));
+    }
+    if (action === 'remove') {
+      const res = skills.remove({ agents, scope, projectDir });
+      if (o.json) return console.log(JSON.stringify(res, null, 2));
+      if (res.some((r) => r.error)) process.exitCode = 1;
+      return console.log(res.map((r) => `${skills.NAMES[r.agent]}  ${c.dim(r.dir)}  ${r.error ? c.red(`cannot remove: ${r.error}`) : `removed ${r.removed.length ? r.removed.join(', ') : 'nothing'}`}`).join('\n'));
+    }
+    const res = skills.install({ agents, scope, projectDir, force: o.force, version });
+    if (o.json) console.log(JSON.stringify(res, null, 2));
+    else {
+      for (const r of res) {
+        console.log(`${c.bold(skills.NAMES[r.agent])}  ${c.dim(r.dir)}\n  ${r.installed.length} skills: ${r.installed.join(', ')}`);
+        if (r.removed.length) console.log(c.dim(`  removed old: ${r.removed.join(', ')}`));
+        if (r.skipped.length) console.log(c.yellow(`  not replaced (a skill of that name not installed by uitq): ${r.skipped.join(', ')}; --force replaces them`));
+        if (r.error) console.log(c.red(`  not installed: ${r.error}`));
+      }
+      console.log(c.dim('Agents pick them up in a new session. uitq skills remove takes them out.'));
+    }
+    if (res.some((r) => r.skipped.length || r.error)) process.exitCode = 1;
     return;
   }
 
@@ -778,9 +828,25 @@ async function main() {
   if (cmd === 'check') {
     const waitMs = Number(o.wait) * 1000;
     const match = o.testID ? { match: { testID: o.testID } } : {};
-    const sq = await query({ port, device, cmd: 'squeezed', params: { ...match }, waitMs });
+    // An answer the app could not give is not a clean screen: nothing judged (exit 2).
+    const answered = (r, c) => {
+      if (r && r.ok === false) throw Object.assign(new Error(`${r.device || device || 'the app'} could not answer "${c}": ${r.error || 'unknown error'}`), { notJudged: true });
+      return r;
+    };
+    const sq = answered(await query({ port, device, cmd: 'squeezed', params: { ...match }, waitMs }), 'squeezed');
     const dev = sq.device || device;
-    const ask = (c, params) => query({ port, device: dev, cmd: c, params, waitMs });
+    const ask = async (c, params) => answered(await query({ port, device: dev, cmd: c, params, waitMs }), c);
+    if (o.testID) {
+      // A --testID that matches nothing is not a pass.
+      const m = await ask('measure', { visibleOnly: false, ...match });
+      const all = (m.result && m.result.joined) || [];
+      if (!all.length) throw Object.assign(new Error(`No element with testID "${o.testID}" on this screen: nothing was checked`), { notJudged: true });
+      // The checks judge what is on screen: matches that are all scrolled away or hidden are not judged.
+      const away = ['offscreen', 'hidden', 'invisible', 'zero-size', 'detached'];
+      if (all.every((n) => away.includes(n.status))) {
+        throw Object.assign(new Error(`"${o.testID}" matches ${all.length} element${all.length === 1 ? '' : 's'}, none on screen (${[...new Set(all.map((n) => n.status))].join(', ')}): nothing was checked. Scroll it into view first.`), { notJudged: true });
+      }
+    }
     const cv = await ask('covered', { min: 0.1, ...match });
     const tm = await ask('touchmap', match);
     const found = [];

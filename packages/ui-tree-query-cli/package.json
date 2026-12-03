@@ -10,7 +10,8 @@
     "bin",
     "src",
     "web",
-    "native"
+    "native",
+    "skills"
   ],
   "engines": {
     "node": ">=18.17"

@@ -34,6 +34,16 @@ uitq tree                                      # the app is connected: query it
 - iOS simulators build, install and launch with `simctl`. Android goes through Gradle; `adb reverse` carries Metro and the server, and is kept up across USB reconnects. Other devices go through `expo run`.
 - `--metro-port` must be free: `uitq run` refuses a port another Metro already uses.
 
+## Skills for coding agents
+
+```sh
+uitq skills install                 # Claude Code, OpenCode and Codex, for every project (user scope)
+uitq skills install --agent claude --scope project   # only this project, only Claude Code
+uitq skills list | remove
+```
+
+The skills make an agent query the app through uitq instead of taking screenshots. A core `uitq` skill states the rule and routes each question to a tool skill. Each tool skill is a small `SKILL.md` whose description carries the keywords it matches: `uitq-layout` (truncated, cut off, overflow), `uitq-align`, `uitq-styles`, `uitq-touch` (covered, can't tap, a11y), `uitq-act` (tap, type, navigate), `uitq-perf`, `uitq-frames` (jank), `uitq-trace`, `uitq-startup` and `uitq-screenshot` (element pictures, only when pixels are needed). They go to `~/.claude/skills`, `~/.config/opencode/skills` and `~/.agents/skills` (Codex), or the project's `.claude/skills`, `.opencode/skills` and `.agents/skills`. A same-named skill that uitq did not write is left alone unless `--force`.
+
 ## Manual install (in the project)
 
 ```sh
