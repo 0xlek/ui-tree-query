@@ -1,6 +1,6 @@
 {
   "name": "@0xlek/uitq-noop",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "No-op stand-in for @0xlek/ui-tree-query in production bundles: the same API, doing nothing",
   "main": "js/index.js",
   "types": "js/index.d.ts",
