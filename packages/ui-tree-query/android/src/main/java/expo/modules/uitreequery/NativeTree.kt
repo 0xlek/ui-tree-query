@@ -106,7 +106,7 @@ object NativeTree {
   private fun Class<*>.getDeclaredMethodOrNull(name: String, vararg p: Class<*>) =
     try { getDeclaredMethod(name, *p) } catch (_: NoSuchMethodException) { null }
 
-  private fun isReactView(v: View): Boolean {
+  internal fun isReactView(v: View): Boolean {
     val resolve = fabricView ?: return true
     return try {
       resolve(v.id) === v

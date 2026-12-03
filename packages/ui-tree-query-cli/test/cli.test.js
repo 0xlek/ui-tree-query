@@ -778,6 +778,42 @@ test('frames start and stop: the report from the app raw rows; --max-janky exits
   assert.match(bad.stderr, /--max-janky must be a percentage/);
 });
 
+test('screenshot --testID: one picture per match, seen or alone; one not on screen exits 2', async (t) => {
+  const port = await freePort();
+  const server = await serve(port, tmpDir());
+  t.after(() => server.child.kill());
+  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+  const asked = [];
+  const app = await fakeApp(port, hello(), (m) => {
+    const ok = (result) => ({ type: 'response', id: m.id, ok: true, result });
+    if (m.cmd === 'measure') {
+      return ok({ joined: [
+        { tag: 11, testID: 'card', status: 'visible', native: { screenFrame: { x: 10, y: 20, w: 100, h: 40 } } },
+        { tag: 12, testID: 'card', status: 'offscreen', native: { screenFrame: { x: 10, y: 2000, w: 100, h: 40 } } },
+      ] });
+    }
+    if (m.cmd === 'screenshot') {
+      asked.push(m.params);
+      return ok({ screenshot: { format: 'png', image: png, w: 100, h: 40, scale: 3, pixelWidth: 300, pixelHeight: 120, rect: m.params.rect } });
+    }
+    return ok({});
+  });
+  t.after(() => app.close());
+  await new Promise((r) => setTimeout(r, 100));
+  const dir = tmpDir();
+  const r = await uitq(['screenshot', '--testID', 'card', '-o', `${dir}/`, '--port', String(port)]);
+  assert.equal(r.code, 2, r.stdout + r.stderr);  // the second card is not on screen
+  assert.match(r.stdout, /card #11 .*card\.png {2}300×120px · 100×40 at 10,20 at 3x · seen/);
+  assert.match(r.stdout, /card #12 {2}no picture: not on screen \(scrolled away\)/);
+  assert.ok(fs.existsSync(path.join(dir, 'card.png')));
+  assert.deepEqual(asked[0], { format: 'png', rect: { x: 10, y: 20, w: 100, h: 40 } });
+  const a = await uitq(['screenshot', '--testID', 'card', '--index', '0', '--alone', '-o', path.join(dir, 'a.png'), '--port', String(port)]);
+  assert.equal(a.code, 0, a.stdout + a.stderr);
+  assert.deepEqual(asked[1], { format: 'png', tag: 11 });
+  const none = await uitq(['screenshot', '--testID', 'nope-*', '--index', '5', '--port', String(port)]);
+  assert.equal(none.code, 2);
+});
+
 test('scroll --to end --animated waits for the scroll to stop, and goes on to a grown end as the same action', async (t) => {
   const port = await freePort();
   const server = await serve(port, tmpDir());

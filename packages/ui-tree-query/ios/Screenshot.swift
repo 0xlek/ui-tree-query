@@ -7,19 +7,81 @@ enum Screenshot {
     var scale: CGFloat = 1
     var quality: CGFloat = 0.7
     var png = false
+    /// A region of the screen (pt): the capture is cropped to it, as the user sees it.
+    var rect: CGRect?
+    /// One native view, drawn alone: its own pixels, transparent around (always PNG).
+    var tag: Int?
 
     init(_ raw: Any?) {
       guard let raw = raw as? [String: Any] else { return }
-      if let s = raw["scale"] as? Double, s.isFinite { scale = CGFloat(min(max(s, 0.1), 4)) }
+      if let r = raw["rect"] as? [String: Any], let x = r["x"] as? Double, let y = r["y"] as? Double,
+         let w = r["w"] as? Double, let h = r["h"] as? Double, [x, y, w, h].allSatisfy({ $0.isFinite }), w > 0, h > 0 {
+        rect = CGRect(x: x, y: y, width: w, height: h)
+      }
+      if let t = raw["tag"] as? Int, t > 0 { tag = t }
+      // A node's picture defaults to the screen's own resolution: every drawn pixel.
+      let deviceScale = UIScreen.main.scale
+      if let s = raw["scale"] as? Double, s.isFinite { scale = CGFloat(min(max(s, 0.1), 4)) } else if rect != nil || tag != nil { scale = deviceScale }
       if let q = raw["quality"] as? Double, q.isFinite { quality = CGFloat(min(max(q, 0.1), 1)) }
-      png = raw["format"] as? String == "png"
+      png = raw["format"] as? String == "png" || tag != nil
     }
   }
 
   static func capture(_ options: Options) -> [String: Any] {
     let (windows, screen) = NativeTree.visibleWindows()
     guard let screen else { return ["error": "no screen"] }
+    if let tag = options.tag { return alone(tag: tag, windows: windows, options: options) }
     return capture(windows: windows, screenSize: screen.bounds.size, options: options)
+  }
+
+  /// The view with this React tag drawn by itself, at its own size (its transform and what is over it
+  /// left out), with transparency where it draws nothing.
+  static func alone(tag: Int, windows: [(UIWindow, CGPoint)], options: Options) -> [String: Any] {
+    // React's own component view with this tag (they answer isJSResponder): other views can use small tags.
+    let reactView = NSSelectorFromString("isJSResponder")
+    func find(_ v: UIView) -> UIView? {
+      if v.tag == tag && v.responds(to: reactView) { return v }
+      for s in v.subviews { if let f = find(s) { return f } }
+      return nil
+    }
+    guard let view = windows.lazy.compactMap({ find($0.0) }).first else {
+      return ["error": "no native view with tag \(tag) on screen"]
+    }
+    let size = CGSize(width: NativeTree.finite(view.bounds.width), height: NativeTree.finite(view.bounds.height))
+    guard size.width > 0, size.height > 0, size.width * options.scale <= 8192, size.height * options.scale <= 8192 else {
+      return ["error": "view size \(size.width)x\(size.height) at scale \(options.scale) cannot be drawn"]
+    }
+    let format = UIGraphicsImageRendererFormat()
+    format.scale = options.scale
+    format.opaque = false
+    format.preferredRange = .standard
+    let image = UIGraphicsImageRenderer(size: size, format: format).image { ctx in
+      // drawHierarchy draws what the render server shows for the view (images, text, effects);
+      // when it cannot (a view not in a window yet), the layer tree is rendered instead.
+      if !view.drawHierarchy(in: CGRect(origin: .zero, size: size), afterScreenUpdates: false) {
+        // The layer draws in its bounds' coordinates: a scrolled scroll view's content at its offset.
+        ctx.cgContext.translateBy(x: -view.bounds.minX, y: -view.bounds.minY)
+        view.layer.render(in: ctx.cgContext)
+      }
+    }
+    return encode(image, options: options, size: size, extra: ["alone": true, "tag": tag])
+  }
+
+  private static func encode(_ image: UIImage, options: Options, size: CGSize, extra: [String: Any] = [:]) -> [String: Any] {
+    let data = options.png ? image.pngData() : image.jpegData(compressionQuality: options.quality)
+    var out: [String: Any] = [
+      "format": options.png ? "png" : "jpeg",
+      "image": data?.base64EncodedString() ?? "",
+      "w": size.width,
+      "h": size.height,
+      "scale": options.scale,
+      // The image's own pixels (the renderer rounds a fractional size up).
+      "pixelWidth": image.cgImage?.width ?? NativeTree.count(size.width * options.scale, .toNearestOrAwayFromZero),
+      "pixelHeight": image.cgImage?.height ?? NativeTree.count(size.height * options.scale, .toNearestOrAwayFromZero),
+      "takenAt": ISO8601DateFormatter().string(from: Date()),
+    ]
+    for (k, v) in extra { out[k] = v }
+    return out
   }
 
   static func isKeyboardHost(_ w: UIWindow) -> Bool {
@@ -28,8 +90,21 @@ enum Screenshot {
   }
 
   static func capture(windows: [(UIWindow, CGPoint)], screenSize: CGSize, options: Options) -> [String: Any] {
-    let size = CGSize(width: NativeTree.finite(screenSize.width), height: NativeTree.finite(screenSize.height))
-    guard size.width >= 1, size.height >= 1, size.width * options.scale <= 8192, size.height * options.scale <= 8192 else {
+    let screenRect = CGRect(origin: .zero, size: CGSize(width: NativeTree.finite(screenSize.width), height: NativeTree.finite(screenSize.height)))
+    // Cropped to the asked region, as far as it is on screen.
+    var region = screenRect
+    if let r = options.rect {
+      region = r.intersection(screenRect)
+      if region.isNull || region.width <= 0 || region.height <= 0 { return ["error": "the region is not on screen"] }
+      // Whole pixels, at least one (a hairline is still pictured), so nothing is resampled.
+      let s = options.scale
+      // A frame on a pixel boundary (to rounding) stays on it, rather than growing by a pixel.
+      let x0 = (region.minX * s + 0.01).rounded(.down), y0 = (region.minY * s + 0.01).rounded(.down)
+      let x1 = max(x0 + 1, (region.maxX * s - 0.01).rounded(.up)), y1 = max(y0 + 1, (region.maxY * s - 0.01).rounded(.up))
+      region = CGRect(x: x0 / s, y: y0 / s, width: (x1 - x0) / s, height: (y1 - y0) / s).intersection(screenRect)
+    }
+    let size = region.size
+    guard size.width * options.scale >= 0.99, size.height * options.scale >= 0.99, size.width * options.scale <= 8192, size.height * options.scale <= 8192 else {
       return ["error": "screen size \(size.width)x\(size.height) at scale \(options.scale) cannot be captured"]
     }
     let format = UIGraphicsImageRendererFormat()
@@ -41,6 +116,7 @@ enum Screenshot {
     let image = UIGraphicsImageRenderer(size: size, format: format).image { ctx in
       UIColor.black.setFill()
       ctx.fill(CGRect(origin: .zero, size: size))
+      ctx.cgContext.translateBy(x: -region.minX, y: -region.minY)
       // UIKit's keyboard host windows (UITextEffectsWindow, UIRemoteKeyboardWindow) appear once a text
       // field has been used; drawHierarchy paints them opaque black over the app, and the keyboard
       // itself lives in another process and cannot be drawn from here anyway.
@@ -49,16 +125,11 @@ enum Screenshot {
         window.drawHierarchy(in: CGRect(origin: NativeTree.finite(origin), size: window.bounds.size), afterScreenUpdates: false)
       }
     }
-    let data = options.png ? image.pngData() : image.jpegData(compressionQuality: options.quality)
-    return [
-      "format": options.png ? "png" : "jpeg",
-      "image": data?.base64EncodedString() ?? "",
-      "w": size.width,
-      "h": size.height,
-      "scale": options.scale,
-      "pixelWidth": NativeTree.count(size.width * options.scale, .toNearestOrAwayFromZero),
-      "pixelHeight": NativeTree.count(size.height * options.scale, .toNearestOrAwayFromZero),
-      "takenAt": ISO8601DateFormatter().string(from: Date()),
-    ]
+    var extra: [String: Any] = [:]
+    if options.rect != nil {
+      extra["rect"] = ["x": region.minX, "y": region.minY, "w": region.width, "h": region.height]
+      extra["screen"] = ["w": screenRect.width, "h": screenRect.height]
+    }
+    return encode(image, options: options, size: size, extra: extra)
   }
 }

@@ -56,6 +56,7 @@ const layersFmt = require('../src/layers');
 const startupRun = require('../src/startup');
 const analyzer = require('../src/analyzer');
 const framesFmt = require('../src/frames');
+const shotsPlan = require('../src/shots');
 const { version } = require('../package.json');
 
 const QUERY_COMMANDS = ['ping', 'tree', 'measure', 'fits', 'squeezed', 'testids', 'styles'];
@@ -112,6 +113,12 @@ Commands
               --styles compares the reference's "styles" (colors as ΔE, borders, radii, text, SVG)
               with what the app renders instead of frames (--color-tolerance 2.3)
   screenshot  Save what is on screen: uitq screenshot -o screen.jpg [--scale 2] [--quality 0.8] [--png]
+              Elements: uitq screenshot --testID <id or glob> [--index n] [-o file | -o dir/]
+                the screen cropped to each match, as the user sees it (what covers it too), at the
+                device's resolution; --pad <pt> adds context around it. Says when it is covered,
+                clipped or under the keyboard; exit 2 for a match that is not on screen.
+                --alone: its own native view drawn by itself (PNG, transparent around), its exact
+                pixels without what covers it; not for an element flattened into its parent.
   route       The current route (React Navigation / expo-router) and every navigator's stack.
   nav         Open a deep link like the system does, then wait until navigation settles:
                 uitq nav myapp://budgets [--within 5000]. Prints the route before → after.
@@ -308,6 +315,8 @@ async function main() {
       plain: { type: 'boolean', default: false },
       csv: { type: 'boolean', default: false },
       'max-janky': { type: 'string' },
+      pad: { type: 'string' },
+      alone: { type: 'boolean', default: false },
       id: { type: 'string' },
       interval: { type: 'string' },
       wraps: { type: 'boolean', default: false },
@@ -422,6 +431,69 @@ async function main() {
   }
 
   if (!/^\d+$/.test(o.wait)) throw new Error('--wait must be a whole number of seconds');
+
+  if (cmd === 'screenshot' && o.testID) {
+    // One picture per matching element: the screen cropped to it (as the user sees it), or with
+    // --alone its own view drawn by itself (its exact pixels, transparent around).
+    const params = {};
+    for (const k of ['scale', 'quality']) {
+      if (o[k] === undefined) continue;
+      if (!/^\d*\.?\d+$/.test(o[k])) throw new Error(`--${k} must be a number`);
+      params[k] = Number(o[k]);
+    }
+    // PNG by default (every pixel as drawn). JPEG when -o names a .jpg file, or --quality asks for it.
+    const oneFile = shotsPlan.namesFile(o.out);
+    const ext = oneFile ? path.extname(o.out).toLowerCase() : '';
+    if (oneFile && !['.png', '.jpg', '.jpeg'].includes(ext)) throw new Error('-o names a .png or .jpg file, or a directory (dir/)');
+    if (o.quality !== undefined && (o.alone || o.png)) throw new Error(`--quality is for JPEG: ${o.alone ? '--alone draws a PNG (transparent around the view)' : '--png asks for a PNG'}`);
+    const jpeg = ext === '.jpg' || ext === '.jpeg' || (!oneFile && o.quality !== undefined);
+    if (jpeg && (o.alone || o.png)) throw new Error(o.alone ? '--alone draws a PNG (transparent around the view): name the file .png' : '--png and a .jpg file do not combine');
+    if (!jpeg && o.quality !== undefined) throw new Error('--quality is for JPEG: name the file .jpg (or leave out --quality)');
+    params.format = jpeg ? 'jpeg' : 'png';
+    const pad = o.pad !== undefined ? Number(o.pad) : 0;
+    if (!(pad >= 0 && pad <= 500)) throw new Error('--pad must be a number of pt/dp from 0 to 500');
+    if (o.alone && o.pad !== undefined) throw new Error('--pad is for the seen picture: --alone draws the view by itself, at its own size');
+    const index = o.index !== undefined ? wholeNumber(o.index, '--index') : undefined;
+    if (process.argv.some((a) => a === '--settle' || a.startsWith('--settle='))) {
+      await new Promise((r) => setTimeout(r, Math.min(wholeNumber(o.settle, '--settle'), 10000)));
+    }
+    const waitMs = Number(o.wait) * 1000;
+    const m = await query({ port, device, cmd: 'measure', params: { visibleOnly: false, match: { testID: o.testID } }, waitMs });
+    const nodes = (m.result && m.result.joined) || [];
+    const shots = shotsPlan.plan(nodes, { alone: o.alone, pad, index });
+    if (!shots.length) throw Object.assign(new Error(`No element with testID "${o.testID}"${index !== undefined ? ` at index ${index}` : ''} on this screen`), { notJudged: true });
+    if (oneFile && shots.filter((x) => !x.skip).length > 1) throw new Error(`${shots.filter((x) => !x.skip).length} elements match "${o.testID}": -o names one file. Give a directory (-o ${path.basename(o.out, path.extname(o.out))}/) or --index`);
+    const results = [];
+    for (const s of shots) {
+      if (s.skip) {
+        results.push({ name: s.name, testID: s.node.testID, tag: s.node.tag, status: s.node.status, skipped: s.skip });
+        continue;
+      }
+      const res = await query({ port, device, cmd: 'screenshot', params: { ...params, ...s.params }, waitMs });
+      const shot = res.result && res.result.screenshot;
+      if (!shot || !shot.image) {
+        results.push({ name: s.name, testID: s.node.testID, tag: s.node.tag, status: s.node.status, skipped: (shot && shot.error) || 'the app returned no image' });
+        continue;
+      }
+      const file = shotsPlan.fileFor(o.out, s.name, shot.format === 'png' ? 'png' : 'jpg', oneFile);
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, Buffer.from(shot.image, 'base64'));
+      results.push({ name: s.name, testID: s.node.testID, tag: s.node.tag, status: s.node.status, file, mode: o.alone ? 'alone' : 'seen',
+        pixelWidth: shot.pixelWidth, pixelHeight: shot.pixelHeight, scale: shot.scale, rect: shot.rect || { w: shot.w, h: shot.h }, note: s.note || undefined });
+    }
+    // Exit 2 when an element could not be pictured (not on screen, no view of its own).
+    if (results.some((r) => r.skipped)) process.exitCode = 2;
+    if (o.json) return console.log(JSON.stringify({ device: m.device, app: m.app, ok: results.some((r) => !r.skipped), shots: results }, null, 2));
+    const c = format.c;
+    const lines = results.map((r) => {
+      const who = `${c.cyan(r.testID || r.name)}${shots.length > 1 ? c.dim(` #${r.tag}`) : ''}`;
+      if (r.skipped) return `${who}  ${c.yellow(`no picture: ${r.skipped}`)}`;
+      const n1 = (v) => Math.round(v * 10) / 10;
+      const where = r.rect && Number.isFinite(r.rect.x) ? ` at ${n1(r.rect.x)},${n1(r.rect.y)}` : '';
+      return `${who}  ${r.file}  ${r.pixelWidth}×${r.pixelHeight}px · ${n1(r.rect.w)}×${n1(r.rect.h)}${where} at ${r.scale}x · ${r.mode}${r.note ? `\n  ${c.yellow(r.note)}` : ''}`;
+    });
+    return console.log(`${c.dim(`${m.device} · ${m.app || ''}`)}\n${lines.join('\n')}`);
+  }
 
   if (cmd === 'screenshot') {
     const params = {};

@@ -5,6 +5,11 @@ the canary.21 audit (A = bug, B = feature, C = gestures).
 
 ## Unreleased
 
+- `uitq screenshot --testID <id or glob>`: a picture of each matching element at the device's
+  resolution. By default the screen cropped to it, as the user sees it (what covers it too; `--pad`
+  for context); `--alone` draws its own native view by itself (PNG, transparent around) for a close
+  look at its pixels. Says when an element is covered, clipped or under the keyboard; exit 2 for one
+  that cannot be pictured (not on screen, or flattened into its parent with `--alone`).
 - A command that reaches the app after the server stopped waiting for it, because the app was in the
   background (iOS hands over queued messages on return), is dropped instead of run late: a tap no
   longer lands seconds after the CLI said "did not answer". Commands carry their send time; a clock

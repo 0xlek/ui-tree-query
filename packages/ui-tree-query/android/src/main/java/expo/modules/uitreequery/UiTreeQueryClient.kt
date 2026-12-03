@@ -361,7 +361,7 @@ object UiTreeQueryClient {
           FpsMeter.ensureFrameSource()  // a recording started or stopped: frame sampling follows
         }
       }
-      "screenshot" -> Screenshot.capture(currentActivity(), Screenshot.Options(params)) { shot ->
+      "screenshot" -> Screenshot.capture(currentActivity(), Screenshot.Options(params, Screenshot.density(currentActivity()))) { shot ->
         socket.send("{\"type\":\"response\",\"id\":$id,\"ok\":true,\"platform\":\"android\",\"result\":{\"screenshot\":$shot}}")
       }
       "tree", "measure", "fits", "squeezed", "testids", "styles", "covered", "layers", "touchmap", "pressstate", "align", "perfnodes" -> {

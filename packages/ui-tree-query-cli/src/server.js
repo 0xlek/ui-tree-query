@@ -43,10 +43,20 @@ function validateScreenshot(o, where) {
     } else if (k === 'format') {
       if (v !== 'jpeg' && v !== 'png') throw httpError(400, `${where}.format must be "jpeg" or "png"`);
       out.format = v;
+    } else if (k === 'rect') {
+      // A region of the screen (pt/dp, screen coordinates): the capture is cropped to it.
+      const ok = v && typeof v === 'object' && ['x', 'y', 'w', 'h'].every((c) => typeof v[c] === 'number' && Number.isFinite(v[c]) && Math.abs(v[c]) <= 100000) && v.w > 0 && v.h > 0 && Object.keys(v).length === 4;
+      if (!ok) throw httpError(400, `${where}.rect must be {x, y, w, h} with w and h above 0`);
+      out.rect = { x: v.x, y: v.y, w: v.w, h: v.h };
+    } else if (k === 'tag') {
+      // One native view drawn alone (its own pixels, transparent around).
+      if (!Number.isInteger(v) || v <= 0 || v > 0x7fffffff) throw httpError(400, `${where}.tag must be a view tag`);
+      out.tag = v;
     } else {
       throw httpError(400, `Unknown ${where} field "${k}"`);
     }
   }
+  if (out.rect && out.tag) throw httpError(400, `${where}: rect and tag do not combine`);
   return out;
 }
 
@@ -351,7 +361,10 @@ function validateParams(params, cmd) {
     if (typeof params.wraps !== 'boolean') throw httpError(400, 'wraps must be true or false');
     out.wraps = params.wraps;
   }
-  if (params.screenshot !== undefined && params.screenshot !== false) out.screenshot = validateScreenshot(params.screenshot, 'screenshot');
+  if (params.screenshot !== undefined && params.screenshot !== false) {
+    out.screenshot = validateScreenshot(params.screenshot, 'screenshot');
+    if (out.screenshot.rect || out.screenshot.tag) throw httpError(400, 'screenshot.rect and screenshot.tag are for the screenshot command');
+  }
   if (params.visibleOnly !== undefined) {
     if (typeof params.visibleOnly !== 'boolean') throw httpError(400, 'visibleOnly must be true or false');
     out.visibleOnly = params.visibleOnly;

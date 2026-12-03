@@ -58,7 +58,7 @@ plugins: ['@0xlek/ui-tree-query/babel']
 
 | Area | Commands |
 | --- | --- |
-| Layout and fit | `tree`, `measure`, `fits`, `squeezed`, `check`, `align`, `compare` (frames or `--styles` against a design), `styles`, `pixel`, `testids` |
+| Layout and fit | `tree`, `measure`, `fits`, `squeezed`, `check`, `align`, `compare` (frames or `--styles` against a design), `styles`, `pixel`, `testids`, `screenshot` (the screen, or elements: as seen, or `--alone`) |
 | Overlap and touch | `covered`, `layers`, `touches [--verify]` |
 | Acting like a user | `tap`, `press`, `swipe`, `pinch`, `gesture`, `scroll`, `type` / `focus` / `blur`, `nav`, `back`, `route` |
 | Performance | `perf start/stop/dump/nodes` (renders, commits, causes, findings), `trace` (animation curves and stalls), `frames` (per-frame timing and janky frames, like `dumpsys gfxinfo`), `fps`, `startup` (cold launch phases, `--compare`) |
@@ -74,6 +74,8 @@ uitq press row-3 --hold 800                   # who takes the touch, pressed sty
 uitq perf start && uitq tap refresh && uitq perf stop
 uitq startup --runs 5 --out a.json && uitq startup --compare a.json b.json
 uitq frames start && uitq swipe --from 200,700 --to 200,200 && uitq frames stop --max-janky 5
+uitq screenshot --testID 'card-*' --pad 8 -o cards/   # each card as the user sees it
+uitq screenshot --testID avatar --alone -o avatar.png  # the view's own pixels, transparent around
 ```
 
 ### Output contract
