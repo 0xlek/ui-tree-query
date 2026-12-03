@@ -13,6 +13,9 @@ final class FpsMeter: NSObject {
   private var lastLabelUpdate: CFTimeInterval = 0
   private var purgeTimer: Timer?
   private(set) var overlayShown = false
+  /// Set when the app comes back from the background: the gap before the next frame is a pause, not a hitch.
+  private var resumed = false
+  private var observingForeground = false
 
   /// Handles the `fps` command on the main thread and returns the JSON reply.
   func command(_ params: [String: Any]) -> String {
@@ -31,6 +34,12 @@ final class FpsMeter: NSObject {
 
   /// Handles the `frames` command (per-frame timing, raw rows for the host's analyzer) on the main thread.
   func framesCommand(_ params: [String: Any]) -> String {
+    if !observingForeground {
+      observingForeground = true
+      NotificationCenter.default.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
+        self?.resumed = true
+      }
+    }
     var payload = params
     payload.removeValue(forKey: "cmd")
     let json = (try? JSONSerialization.data(withJSONObject: payload)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
@@ -82,8 +91,9 @@ final class FpsMeter: NSObject {
   @objc private func tick(_ link: CADisplayLink) {
     UiTreeQueryFpsFrame(link.timestamp, Date().timeIntervalSince1970 * 1000)
     if UiTreeQueryFramesRunning() != 0 {
-      var row = [link.timestamp, link.targetTimestamp]
-      UiTreeQueryFramesAdd(1, &row, 2, 0)
+      var row = [link.timestamp, link.targetTimestamp, resumed ? 1 : 0]
+      resumed = false
+      UiTreeQueryFramesAdd(1, &row, 3, 0)
     }
     if UiTreeQueryTraceRunning() != 0 { TraceSampler.shared.tick() }
     if overlayShown, link.timestamp - lastLabelUpdate >= 0.25 {

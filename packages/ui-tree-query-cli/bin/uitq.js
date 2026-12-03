@@ -479,7 +479,7 @@ async function main() {
     const result = res.result || {};
     if (result.error) {
       const e = new Error(result.error);
-      e.notJudged = /no running|no such/.test(result.error);
+      e.notJudged = /no running|no such|needs Android/.test(result.error);
       throw e;
     }
     if (action === 'start') {
@@ -488,25 +488,30 @@ async function main() {
     }
     if (action === 'list' || action === 'status') return console.log(o.json ? JSON.stringify(res, null, 2) : framesFmt.list(res, format.c));
     const rec = result.recording || {};
+    // Window counts are the current recording's: they belong to a stop, or to a read of a running one.
+    const current = action === 'stop' || rec.status === 'recording';
+    const windows = current ? { windows: result.windows, windowsUnreachable: result.windowsUnreachable } : {};
+    const missing = !!(rec.truncated || rec.lostReports || windows.windowsUnreachable);
     if (o.csv) {
+      if (missing) process.exitCode = 2;
       if (!o.out) return console.log(framesFmt.csv(rec));
       fs.writeFileSync(path.resolve(o.out), `${framesFmt.csv(rec)}\n`);
       return console.log(format.c.dim(`saved: ${path.resolve(o.out)}`));
     }
     const rep = await analyzer.analyze(`${JSON.stringify(rec)}\n`, { args: ['frames'] });
-    // Window counts belong to the recording that just stopped, not to an older one read by id.
-    const windows = action === 'stop' ? { windows: result.windows, windowsUnreachable: result.windowsUnreachable } : {};
     if (o.out) fs.writeFileSync(path.resolve(o.out), JSON.stringify({ device: res.device, app: res.app, platform: res.platform, at: new Date().toISOString(), ...windows, report: rep, recording: rec }, null, 2));
     // 1: over --max-janky. 2: nothing to judge, or frames missing (cap reached, unreported, a window not recorded).
-    const incomplete = !!(rep.truncated || rep.lostReports || windows.windowsUnreachable);
-    const judged = maxJanky === undefined ? undefined : rep.frames ? !((rep.jankyPct || 0) > maxJanky) : null;
+    const incomplete = missing;
+    // Over the limit fails even with frames missing; under it, missing frames could have been janky: not judged.
+    const over = !!rep.frames && (rep.jankyPct || 0) > maxJanky;
+    const judged = maxJanky === undefined ? undefined : over ? false : rep.frames && !incomplete ? true : null;
     if (judged === false) process.exitCode = 1;
     else if (judged === null || incomplete) process.exitCode = 2;
     if (o.json) {
       const { frames: _rows, ...meta } = rec;
       return console.log(JSON.stringify({ device: res.device, app: res.app, platform: res.platform, ok: true, ...windows, incomplete, recording: meta, report: rep, ...(maxJanky !== undefined ? { maxJanky, passed: judged } : {}) }, null, 2));
     }
-    console.log(framesFmt.report(rep, rec, res.device, format.c, { maxJanky, ...windows }));
+    console.log(framesFmt.report(rep, rec, res.device, format.c, { maxJanky, judged, ...windows }));
     if (o.out) console.log(format.c.dim(`saved: ${path.resolve(o.out)}`));
     return;
   }

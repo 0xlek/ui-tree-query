@@ -24,7 +24,7 @@ constexpr size_t kMaxFrames = 30000;  // about 4 minutes at 120 Hz
 constexpr int kMaxValues = 14;
 
 // Row layouts, by kind. Times are the platform's monotonic clock (iOS seconds, Android nanoseconds).
-const char *const kIosFields[] = {"vsync", "target"};
+const char *const kIosFields[] = {"vsync", "target", "resumed"};  // resumed: first callback after the background
 const char *const kAndroidFields[] = {"intendedVsync", "vsync", "total", "deadline", "delay", "input", "animation",
                                       "layout", "draw", "sync", "commands", "swap", "gpu", "firstDraw"};
 
@@ -55,7 +55,7 @@ State &state() {
   return s;
 }
 
-int fieldCount(int kind) { return kind == 1 ? 2 : kind == 2 ? kMaxValues : 0; }
+int fieldCount(int kind) { return kind == 1 ? 3 : kind == 2 ? kMaxValues : 0; }
 
 double rowStartSeconds(int kind, const std::array<double, kMaxValues> &r) { return kind == 2 ? r[0] / 1e9 : r[0]; }
 
@@ -71,7 +71,7 @@ void stop(Recording &r, double nowMs, const char *reason) {
 
 void purge(State &s, double nowMs) {
   for (auto &r : s.recordings) {
-    if (r.running() && nowMs - r.startedAt >= kMaxRecordingMs) stop(r, nowMs, "max-duration");
+    if (r.running() && nowMs - r.startedAt >= kMaxRecordingMs) stop(r, r.startedAt + kMaxRecordingMs, "max-duration");
   }
   s.recordings.erase(std::remove_if(s.recordings.begin(), s.recordings.end(),
                                     [&](const Recording &r) { return !r.running() && nowMs - r.stoppedAt >= kKeepAfterStopMs; }),
@@ -110,7 +110,7 @@ Json describe(const Recording &r, double nowMs, bool withRows) {
     Json a = Json::array();
     for (int i = 0; i < n; i++) {
       double v = row[i];
-      if (r.kind == 1) v = round3(v * 1000 + offsetMs);                      // times → epoch ms
+      if (r.kind == 1) v = i < 2 ? round3(v * 1000 + offsetMs) : v;         // times → epoch ms
       else if (i < 2) v = round3(v / 1e6 + offsetMs);                         // times → epoch ms
       else if (i < 13) v = round3(v / 1e6);                                   // durations → ms
       a.push(Json::number(v));
@@ -209,11 +209,11 @@ extern "C" void UiTreeQueryFramesAdd(int kind, const double *values, int count, 
     }
     if (r.kind == 0) r.kind = kind;
     if (r.kind != kind) continue;
-    r.lostReports += std::max(0, lostReports);
     if (r.rows.size() >= kMaxFrames) {
       r.truncated = true;
       continue;
     }
+    r.lostReports += std::max(0, lostReports);
     r.rows.push_back(row);
   }
   refreshRunning(s);

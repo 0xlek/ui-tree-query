@@ -737,7 +737,8 @@ test('frames start and stop: the report from the app raw rows; --max-janky exits
     const empty = { ...androidRecording(), id: 'frames-2', frames: [], frameCount: 0 };
     const result = m.params.action === 'start' ? { recording: { id: 'frames-1', status: 'recording', durationMs: 0, frameCount: 0 } }
       : m.params.id === 'frames-9' ? { error: 'no such recording (stopped recordings are kept for 30 minutes)' }
-        : m.params.id === 'frames-2' ? { recording: empty } : { recording: androidRecording(), windows: 2, windowsUnreachable: 0 };
+        : m.params.id === 'frames-2' ? { recording: empty }
+          : m.params.id === 'frames-3' ? { recording: { ...androidRecording(), id: 'frames-3', truncated: true } } : { recording: androidRecording(), windows: 2, windowsUnreachable: 0 };
     return { type: 'response', id: m.id, ok: true, platform: 'android', result };
   });
   t.after(() => app.close());
@@ -761,6 +762,12 @@ test('frames start and stop: the report from the app raw rows; --max-janky exits
   const none = await uitq(['frames', 'read', '--id', 'frames-2', '--max-janky', '5', '--port', String(port)], { timeout: 90000 });
   assert.equal(none.code, 2, none.stdout + none.stderr);
   assert.match(none.stdout, /Nothing to judge/);
+  // Frames missing and under the limit: not a pass (they could have been janky).
+  const cut = await uitq(['frames', 'read', '--id', 'frames-3', '--max-janky', '50', '--json', '--port', String(port)], { timeout: 90000 });
+  assert.equal(cut.code, 2, cut.stdout + cut.stderr);
+  assert.equal(JSON.parse(cut.stdout).passed, null);
+  const cutText = await uitq(['frames', 'read', '--id', 'frames-3', '--max-janky', '50', '--port', String(port)], { timeout: 90000 });
+  assert.match(cutText.stdout, /Not judged against --max-janky 50%/);
   const missing = await uitq(['frames', 'read', '--id', 'frames-9', '--port', String(port)]);
   assert.equal(missing.code, 2, missing.stdout + missing.stderr);
   const both = await uitq(['frames', 'stop', '--csv', '--json', '--port', String(port)]);

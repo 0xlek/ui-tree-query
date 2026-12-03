@@ -34,7 +34,7 @@ function list(res, c) {
   return `${res.device || '?'} · ${recs.length} frames recording${recs.length === 1 ? '' : 's'}\n${recs.map((r) => `  ${recordingLine(r, c)}`).join('\n')}`;
 }
 
-function report(rep, rec, device, c, { maxJanky, windows, windowsUnreachable } = {}) {
+function report(rep, rec, device, c, { maxJanky, judged, windows, windowsUnreachable } = {}) {
   const ios = rep.source === 'ios-displaylink';
   const lines = [];
   const what = ios ? 'iOS display link' : rep.source === 'android-framemetrics' ? 'Android FrameMetrics' : 'no frame source';
@@ -42,7 +42,9 @@ function report(rep, rec, device, c, { maxJanky, windows, windowsUnreachable } =
   if (typeof windows === 'number' && windows > 1) lines.push(c.dim(`${windows} windows recorded (the activity and its dialogs)`));
   if (windowsUnreachable) lines.push(c.yellow(`${windowsUnreachable} dialog window${windowsUnreachable === 1 ? '' : 's'} could not be recorded: ${windowsUnreachable === 1 ? 'its' : 'their'} frames are missing from these numbers.`));
   if (rec && rec.truncated) lines.push(c.yellow('The recording reached its frame limit: later frames are not in it.'));
+  const pauses = rep.pauses ? c.dim(`${rep.pauses} pause${rep.pauses === 1 ? '' : 's'} (the app in the background) not counted`) : null;
   if (!rep.frames) {
+    if (pauses) lines.push(pauses);
     lines.push(ios || rep.source === 'none'
       ? 'No frames recorded: nothing to judge.'
       : 'No frames drawn: nothing on screen changed while recording (Android draws only when something changes). Nothing to judge.');
@@ -59,7 +61,7 @@ function report(rep, rec, device, c, { maxJanky, windows, windowsUnreachable } =
     lines.push(`janky frames spend most in ${c.bold(rep.slowestStage)} (mean ${n2(st.jankyMeanMs)} ms): ${STAGE_HINTS[rep.slowestStage] || ''}`);
   }
   if (rep.stagesUnexplained) {
-    lines.push(`janky frames: no measured stage explains their time (none holds a quarter of it)${rep.gpuReported === false ? ' (GPU time is not reported before Android 12)' : ''}`);
+    lines.push(`janky frames: no measured stage explains their time (none holds a quarter of it)${rep.gpuReported === false ? '; no GPU time was reported (Android reports it from 12 on)' : ''}`);
   }
   if (rep.stages && rep.stages.length) {
     lines.push(c.dim(`stages, mean ms (all / janky): ${rep.stages.map((s) => `${s.name} ${n2(s.meanMs)}${s.jankyMeanMs !== undefined ? `/${n2(s.jankyMeanMs)}` : ''}`).join(' · ')}`));
@@ -70,12 +72,13 @@ function report(rep, rec, device, c, { maxJanky, windows, windowsUnreachable } =
       lines.push(`  ${c.dim(`+${(w.atMs / 1000).toFixed(2)}s`.padStart(8))}  ${`${n2(w.ms)} ms`.padStart(9)} of ${n2(w.budgetMs)}  ${w.missed} vsync${w.missed === 1 ? '' : 's'} missed${w.stage ? `  ${w.stage}` : ''}`);
     }
   }
-  if (rep.pauses) lines.push(c.dim(`${rep.pauses} pause${rep.pauses === 1 ? '' : 's'} of 5 s or more (the app in the background) not counted`));
+  if (pauses) lines.push(pauses);
   if (rep.lostReports) lines.push(c.yellow(`Android could not report ${rep.lostReports} frame${rep.lostReports === 1 ? '' : 's'}: they are missing from these numbers.`));
   lines.push(c.dim(ios
-    ? 'iOS: a frame is the time between two display link callbacks on the main thread, idle vsyncs included; janky = 1.5 vsync periods or longer (a whole vsync missed). Stalls in the render server are not seen, and a gap under 5 s (the app briefly in the background) counts as a frame.'
+    ? 'iOS: a frame is the time between two display link callbacks on the main thread, idle vsyncs included; janky = longer than 1.5 vsync periods (a whole vsync missed); a hang counts as one long frame. Stalls in the render server are not seen.'
     : 'Android: the same per-frame data as `adb shell dumpsys gfxinfo`; janky = over the frame\'s deadline. Only drawn frames count. Debug build: compare runs with each other.'));
   if (over) lines.push(c.red(`${n2(jankyPct)}% janky frames is over --max-janky ${maxJanky}%`));
+  else if (judged === null) lines.push(c.yellow(`Not judged against --max-janky ${maxJanky}%: frames are missing from the recording.`));
   return lines.join('\n');
 }
 

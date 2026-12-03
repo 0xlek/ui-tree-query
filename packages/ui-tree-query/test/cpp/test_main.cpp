@@ -4592,8 +4592,8 @@ TEST(frames_records_raw_rows_in_epoch_time_while_running) {
   androidFrame(99.9, 5, 1);    // began before the start: not part of the window
   androidFrame(100.5, 5, 1);
   androidFrame(100.6, 20, 15);
-  double ios[2] = {100.7, 100.708};
-  UiTreeQueryFramesAdd(1, ios, 2, 0);  // another kind than the recording's: ignored
+  double ios[3] = {100.7, 100.708, 0};
+  UiTreeQueryFramesAdd(1, ios, 3, 0);  // another kind than the recording's: ignored
   double bad[14] = {NAN};
   UiTreeQueryFramesAdd(2, bad, 14, 0);
   UiTreeQueryFramesAdd(2, bad, 3, 0);
@@ -4666,8 +4666,8 @@ TEST(frames_recorder_keeps_the_start_clock_and_stops_at_its_duration_cap) {
   const double ms0 = 1.7e12;
   framesCmd(R"({"action":"start"})", ms0, 100.0);
   androidFrame(100.5, 5, 1);
-  // Read with a wall clock stepped by an hour: the rows keep the start's clock.
-  Json read = framesCmd(R"({"action":"read"})", ms0 + 3600e3, 101.0);
+  // Read with the wall clock stepped 2 minutes ahead of the monotonic one: the rows keep the start's clock.
+  Json read = framesCmd(R"({"action":"read"})", ms0 + 120e3, 101.0);
   CHECK(std::fabs(at(&read, {"recording"})->get("frames")->a[0].a[0].n - (ms0 + 500)) < 0.01);
   androidFrame(100.0 + 601, 5, 1);  // past 10 minutes of frames: the recording stops
   CHECK_EQ(UiTreeQueryFramesRunning(), 0);
@@ -4686,17 +4686,20 @@ TEST(frames_analysis_ios_counts_missed_vsyncs_and_skips_background_pauses) {
   rec.set("durationMs", Json::number(10000));
   Json rows = Json::array();
   double t = 0;
-  auto add = [&](double at) {
+  auto add = [&](double at, int resumed = 0) {
     Json row = Json::array();
     row.push(Json::number(at));
     row.push(Json::number(at + p));
+    row.push(Json::number(resumed));
     rows.push(std::move(row));
   };
   for (int i = 0; i < 50; i++, t += p) add(t);
   t += 3 * p;  // three vsyncs without a callback: one frame of 4 periods
   for (int i = 0; i < 50; i++, t += p) add(t);
-  t += 6000;  // backgrounded
-  for (int i = 0; i < 10; i++, t += p) add(t);
+  t += 6000;  // backgrounded: the next callback is marked as the first after the background
+  add(t, 1);
+  t += p;
+  for (int i = 0; i < 9; i++, t += p) add(t);
   rec.set("frames", std::move(rows));
   Json r = uitq::frames::analyze(rec);
   CHECK_EQ(num(r.get("pauses")), 1);
@@ -4721,6 +4724,12 @@ TEST(frames_analysis_ios_counts_missed_vsyncs_and_skips_background_pauses) {
   }
   jitter.set("frames", std::move(jr));
   CHECK_EQ(num(uitq::frames::analyze(jitter).get("janky")), 0);
+  // A 6 s gap without the background mark is the main thread hanging: one janky frame, not a pause.
+  Json hang = Json::parse(R"({"source":"ios-displaylink","frames":[[0,8.333,0],[8.333,16.667,0],[6008.333,6016.667,0],[6016.667,6025,0]]})");
+  Json hr = uitq::frames::analyze(hang);
+  CHECK(!hr.get("pauses"));
+  CHECK_EQ(num(hr.get("janky")), 1);
+  CHECK_EQ(num(at(&hr, {"frameMs", "max"})), 6000);
   // A rate change (120 → 60 Hz) is not a missed frame.
   Json change = Json::object();
   change.set("source", Json::string("ios-displaylink"));

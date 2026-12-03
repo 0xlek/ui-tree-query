@@ -77,9 +77,11 @@ object FrameTimes {
           windowsSeen++
         }
       }
-      // A dialog taking the focus is a new window: attach to it now rather than at the next scan.
-      val decor = activity.window?.decorView
-      if (decor != null && !focusWatched.containsKey(decor)) {
+      // A window losing the focus means a new one (a dialog, also one opened from a dialog) took it:
+      // attach to it now rather than at the next scan.
+      for (w in listeners.keys) {
+        val decor = w.peekDecorView() ?: continue
+        if (focusWatched.containsKey(decor)) continue
         val l = ViewTreeObserver.OnWindowFocusChangeListener { main.post { sync() } }
         runCatching { decor.viewTreeObserver.addOnWindowFocusChangeListener(l) }.onSuccess { focusWatched[decor] = l }
       }

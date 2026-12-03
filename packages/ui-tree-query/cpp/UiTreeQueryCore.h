@@ -77,7 +77,8 @@ char *UiTreeQueryFpsCommand(const char *params, double nowEpochMs);
 void UiTreeQueryFpsReset(void);
 
 // Frame timing recorder (Frames.cpp), raw rows for the host's analyzer. kind 1: iOS display link
-// {vsync, targetTimestamp} in CACurrentMediaTime seconds; kind 2: Android FrameMetrics {intended
+// {vsync, targetTimestamp, resumed} in CACurrentMediaTime seconds (resumed: 1 on the first callback
+// after the app came back from the background); kind 2: Android FrameMetrics {intended
 // vsync, vsync, total, deadline, unknown delay, input, animation, layout, draw, sync, command issue,
 // swap buffers, gpu, first draw} in System.nanoTime nanoseconds (0 where the API level lacks one).
 /// 1 while a frames recording runs (the platform must keep delivering frames).

@@ -17,7 +17,6 @@ struct Stage {
 constexpr Stage kStages[] = {{4, "delay"}, {5, "input"}, {6, "animation"}, {7, "layout"}, {8, "draw"},
                              {9, "sync"},  {10, "commands"}, {11, "swap"}, {12, "gpu"}};
 constexpr double kStageShare = 0.25;  // a stage is named only when it holds this share of the frame
-constexpr double kPauseMs = 5000;  // a gap this long on iOS is a paused display link (app in the background), not a frame
 
 struct Frame {
   double at;      // ms from the recording's start
@@ -83,7 +82,9 @@ Json analyze(const Json &rec) {
       double prev = (*rows[i - 1])[0].n, t = (*rows[i])[0].n;
       double interval = t - prev;
       if (interval <= 0) continue;
-      if (interval >= kPauseMs) {
+      // The first callback after the background ends a pause, not a frame. A long gap without it is the
+      // main thread hanging in the foreground: a frame, however long.
+      if (rows[i]->size() > 2 && (*rows[i])[2].n == 1) {
         pauses++;
         continue;
       }
@@ -143,7 +144,11 @@ Json analyze(const Json &rec) {
   if (ios) {
     for (auto &f : frames) spanMs += f.ms;
   } else {
-    spanMs = truncated ? frames.back().at + frames.back().ms : durationMs;
+    if (truncated) {
+      for (auto &f : frames) spanMs = std::max(spanMs, f.at + f.ms);  // rows of several windows interleave
+    } else {
+      spanMs = durationMs;
+    }
   }
   out.set("hitchMsPerS", Json::number(round2(hitchMs / std::max(1.0, spanMs) * 1000)));
 

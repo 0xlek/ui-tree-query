@@ -14,6 +14,8 @@ the canary.21 audit (A = bug, B = feature, C = gestures).
   Exit 2 when there is no frame to judge with `--max-janky`, or when frames are missing (the frame
   cap, frames Android could not report, a dialog window that could not be recorded). A stage is named
   only when it holds at least a quarter of the janky frames' time.
+  Under the limit with frames missing, `--max-janky` is not judged (`passed: null`, exit 2). On iOS
+  only a return from the background is a pause; a main-thread hang, however long, is one long frame.
 
 ## 0.1.0-canary.85
 
