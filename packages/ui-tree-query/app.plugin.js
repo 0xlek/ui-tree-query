@@ -1,4 +1,12 @@
-const { withInfoPlist, withAndroidManifest, AndroidConfig } = require('expo/config-plugins');
+// expo comes from the app (no peer is declared, so a strict linker may not place it beside this package).
+function configPlugins() {
+  try {
+    return require('expo/config-plugins');
+  } catch {
+    return require(require.resolve('expo/config-plugins', { paths: [process.cwd()] }));
+  }
+}
+const { withInfoPlist, withAndroidManifest, AndroidConfig } = configPlugins();
 
 const OPTIONS = ['url', 'iosUrl', 'androidUrl', 'label'];
 const META_URL = 'expo.modules.uitreequery.URL';

@@ -352,23 +352,28 @@ const modes = {
 };
 
 (async () => {
-  const ping = uitq('ping');
-  if (ping.code !== 0) {
-    console.error(`the fixture is not connected as "${DEVICE}" on port ${PORT}: run it with uitq run ${platform} in fixtures/stress\n${ping.out}`);
-    process.exit(2);
-  }
-  // Right after `uitq run: launched` React Native may still be starting (no JS runtime, no navigator
-  // yet): every check would fail. Wait until a navigator answers (route exits 0), or a crash screen
-  // shows (said per mode below), for at most 3 minutes of wall-clock time.
+  // Right after `uitq run: launched` the app may not have connected yet, or React Native may still be
+  // starting (no JS runtime, no navigator): every check would fail. Wait until it is connected and a
+  // navigator answers (route exits 0), or a crash screen shows (said per mode below), for at most 3
+  // minutes of wall-clock time.
   const deadline = Date.now() + 180000;
   for (let first = true; ; first = false) {
-    const r = uitq('route');
-    if (r.code === 0 || crashScreen()) break;
-    if (Date.now() > deadline) {
-      console.error(`the fixture did not show a screen within 3 minutes (uitq route: ${r.out.trim().split('\n').pop()})`);
+    const ping = uitq('ping');
+    if (ping.code === 0) {
+      const r = uitq('route');
+      if (r.code === 0 || crashScreen()) break;
+    } else if (!/is disconnected|within \d+s|did not answer/.test(ping.out)) {
+      // Not a fixture on its way back (wrong DEVICE or PORT, no server, nothing matches): no use waiting.
+      console.error(`the fixture is not connected as "${DEVICE}" on port ${PORT}: run it with uitq run ${platform} in fixtures/stress\n${ping.out}`);
       process.exit(2);
     }
-    if (first) console.log('waiting for the app to show its first screen…');
+    if (Date.now() > deadline) {
+      console.error(ping.code !== 0
+        ? `the fixture is not connected as "${DEVICE}" on port ${PORT}: run it with uitq run ${platform} in fixtures/stress\n${ping.out}`
+        : `the fixture did not show a screen within 3 minutes (uitq route: ${uitq('route').out.trim().split('\n').pop()})`);
+      process.exit(2);
+    }
+    if (first) console.log('waiting for the app to connect and show its first screen…');
     spawnSync('sleep', ['2']);
   }
   for (const [m, fn] of Object.entries(modes)) {

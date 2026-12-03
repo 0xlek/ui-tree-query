@@ -164,3 +164,10 @@ test('fuzz: loading arbitrary store contents never throws', () => {
     { numRuns: FUZZ ? 3000 : 200 },
   );
 });
+
+test('a selector matching only disconnected apps names the one seen last, not an older one of the same app', () => {
+  const reg = new Registry({ persist: false });
+  reg.records.set('android-old', { id: 'android-old', platform: 'android', label: 'stress', appName: 'uitq stress', state: 'disconnected', lastSeenAt: '2026-12-03T09:56:28.520Z' });
+  reg.records.set('android-new', { id: 'android-new', platform: 'android', label: 'stress', appName: 'uitq stress', state: 'disconnected', lastSeenAt: '2026-12-03T15:59:02.000Z' });
+  assert.throws(() => reg.resolve('stress,android'), /android-new \(uitq stress\) is disconnected, last seen 2026-12-03T15:59/);
+});

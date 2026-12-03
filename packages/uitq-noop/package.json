@@ -20,14 +20,6 @@
   "author": "0xlek <s.gamidinov@gmail.com> (https://github.com/0xlek)",
   "license": "MIT",
   "homepage": "https://github.com/0xlek/ui-tree-query#readme",
-  "peerDependencies": {
-    "react-native-reanimated": "*"
-  },
-  "peerDependenciesMeta": {
-    "react-native-reanimated": {
-      "optional": true
-    }
-  },
   "files": [
     "js",
     "LICENSE"

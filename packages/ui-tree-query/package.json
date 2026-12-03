@@ -25,12 +25,6 @@
   "dependencies": {
     "@0xlek/uitq-noop": "0.1.3"
   },
-  "peerDependencies": {
-    "expo": "*",
-    "react": "*",
-    "react-native": "*",
-    "react-native-reanimated": "*"
-  },
   "files": [
     "android/build.gradle",
     "android/CMakeLists.txt",
@@ -49,20 +43,6 @@
   },
   "publishConfig": {
     "registry": "https://npm.pkg.github.com"
-  },
-  "peerDependenciesMeta": {
-    "expo": {
-      "optional": true
-    },
-    "react": {
-      "optional": true
-    },
-    "react-native": {
-      "optional": true
-    },
-    "react-native-reanimated": {
-      "optional": true
-    }
   },
   "devDependencies": {
     "@babel/core": "^7.29.16",

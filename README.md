@@ -62,6 +62,7 @@ plugins: ['@0xlek/ui-tree-query/babel']
 - Defaults: iOS simulators reach `ws://localhost:8347` and Android emulators `ws://10.0.2.2:8347`.
 - Android over USB: run `adb reverse tcp:8347 tcp:8347` and set `androidUrl: ws://localhost:8347`.
 - Other devices: `uitq serve --host 0.0.0.0` and the Mac's LAN address in `url`.
+- pnpm: the module declares no peer dependencies (the app's own expo, react-native and Reanimated are used), so use `node-linker=hoisted` (Expo's recommended pnpm setting) for Metro to find them from the module.
 - Production builds carry no uitq: iOS links the pod only into Debug, Android release gets an empty module class, and the babel plugin points JS imports at `@0xlek/uitq-noop`.
 
 ## What it does

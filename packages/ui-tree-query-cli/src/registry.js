@@ -156,8 +156,9 @@ class Registry {
     if (live.length === 1) return live[0];
     if (live.length > 1) throw httpError(409, `"${s}" matches ${live.length} connected apps: ${live.map((r) => r.id).join(', ')}`);
     if (matches.length) {
-      const r = matches[0];
-      throw httpError(409, `${r.id} (${r.appName || r.bundleId}) is disconnected, last seen ${r.lastSeenAt}`);
+      // The one seen last (a relaunched app reconnects as a new record), not an old one of the same app.
+      const r = [...matches].sort((a, b) => String(b.lastSeenAt || '').localeCompare(String(a.lastSeenAt || '')))[0];
+      throw httpError(409, `${r.id} (${r.appName || r.bundleId}) is disconnected, last seen ${r.lastSeenAt || 'at an unknown time'}`);
     }
     // Only flag-looking text gets the zsh hint; device names such as "iPhone 17e" contain spaces too.
     const hint = /(^|\s)-{1,2}[a-z]/i.test(s) ? ` "${s}" looks like several options in one argument (zsh does not split "$VAR" into words).` : '';
