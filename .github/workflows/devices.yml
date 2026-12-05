@@ -6,6 +6,10 @@ name: Devices
 
 on:
   workflow_dispatch:
+    inputs:
+      platforms:
+        description: 'android, ios or both (macOS minutes count x10 against the quota)'
+        default: both
   workflow_call:
 
 permissions:
@@ -13,6 +17,7 @@ permissions:
 
 jobs:
   android:
+    if: ${{ inputs.platforms != 'ios' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     steps:
@@ -61,6 +66,7 @@ jobs:
             packages/ui-tree-query/android/build/reports/androidTests
 
   ios:
+    if: ${{ inputs.platforms != 'android' }}
     runs-on: macos-26
     timeout-minutes: 90
     steps:
