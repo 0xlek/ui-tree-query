@@ -413,9 +413,22 @@ async function startMetro(expo, shadow, port) {
   return { done };  // wrapped: an async function returning the promise would wait for Metro to exit
 }
 
-async function launch(shadow, platform, { project, target, metroPort, serverPort = 8347, extra = [] } = {}) {
+async function launch(shadow, platform, { project, target, metroPort, serverPort = 8347, extra = [], buildOnly = false, abi } = {}) {
   const expo = path.join(shadow, 'node_modules', '.bin', 'expo');
   const port = metroPort || 8081;
+  if (buildOnly) {
+    // Android only: build the debug APK without a device (CI builds it before the emulator starts,
+    // which then only installs it). The same --metro-port and --abi make the later install up to date.
+    if (platform !== 'android') throw new Error('--build-only is for android');
+    if (abi !== undefined && !/^[a-z0-9_-]+$/.test(abi)) throw new Error('--abi is an Android ABI such as x86_64 or arm64-v8a');
+    const pre = await ensurePrebuild(expo, shadow, project, 'android');
+    if (pre !== 0) return pre;
+    const gradlew = path.join(shadow, 'android', process.platform === 'win32' ? 'gradlew.bat' : 'gradlew');
+    const archArgs = abi ? [`-PreactNativeArchitectures=${abi}`] : [];
+    const built = await exec(gradlew, ['app:assembleDebug', `-PreactNativeDevServerPort=${port}`, ...archArgs], { cwd: path.join(shadow, 'android') });
+    if (built === 0) console.error(`uitq run: built ${path.join(shadow, 'android', 'app', 'build', 'outputs', 'apk', 'debug')}`);
+    return built;
+  }
   if (await portInUse(port)) throw new Error(`port ${port} is already in use (another Metro?): pick a free one with --metro-port`);
   if (platform === 'android') {
     // Android: the emulator or a USB device reaches Metro and the uitq server through adb reverse on

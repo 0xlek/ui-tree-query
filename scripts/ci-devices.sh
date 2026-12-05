@@ -4,13 +4,15 @@
 #      scripts/test-fixtures.js (29 checks on Android, 28 on iOS);
 #   2. the module's native unit tests: Kotlin instrumented (scripts/test-android.sh) or Swift
 #      (scripts/test-ios.sh).
-# Usage: scripts/ci-devices.sh android [serial]   (an emulator or device already running)
+# Usage: scripts/ci-devices.sh android-build [abi]  (no device: builds both APKs first, so the emulator
+#                                                    does not share the runner's CPUs with Gradle)
+#        scripts/ci-devices.sh android [serial]   (an emulator or device already running)
 #        scripts/ci-devices.sh ios [udid]         (a booted simulator; the first booted one by default)
 # Logs go to build/ci/. Exit 1 when a suite fails.
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PLATFORM="${1:-}"
-case "$PLATFORM" in android|ios) ;; *) echo "usage: scripts/ci-devices.sh android|ios [device]" >&2; exit 2 ;; esac
+case "$PLATFORM" in android|android-build|ios) ;; *) echo "usage: scripts/ci-devices.sh android-build|android|ios [device]" >&2; exit 2 ;; esac
 LOGS="$ROOT/build/ci"
 mkdir -p "$LOGS"
 UITQ="node $ROOT/packages/ui-tree-query-cli/bin/uitq.js"
@@ -20,6 +22,35 @@ export UITQ_HOME="${UITQ_HOME:-$ROOT/build/ci/uitq-home}"
 PIDS=()
 cleanup() { for p in "${PIDS[@]:-}"; do [ -n "$p" ] && kill "$p" 2>/dev/null; done; }
 trap cleanup EXIT
+
+# Phase limits (minutes): a phase over its limit is stopped and fails the run, saying which.
+LAUNCH_MIN="${LAUNCH_MIN:-15}"     # fixture prebuild, build, install, launch
+FIXTURE_MIN="${FIXTURE_MIN:-10}"   # the fixture suite
+NATIVE_MIN="${NATIVE_MIN:-12}"     # Kotlin / Swift unit tests
+
+# Runs a command with a time limit (macOS has no `timeout`): exit 124 when it ran out.
+limit() {
+  local minutes="$1"; shift
+  "$@" &
+  local pid=$!
+  ( sleep $((minutes * 60)); kill -TERM "$pid" 2>/dev/null; sleep 10; kill -KILL "$pid" 2>/dev/null ) &
+  local watchdog=$!
+  wait "$pid"
+  local code=$?
+  if kill -0 "$watchdog" 2>/dev/null; then kill "$watchdog" 2>/dev/null; wait "$watchdog" 2>/dev/null; else code=124; fi
+  return "$code"
+}
+
+if [ "$PLATFORM" = android-build ]; then
+  ABI="${2:-x86_64}"
+  (cd "$ROOT/fixtures/stress" && npm ci --no-audit --no-fund > "$LOGS/fixture-npm.log" 2>&1) || { echo "fixture npm ci failed"; tail -20 "$LOGS/fixture-npm.log"; exit 1; }
+  echo "== fixture APK ($ABI)"
+  (cd "$ROOT/fixtures/stress" && $UITQ run android --build-only --abi "$ABI" --metro-port "$METRO" --port "$PORT" --label stress) > "$LOGS/build.log" 2>&1 || { echo "the fixture did not build:"; tail -40 "$LOGS/build.log"; exit 1; }
+  echo "== instrumented test APK ($ABI)"
+  [ -d "$ROOT/example/android" ] || (cd "$ROOT/example" && CI=1 npx expo prebuild --platform android --no-install) > "$LOGS/example-prebuild.log" 2>&1
+  (cd "$ROOT/example/android" && ./gradlew :0xlek-ui-tree-query:assembleDebugAndroidTest -PreactNativeArchitectures="$ABI") > "$LOGS/build-tests.log" 2>&1 || { echo "the instrumented tests did not build:"; tail -40 "$LOGS/build-tests.log"; exit 1; }
+  exit 0
+fi
 
 if [ "$PLATFORM" = android ]; then
   TARGET="${2:-$(adb devices | awk 'NR>1 && $2=="device" {print $1; exit}')}"
@@ -38,25 +69,29 @@ PIDS+=($!)
 (cd "$ROOT/fixtures/stress" && $UITQ run "$PLATFORM" --target "$TARGET" --metro-port "$METRO" --port "$PORT" --label stress > "$LOGS/run.log" 2>&1) &
 PIDS+=($!)
 RUN_PID=$!
-for _ in $(seq 1 360); do
+for _ in $(seq 1 $((LAUNCH_MIN * 12))); do
   grep -q "uitq run: launched" "$LOGS/run.log" 2>/dev/null && break
   if ! kill -0 "$RUN_PID" 2>/dev/null; then echo "uitq run ended before the app launched:"; tail -40 "$LOGS/run.log"; exit 1; fi
   sleep 5
 done
-grep -q "uitq run: launched" "$LOGS/run.log" || { echo "the app did not launch within 30 minutes:"; tail -40 "$LOGS/run.log"; exit 1; }
+grep -q "uitq run: launched" "$LOGS/run.log" || { echo "the app did not launch within $LAUNCH_MIN minutes:"; tail -40 "$LOGS/run.log"; exit 1; }
 grep "uitq run: launched" "$LOGS/run.log"
 
 status=0
 echo "== stress fixture"
-(cd "$ROOT" && PORT="$PORT" node scripts/test-fixtures.js "$PLATFORM") 2>&1 | tee "$LOGS/fixtures.log"
-[ "${PIPESTATUS[0]}" -eq 0 ] || status=1
+(cd "$ROOT" && PORT="$PORT" limit "$FIXTURE_MIN" node scripts/test-fixtures.js "$PLATFORM") 2>&1 | tee "$LOGS/fixtures.log"
+code="${PIPESTATUS[0]}"
+[ "$code" -eq 124 ] && echo "the fixture suite ran over $FIXTURE_MIN minutes"
+[ "$code" -eq 0 ] || status=1
 
 echo "== native unit tests"
 if [ "$PLATFORM" = android ]; then
-  ARCH="$(adb -s "$TARGET" shell getprop ro.product.cpu.abi | tr -d '\r')" ANDROID_SERIAL="$TARGET" "$ROOT/scripts/test-android.sh" 2>&1 | tee "$LOGS/native.log"
+  ARCH="$(adb -s "$TARGET" shell getprop ro.product.cpu.abi | tr -d '\r')" ANDROID_SERIAL="$TARGET" limit "$NATIVE_MIN" "$ROOT/scripts/test-android.sh" 2>&1 | tee "$LOGS/native.log"
 else
-  "$ROOT/scripts/test-ios.sh" "$TARGET" 2>&1 | tee "$LOGS/native.log"
+  limit "$NATIVE_MIN" "$ROOT/scripts/test-ios.sh" "$TARGET" 2>&1 | tee "$LOGS/native.log"
 fi
-[ "${PIPESTATUS[0]}" -eq 0 ] || status=1
+code="${PIPESTATUS[0]}"
+[ "$code" -eq 124 ] && echo "the native unit tests ran over $NATIVE_MIN minutes"
+[ "$code" -eq 0 ] || status=1
 
 exit "$status"

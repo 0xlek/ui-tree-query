@@ -322,6 +322,8 @@ async function main() {
       plain: { type: 'boolean', default: false },
       csv: { type: 'boolean', default: false },
       'max-janky': { type: 'string' },
+      'build-only': { type: 'boolean', default: false },
+      abi: { type: 'string' },
       pad: { type: 'string' },
       agent: { type: 'string' },
       scope: { type: 'string' },
@@ -420,6 +422,7 @@ async function main() {
     process.exitCode = await runner.launch(shadow, platform, {
       project,
       target: o.target, metroPort: o['metro-port'] ? wholeNumber(o['metro-port'], '--metro-port') : undefined, serverPort, extra: positionals.slice(2),
+      buildOnly: o['build-only'], abi: o.abi,
     });
     return;
   }

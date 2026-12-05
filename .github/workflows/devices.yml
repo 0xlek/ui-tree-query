@@ -18,8 +18,10 @@ permissions:
 jobs:
   android:
     if: ${{ inputs.platforms != 'ios' }}
+    # The private-repo runner has 2 CPUs and 7.7 GB: the APKs are built first, then the emulator only
+    # installs and runs them (building beside it starved the emulator's CPUs).
     runs-on: ubuntu-24.04
-    timeout-minutes: 75
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
@@ -41,17 +43,23 @@ jobs:
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
+      - uses: gradle/actions/setup-gradle@v4
       - run: npm ci
-      # The emulator and Gradle share the runner's 16 GB: a bounded build, no daemon left behind.
-      - name: Emulator and suites
+      - name: Build the APKs
+        timeout-minutes: 25
         env:
-          GRADLE_OPTS: -Dorg.gradle.jvmargs=-Xmx3g -Dorg.gradle.workers.max=2 -Dorg.gradle.daemon=false -Dkotlin.daemon.jvm.options=-Xmx1g
+          GRADLE_OPTS: -Dorg.gradle.jvmargs=-Xmx4g -Dorg.gradle.daemon=false
+        run: scripts/ci-devices.sh android-build x86_64
+      - name: Emulator and suites
+        timeout-minutes: 15
+        env:
+          GRADLE_OPTS: -Dorg.gradle.jvmargs=-Xmx2g -Dorg.gradle.workers.max=1 -Dorg.gradle.daemon=false
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 35
           arch: x86_64
           target: google_apis
-          ram-size: 3072M
+          ram-size: 2048M
           disk-size: 4G
           emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
           disable-animations: false
@@ -68,7 +76,7 @@ jobs:
   ios:
     if: ${{ inputs.platforms != 'android' }}
     runs-on: macos-26
-    timeout-minutes: 90
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
@@ -94,6 +102,7 @@ jobs:
           echo "UDID=$UDID" >> "$GITHUB_ENV"
       - run: npm ci
       - run: scripts/ci-devices.sh ios "$UDID"
+        timeout-minutes: 28
       - if: failure()
         uses: actions/upload-artifact@v4
         with:
