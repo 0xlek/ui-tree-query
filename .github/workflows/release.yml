@@ -1,7 +1,7 @@
 name: Release
 
-# A production release, all in Actions: bump the three packages, test, commit, tag, push, publish under
-# "latest". Start it with `npm run release -- patch` (scripts/release.sh) or
+# A production release, all in Actions: the device suites (devices.yml), then bump the three packages,
+# test, commit, tag, push, publish under "latest". Start it with `npm run release -- patch` (scripts/release.sh) or
 # `gh workflow run Release -f bump=patch`. A tag pushed with the workflow's own token does not start
 # other workflows, so this one publishes itself.
 
@@ -12,6 +12,10 @@ on:
         description: 'patch, minor, major or an exact x.y.z'
         required: true
         default: patch
+      dry_run:
+        description: 'Everything but commit, tag, push and publish (publish.sh --dry-run)'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -19,7 +23,13 @@ permissions:
 concurrency: release
 
 jobs:
+  # The device suites first (Android emulator, iOS simulator): nothing is published when they fail.
+  devices:
+    if: github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/devices.yml
+
   release:
+    needs: devices
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     permissions:
@@ -47,12 +57,13 @@ jobs:
       - run: npm ci
       - run: npm test
       - name: Commit, tag and push
+        if: ${{ !inputs.dry_run }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git commit -am "Release v${{ steps.bump.outputs.version }}"
           git tag "v${{ steps.bump.outputs.version }}"
           git push origin HEAD:main "v${{ steps.bump.outputs.version }}"
-      - run: scripts/publish.sh prod
+      - run: scripts/publish.sh prod ${{ inputs.dry_run && '--dry-run' || '' }}
         env:
           NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

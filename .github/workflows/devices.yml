@@ -1,0 +1,90 @@
+name: Devices
+
+# The device suites on an Android emulator and an iOS simulator: the stress fixture built with
+# `uitq run` and checked by scripts/test-fixtures.js, then the native unit tests (Kotlin, Swift).
+# Nightly, on demand, and before every production release (called by release.yml).
+
+on:
+  schedule:
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Hardware acceleration for the emulator
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - run: npm ci
+      - name: Emulator and suites
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          arch: x86_64
+          target: google_apis
+          ram-size: 4096M
+          disk-size: 8G
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
+          disable-animations: false
+          script: scripts/ci-devices.sh android
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-logs
+          path: |
+            build/ci
+            build/android-tests.log
+            packages/ui-tree-query/android/build/reports/androidTests
+
+  ios:
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+      - name: Newest Xcode
+        run: |
+          XCODE="$(ls -d /Applications/Xcode_*.app | sort -V | tail -1)"
+          sudo xcode-select -s "$XCODE"
+          xcodebuild -version
+      - name: Boot a simulator
+        run: |
+          UDID="$(node -e '
+            const { execFileSync } = require("child_process");
+            const j = (a) => JSON.parse(execFileSync("xcrun", ["simctl", "list", ...a, "-j"], { encoding: "utf8" }));
+            const runtime = j(["runtimes"]).runtimes.filter((r) => r.platform === "iOS" && r.isAvailable).pop();
+            const type = runtime.supportedDeviceTypes.filter((t) => /^iPhone \d+( Pro)?$/.test(t.name)).pop() || runtime.supportedDeviceTypes.find((t) => t.productFamily === "iPhone");
+            console.log(execFileSync("xcrun", ["simctl", "create", "uitq-ci", type.identifier, runtime.identifier], { encoding: "utf8" }).trim());
+          ')"
+          xcrun simctl boot "$UDID"
+          xcrun simctl bootstatus "$UDID" -b
+          echo "UDID=$UDID" >> "$GITHUB_ENV"
+      - run: npm ci
+      - run: scripts/ci-devices.sh ios "$UDID"
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-logs
+          path: |
+            build/ci
+            build/ios-tests.log

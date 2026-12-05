@@ -429,7 +429,15 @@ async function launch(shadow, platform, { project, target, metroPort, serverPort
     // Built and installed by Gradle, not `expo run`: that would also launch the app, which then loads
     // its bundle from port 8081 (another project's Metro, perhaps).
     const gradlew = path.join(shadow, 'android', process.platform === 'win32' ? 'gradlew.bat' : 'gradlew');
-    const built = await exec(gradlew, ['app:installDebug', `-PreactNativeDevServerPort=${port}`], { cwd: path.join(shadow, 'android'), env: { ...process.env, ANDROID_SERIAL: serial } });
+    // Only the device's own ABI: a build of all four takes about three times as long.
+    let abi = '';
+    try {
+      abi = adb('shell', 'getprop', 'ro.product.cpu.abi').trim();
+    } catch {
+      // all ABIs then
+    }
+    const archArgs = /^[a-z0-9_-]+$/.test(abi) ? [`-PreactNativeArchitectures=${abi}`] : [];
+    const built = await exec(gradlew, ['app:installDebug', `-PreactNativeDevServerPort=${port}`, ...archArgs], { cwd: path.join(shadow, 'android'), env: { ...process.env, ANDROID_SERIAL: serial } });
     if (built !== 0) return built;
     const pkg = shadowConfig(shadow).android.package;
     // Android 17 asks for local-network access before any socket (even to localhost through adb
