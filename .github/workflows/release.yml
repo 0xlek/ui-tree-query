@@ -1,0 +1,58 @@
+name: Release
+
+# A production release, all in Actions: bump the three packages, test, commit, tag, push, publish under
+# "latest". Start it with `npm run release -- patch` (scripts/release.sh) or
+# `gh workflow run Release -f bump=patch`. A tag pushed with the workflow's own token does not start
+# other workflows, so this one publishes itself.
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: 'patch, minor, major or an exact x.y.z'
+        required: true
+        default: patch
+
+permissions:
+  contents: read
+
+concurrency: release
+
+jobs:
+  release:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: main
+          fetch-depth: 0
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+      # ASan on runner kernels with high mmap entropy aborts at startup.
+      - run: sudo sysctl -w vm.mmap_rnd_bits=28
+      - name: Bump the versions
+        id: bump
+        run: echo "version=$(node scripts/bump-version.js '${{ inputs.bump }}')" >> "$GITHUB_OUTPUT"
+      - name: Not released yet
+        run: |
+          if git rev-parse -q --verify "refs/tags/v${{ steps.bump.outputs.version }}" >/dev/null; then
+            echo "v${{ steps.bump.outputs.version }} is already tagged" >&2; exit 1
+          fi
+      - run: npm ci
+      - run: npm test
+      - name: Commit, tag and push
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "Release v${{ steps.bump.outputs.version }}"
+          git tag "v${{ steps.bump.outputs.version }}"
+          git push origin HEAD:main "v${{ steps.bump.outputs.version }}"
+      - run: scripts/publish.sh prod
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -138,9 +138,9 @@ PORT=8347 node scripts/test-fixtures.js ios|android   # regression fixture (see 
 
 ## Release
 
-Publishing runs in GitHub Actions (`.github/workflows/ci.yml`) after the tests pass.
+Everything runs in GitHub Actions.
 
-- Canary: every push to `main` (or `gh workflow run CI --ref <branch>`) publishes `<next>-canary.<run>.<sha>` under the `canary` tag.
-- Prod: a `v*` tag publishes the package.json version under `latest` (`npm run release -- patch`).
+- Canary: every push to `main` (or `gh workflow run CI --ref <branch>`) publishes `<next>-canary.<run>.<sha>` under the `canary` tag (`.github/workflows/ci.yml`).
+- Prod: `npm run release -- patch` (or `minor`, `major`, `x.y.z`) starts the Release workflow (`.github/workflows/release.yml`) and follows it. The workflow bumps the three packages together, runs the tests, commits "Release vX.Y.Z", tags, pushes and publishes under `latest`. The same from anywhere: `gh workflow run Release -f bump=patch`.
 
 See [CHANGELOG.md](CHANGELOG.md).
