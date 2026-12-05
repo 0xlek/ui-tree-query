@@ -64,7 +64,7 @@ jobs:
           emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
           disable-animations: false
           script: scripts/ci-devices.sh android
-      - if: failure()
+      - if: ${{ !success() }}
         uses: actions/upload-artifact@v4
         with:
           name: android-logs
@@ -103,7 +103,7 @@ jobs:
       - run: npm ci
       - run: scripts/ci-devices.sh ios "$UDID"
         timeout-minutes: 28
-      - if: failure()
+      - if: ${{ !success() }}
         uses: actions/upload-artifact@v4
         with:
           name: ios-logs

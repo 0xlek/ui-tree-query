@@ -27,6 +27,7 @@ trap cleanup EXIT
 LAUNCH_MIN="${LAUNCH_MIN:-15}"     # fixture prebuild, build, install, launch
 FIXTURE_MIN="${FIXTURE_MIN:-10}"   # the fixture suite
 NATIVE_MIN="${NATIVE_MIN:-12}"     # Kotlin / Swift unit tests
+BUILD_MIN="${BUILD_MIN:-20}"       # each APK build (android-build)
 
 # Runs a command with a time limit (macOS has no `timeout`): exit 124 when it ran out.
 limit() {
@@ -44,11 +45,16 @@ limit() {
 if [ "$PLATFORM" = android-build ]; then
   ABI="${2:-x86_64}"
   (cd "$ROOT/fixtures/stress" && npm ci --no-audit --no-fund > "$LOGS/fixture-npm.log" 2>&1) || { echo "fixture npm ci failed"; tail -20 "$LOGS/fixture-npm.log"; exit 1; }
+  # Output goes to the job log too (and to a file): a slow or stuck build shows where it is.
   echo "== fixture APK ($ABI)"
-  (cd "$ROOT/fixtures/stress" && $UITQ run android --build-only --abi "$ABI" --metro-port "$METRO" --port "$PORT" --label stress) > "$LOGS/build.log" 2>&1 || { echo "the fixture did not build:"; tail -40 "$LOGS/build.log"; exit 1; }
+  (cd "$ROOT/fixtures/stress" && limit "$BUILD_MIN" $UITQ run android --build-only --abi "$ABI" --metro-port "$METRO" --port "$PORT" --label stress) 2>&1 | tee "$LOGS/build.log"
+  code="${PIPESTATUS[0]}"
+  [ "$code" -eq 0 ] || { [ "$code" -eq 124 ] && echo "the fixture build ran over $BUILD_MIN minutes"; echo "the fixture did not build"; exit 1; }
   echo "== instrumented test APK ($ABI)"
-  [ -d "$ROOT/example/android" ] || (cd "$ROOT/example" && CI=1 npx expo prebuild --platform android --no-install) > "$LOGS/example-prebuild.log" 2>&1
-  (cd "$ROOT/example/android" && ./gradlew :0xlek-ui-tree-query:assembleDebugAndroidTest -PreactNativeArchitectures="$ABI") > "$LOGS/build-tests.log" 2>&1 || { echo "the instrumented tests did not build:"; tail -40 "$LOGS/build-tests.log"; exit 1; }
+  [ -d "$ROOT/example/android" ] || (cd "$ROOT/example" && CI=1 npx expo prebuild --platform android --no-install) 2>&1 | tee "$LOGS/example-prebuild.log"
+  (cd "$ROOT/example/android" && limit "$BUILD_MIN" ./gradlew :0xlek-ui-tree-query:assembleDebugAndroidTest -PreactNativeArchitectures="$ABI") 2>&1 | tee "$LOGS/build-tests.log"
+  code="${PIPESTATUS[0]}"
+  [ "$code" -eq 0 ] || { [ "$code" -eq 124 ] && echo "the test APK build ran over $BUILD_MIN minutes"; echo "the instrumented tests did not build"; exit 1; }
   exit 0
 fi
 
