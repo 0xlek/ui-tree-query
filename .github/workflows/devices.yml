@@ -2,11 +2,9 @@ name: Devices
 
 # The device suites on an Android emulator and an iOS simulator: the stress fixture built with
 # `uitq run` and checked by scripts/test-fixtures.js, then the native unit tests (Kotlin, Swift).
-# Nightly, on demand, and before every production release (called by release.yml).
+# On demand (`gh workflow run Devices`) and before every production release (called by release.yml).
 
 on:
-  schedule:
-    - cron: '0 2 * * *'
   workflow_dispatch:
   workflow_call:
 
