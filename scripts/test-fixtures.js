@@ -357,11 +357,14 @@ const modes = {
   // navigator answers (route exits 0), or a crash screen shows (said per mode below), for at most 3
   // minutes of wall-clock time.
   const deadline = Date.now() + 180000;
+  const firstConnect = Date.now() + 120000;
   for (let first = true; ; first = false) {
     const ping = uitq('ping');
     if (ping.code === 0) {
       const r = uitq('route');
       if (r.code === 0 || crashScreen()) break;
+    } else if (/No device matches/.test(ping.out) && Date.now() < firstConnect) {
+      // A server that has not met the app yet (a fresh UITQ_HOME, as in CI): its first connection.
     } else if (!/is disconnected|within \d+s|did not answer/.test(ping.out)) {
       // Not a fixture on its way back (wrong DEVICE or PORT, no server, nothing matches): no use waiting.
       console.error(`the fixture is not connected as "${DEVICE}" on port ${PORT}: run it with uitq run ${platform} in fixtures/stress\n${ping.out}`);

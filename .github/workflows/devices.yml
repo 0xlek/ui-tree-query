@@ -27,6 +27,12 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
+      # The emulator's data partition needs about 1.2 × its disk size free; the runner image leaves ~7 GB.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/local/share/boost /opt/hostedtoolcache/CodeQL /usr/local/lib/node_modules
+          sudo swapoff -a && sudo rm -f /mnt/swapfile /swapfile || true
+          df -h /
       - name: Hardware acceleration for the emulator
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -40,7 +46,7 @@ jobs:
           arch: x86_64
           target: google_apis
           ram-size: 4096M
-          disk-size: 8G
+          disk-size: 4G
           emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
           disable-animations: false
           script: scripts/ci-devices.sh android
