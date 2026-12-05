@@ -56,3 +56,4 @@ yarn-error.log
 # Expo
 .expo/*
 packages/ui-tree-query-cli/native/src/
+.build/
