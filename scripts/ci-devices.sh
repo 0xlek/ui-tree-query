@@ -13,11 +13,11 @@ set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PLATFORM="${1:-}"
 case "$PLATFORM" in android|android-build|ios) ;; *) echo "usage: scripts/ci-devices.sh android-build|android|ios [device]" >&2; exit 2 ;; esac
-LOGS="$ROOT/build/ci"
+LOGS="$ROOT/build/ci/$PLATFORM"   # per platform: Android and iOS can run at once
 mkdir -p "$LOGS"
 UITQ="node $ROOT/packages/ui-tree-query-cli/bin/uitq.js"
 PORT="${PORT:-8347}"
-METRO=8110
+METRO="${METRO:-$([ "$PLATFORM" = ios ] && echo 8111 || echo 8110)}"
 export UITQ_HOME="${UITQ_HOME:-$ROOT/build/ci/uitq-home}"
 PIDS=()
 cleanup() { for p in "${PIDS[@]:-}"; do [ -n "$p" ] && kill "$p" 2>/dev/null; done; }
@@ -34,11 +34,18 @@ limit() {
   local minutes="$1"; shift
   "$@" &
   local pid=$!
-  ( sleep $((minutes * 60)); kill -TERM "$pid" 2>/dev/null; sleep 10; kill -KILL "$pid" 2>/dev/null ) &
+  # The watchdog writes nowhere: its sleep must not hold a caller's `| tee` open after the command ends.
+  ( sleep $((minutes * 60)); kill -TERM "$pid"; sleep 10; kill -KILL "$pid" ) >/dev/null 2>&1 &
   local watchdog=$!
   wait "$pid"
   local code=$?
-  if kill -0 "$watchdog" 2>/dev/null; then kill "$watchdog" 2>/dev/null; wait "$watchdog" 2>/dev/null; else code=124; fi
+  if kill -0 "$watchdog" 2>/dev/null; then
+    pkill -P "$watchdog" 2>/dev/null
+    kill "$watchdog" 2>/dev/null
+    wait "$watchdog" 2>/dev/null
+  else
+    code=124
+  fi
   return "$code"
 }
 

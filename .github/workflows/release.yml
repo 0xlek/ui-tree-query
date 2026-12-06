@@ -12,6 +12,10 @@ on:
         description: 'patch, minor, major or an exact x.y.z'
         required: true
         default: patch
+      devices:
+        description: 'Run the device suites in Actions first (off when they just passed locally: scripts/ci-devices.sh)'
+        type: boolean
+        default: true
       dry_run:
         description: 'Everything but commit, tag, push and publish (publish.sh --dry-run)'
         type: boolean
@@ -25,12 +29,13 @@ concurrency: release
 jobs:
   # The device suites first (Android emulator, iOS simulator): nothing is published when they fail.
   devices:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && inputs.devices
     uses: ./.github/workflows/devices.yml
 
   release:
     needs: devices
-    if: github.ref == 'refs/heads/main'
+    # After the device suites passed, or without them when the release was started with devices=false.
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && (needs.devices.result == 'success' || (needs.devices.result == 'skipped' && !inputs.devices)) }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
